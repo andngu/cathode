@@ -6,9 +6,8 @@ Control Android TV from an MCP client on a private network. A single Lua script 
 
 | Process | Address | Responsibility |
 | --- | --- | --- |
-| Blood gateway | `127.0.0.1:8787/mcp` by default | MCP, sandbox, navigation, native Remote v2 and direct Bridge access |
-| Optional Python sidecar | `127.0.0.1:8788` | Paired Remote v2 connection, cached state, inspection transports |
-| TV accessibility app | Explicit TV address | Native Cathode Bridge on port 8765 or upstream Android Remote Control MCP on port 8080 |
+| Blood gateway | `127.0.0.1:8787/mcp` by default | MCP, CLI, Lua sandbox, navigation, native Remote v2 and direct Bridge access |
+| TV accessibility app | Explicit TV address (`:8765`) | [Cathode Bridge](android/README.md) (~3 MB R8 APK: accessibility tree, clicks, media playback/seek, screenshots, WebSocket events) |
 
 ## GitHub Releases
 
@@ -21,7 +20,7 @@ Verify checksums with `sha256sum -c SHA256SUMS.txt`, place `cathode-linux-x86_64
 
 ## Build and verify without a TV
 
-Use Linux with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang 16+, OpenSSL 3 development headers and make. On Debian or Ubuntu the OpenSSL package is `libssl-dev`. Python 3.11+ and uv are needed for tests and the optional sidecar. The workspace pins the compiler and locks Blood's upstream packages. The gateway uses Linux `/proc/self/exe` for isolated evaluations.
+Use Linux with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang 16+, OpenSSL 3 development headers and make. On Debian or Ubuntu the OpenSSL package is `libssl-dev`. Python 3.11+ and `uv` are only needed for the protocol compatibility test suite (`tests/test_remote.py`). The workspace pins the compiler and locks Blood's upstream packages. The gateway uses Linux `/proc/self/exe` for isolated evaluations.
 
 ```sh
 make test
@@ -29,7 +28,7 @@ make test
 make android-test
 ```
 
-The integration tests start the compiled gateway and simulated TV services on loopback. Native tests generate temporary mTLS identities, pair against a simulated TV and compare the protobuf messages with `androidtvremote2`. The compatibility tests also need port 8788 free. No real TV, pairing credentials or ADB are required.
+The integration tests start the compiled gateway and simulated TV services on loopback. Native tests generate temporary mTLS identities, pair against a simulated TV and compare the protobuf messages with `androidtvremote2`. No real TV, pairing credentials or ADB are required.
 
 ## One-command setup
 
@@ -43,7 +42,7 @@ Pass `--bind <ip>` (for example, your Tailscale IPv4 address), `--port <8787>`, 
 
 ## Connect a TV with one Linux binary
 
-The gateway defaults to native Remote v2 when `CATHODE_REMOTE_MODE` is unset. It runs without Python or a listener on port 8788. The Blood implementation uses `pkg/proto` and a C11 adapter linked to the system OpenSSL 3 shared libraries. Use the [Cathode Bridge](android/README.md) on the TV for inspection, focus, screenshots and accessibility events. Blind controls and cached state work without that app.
+The gateway speaks native Remote v2 and direct Cathode Bridge in a single Linux binary with no Python runtime required. The Blood implementation uses `pkg/proto` and a C11 adapter linked to the system OpenSSL 3 shared libraries. Use the [Cathode Bridge](android/README.md) on the TV for inspection, focus, playback/seek, screenshots and accessibility events. Blind controls and cached state work without that app.
 
 Run these commands from the repository root on the Linux server. Use a private LAN or Tailscale IPv4 address. Run `pair` once and enter the six hexadecimal digits displayed by Android TV.
 
@@ -53,7 +52,7 @@ export CATHODE_TV_HOST=192.168.1.42  # replace with your TV
 ./build/cathode pair
 ```
 
-The default credential directory is `$XDG_CONFIG_HOME/cathode/certs` or `~/.config/cathode/certs`. Set `CATHODE_CERT_DIR` to a separate private directory per TV. Pairing reuses a matching `client.crt` and `client.key` from the sidecar, or creates them if both are absent. Keep the directory at mode 0700 and private files at 0600. Pair once even when migrating an existing identity so the gateway can save the SHA-256 digest of the TV certificate in `peer.sha256`. Only a successful pairing updates the pin.
+The default credential directory is `$XDG_CONFIG_HOME/cathode/certs` or `~/.config/cathode/certs`. Set `CATHODE_CERT_DIR` to a separate private directory per TV. Pairing creates `client.crt` and `client.key` if absent (or reuses existing ones) and saves the SHA-256 digest of the TV certificate in `peer.sha256`. Keep the directory at mode 0700 and private files at 0600. Only a successful pairing updates the pin.
 
 Control connections require the pinned certificate. If the TV certificate changes, verify the device and pair again. The gateway retries a lost connection with backoff from 500 ms to 30 s. A partially sent key sequence stops on disconnect. It will not resume on a new connection. Override the control and pairing ports with `CATHODE_API_PORT` (6466) and `CATHODE_PAIR_PORT` (6467).
 
@@ -75,12 +74,6 @@ export CATHODE_BIND=127.0.0.1 CATHODE_PORT=8787
 ```
 
 Configure your MCP client for Streamable HTTP at `http://<server-ip>:8787/mcp` with `Authorization: Bearer <MCP bearer token>`. Agents only need this token. Keep it separate from the inspection token. Remote v2 uses mTLS. The HTTP and WebSocket endpoints carry tokens, screen text and screenshots in cleartext on a plain LAN. Use Tailscale or a trusted isolated network and keep all ports private.
-
-## Sidecar compatibility
-
-Set `CATHODE_REMOTE_MODE=sidecar` in the gateway environment to keep using the Python sidecar. Follow the [sidecar guide](sidecar/README.md) for pairing and running `cathode-sidecar serve` on loopback, then start the gateway with its MCP token. The sidecar supports both Cathode Bridge and the [upstream Android Remote Control MCP app](sidecar/inspection/README.md). The upstream app reports focusability and lacks standalone focus actions.
-
-With `CATHODE_REMOTE_MODE=native`, inspection defaults to direct Bridge access. Setting `CATHODE_INSPECTION_MODE=sidecar` or `mcp` in the gateway routes only inspection calls through the separately configured sidecar. The sidecar trusts local processes. Use a trusted host.
 
 ## Skills over MCP (CLI mode)
 

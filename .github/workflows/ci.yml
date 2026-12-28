@@ -12,8 +12,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  python-lint-and-sidecar:
-    name: Python Lint & Sidecar Tests
+  python-lint:
+    name: Python Test Lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,11 +26,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Lint Python tests and sidecar
-        run: uv run --no-project --with ruff ruff check tests sidecar
-
-      - name: Run sidecar tests
-        run: make sidecar-test
+      - name: Lint Python tests
+        run: uv run --no-project --with ruff ruff check --select E,F,W --ignore E501 tests
 
   android:
     name: Android Bridge Build & Tests

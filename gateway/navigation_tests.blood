@@ -1,5 +1,52 @@
 namespace cathode
 
+// Test-only HTTP stub layers for exercising navigation logic against `http.Client.Stub`.
+priv fn test_exchange(path: str, body: str, ms: u64, unavailable: str) -> str needs { http.Client } {
+    if ms == 0 { return failure("timeout") }
+    let url = "http://127.0.0.1:8788$path"
+    let request = if body.is_empty() {
+        http.ClientRequest.get(url)
+    } else {
+        http.ClientRequest.post(url).with_json_body(body)
+    }
+    let timed = request.with_timeout(http.ClientTimeout { total_ms: ms })
+        .with_header("X-Timeout-Ms", "$ms") ?? return failure("invalid_timeout")
+    let response = http.Client.execute(timed) ?? return failure(unavailable)
+    let value = response.json<std.json.Value>() ?? return failure(unavailable)
+    if !response.is_ok() {
+        let error = value.get("error") ?? return failure(unavailable)
+        return failure(error.as_str() ?? unavailable)
+    }
+    value.encode()
+}
+
+priv layer RemoteHttp: RemoteClient needs { http.Client } {
+    fn get_state(ms: u64) -> str { test_exchange("/state", "", ms, "remote_unavailable") }
+    fn launch(target: str, ms: u64) -> str {
+        test_exchange("/launch", "{\"target\":${std.json.encode(target)}}", ms, "remote_unavailable")
+    }
+    fn send_keys(keys: Vec<str>, delay_ms: u64, ms: u64) -> str {
+        test_exchange("/keys", "{\"keys\":${std.json.encode(keys)},\"delay_ms\":$delay_ms}", ms, "remote_unavailable")
+    }
+    fn send_text(text: str, submit: bool, ms: u64) -> str {
+        test_exchange("/text", "{\"text\":${std.json.encode(text)},\"submit\":$submit}", ms, "remote_unavailable")
+    }
+}
+
+priv layer InspectionHttp: InspectionClient needs { http.Client } {
+    fn get_tree(ms: u64) -> str { test_exchange("/tree", "", ms, "inspection_unavailable") }
+    fn perform_action(id: str, action: str, ms: u64) -> str {
+        test_exchange("/action", "{\"id\":${std.json.encode(id)},\"action\":${std.json.encode(action)}}", ms, "inspection_unavailable")
+    }
+    fn set_progress(_id: str, _value: f64, _ms: u64) -> str { failure("action_unsupported") }
+    fn launch_app(_target: str, _ms: u64) -> str { failure("action_unsupported") }
+    fn playback(_ms: u64) -> str { failure("action_unsupported") }
+    fn seek(_position_ms: u64, _ms: u64) -> str { failure("action_unsupported") }
+    fn screenshot(width: u64) -> str { test_exchange("/screenshot?max_width=$width", "", 5000, "inspection_unavailable") }
+    fn subscribe_events(ms: u64) -> bool { ok(test_exchange("/wait", "", ms, "inspection_unavailable")) }
+    fn wait_for_change(ms: u64, _settle_ms: u64) -> bool { ok(test_exchange("/wait", "", ms, "inspection_unavailable")) }
+}
+
 priv const FIXTURE: str = r#"[
     {"id":"gone","label":"hidden","role":"Text","visible":false,"focused":false,"clickable":true,"focusable":true,"bounds":[1,2,3,4]},
     {"id":"base","label":"","role":"ViewGroup","visible":true,"focused":false,"clickable":false,"focusable":false,"bounds":[1,2,3,4]},

@@ -1,4 +1,4 @@
-.PHONY: build test sidecar-test gateway-test android-test
+.PHONY: build test gateway-test android-test
 
 build:
 	blood pkg fetch --frozen
@@ -8,13 +8,9 @@ build:
 gateway-test: build
 	blood check
 	blood test
-	python3 tests/test_gateway.py -v
-	PYTHONPATH=sidecar uv run --no-project --with "./sidecar[dev]" --with mcp==1.30.0 python -m pytest -q -c sidecar/pyproject.toml tests/test_stack.py tests/test_remote.py
+	uv run --no-project --with pytest --with pytest-asyncio --with androidtvremote2==0.3.3 --with cryptography --with aiohttp python -m pytest -q -o asyncio_mode=auto tests/test_remote.py
 
-sidecar-test:
-	cd sidecar && uv run --no-project --with '.[dev]' python -m pytest -q
-
-test: gateway-test sidecar-test
+test: gateway-test
 
 android-test:
-	cd android && ./gradlew testDebugUnitTest assembleDebug lintDebug
+	cd android && ./gradlew testDebugUnitTest assembleRelease lintDebug

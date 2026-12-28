@@ -109,20 +109,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let device_names = fleet_device_names(fleet)
         let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) ?? return 1
         defer { let _ = try std.sys.Signals.close(move signals) }
-        let mode = std.sys.Env.var("CATHODE_REMOTE_MODE") ?? "native"
         provide {
             std.tasks.PoolTasks,
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             atv.Tls
         } {
-            if mode == "sidecar" {
-                return provide { RemoteHttp, InspectionHttp } { serve(gateway, signals, device_names) }
-            }
-            if mode != "native" {
-                std.sys.Stdio.eprintln("CATHODE_REMOTE_MODE must be native or sidecar.")
-                return 1
-            }
             let fleet_default = fleet_default_device(fleet)
             let cfg_opt: Option<atv.Config> = match fleet_default {
                 .Some(dev) => device_to_atv_config(dev, false),
@@ -134,17 +126,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
             let pin = Vec.filled<u8>(32, 0)
             if atv.Tls.load(cfg.dir, mut pin.slice_mut(0, 32)) != 1 {
-                std.sys.Stdio.eprintln("Native mode requires the paired client identity and peer.sha256. Run cathode pair first.")
+                std.sys.Stdio.eprintln("Missing paired client identity or peer.sha256. Run cathode pair first.")
                 return 1
             }
             cfg.pin = move pin
             let session = atv.open_session()
             defer std.sync.Shared.release_mutex(move session)
-            let inspection = std.sys.Env.var("CATHODE_INSPECTION_MODE") ?? "native"
-            if inspection != "native" && inspection != "sidecar" && inspection != "mcp" {
-                std.sys.Stdio.eprintln("CATHODE_INSPECTION_MODE must be native, sidecar or mcp.")
-                return 1
-            }
             let direct = match fleet_default {
                 .Some(dev) => {
                     if !dev.inspection_url.is_empty() {
@@ -155,24 +142,20 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 }
                 .None => direct_config(),
             }
-            if inspection == "native" && direct.url.is_empty() {
+            if direct.url.is_empty() {
                 std.sys.Stdio.eprintln("Direct inspection unavailable. Check CATHODE_INSPECTION_URL and CATHODE_INSPECTION_TOKEN.")
             }
             provide { NativeRemote(session) } {
                 scope {
                     let bg = fork { atv.supervise(session, cfg) }
-                    let status = if inspection == "sidecar" || inspection == "mcp" {
-                        provide { InspectionHttp } { serve(gateway, signals, device_names) }
-                    } else {
-                        let events = std.sync.Shared.new_mutex(BridgeEvents {})
-                        defer std.sync.Shared.release_mutex(move events)
-                        scope {
-                            let ws = fork { watch_events(events, direct) }
-                            let result = provide { DirectInspection(direct, events) } { serve(gateway, signals, device_names) }
-                            std.sync.Shared.with_mutex(events) { mut state => state.stop = true }
-                            ws.join_ok()
-                            result
-                        }
+                    let events = std.sync.Shared.new_mutex(BridgeEvents {})
+                    defer std.sync.Shared.release_mutex(move events)
+                    let status = scope {
+                        let ws = fork { watch_events(events, direct) }
+                        let result = provide { DirectInspection(direct, events) } { serve(gateway, signals, device_names) }
+                        std.sync.Shared.with_mutex(events) { mut state => state.stop = true }
+                        ws.join_ok()
+                        result
                     }
                     atv.shutdown(session)
                     bg.join_ok()
