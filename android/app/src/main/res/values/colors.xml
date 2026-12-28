@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_primary">#0E1117</color>
+    <color name="bg_surface">#161B22</color>
+    <color name="bg_button">#21262D</color>
+    <color name="bg_button_focused">#1F6FEB</color>
+    <color name="border_subtle">#30363D</color>
+    <color name="border_focused">#79C0FF</color>
+    <color name="text_primary">#F0F6FC</color>
+    <color name="text_secondary">#8B949E</color>
+    <color name="accent_ok">#3FB950</color>
+    <color name="accent_warn">#D29922</color>
+    <color name="accent_err">#F85149</color>
+</resources>

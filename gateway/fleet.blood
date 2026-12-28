@@ -1,0 +1,366 @@
+/// Multi-TV fleet configuration loader and validator (`devices.json`).
+///
+/// Loads optional multi-TV definitions from `CATHODE_DEVICES_FILE`,
+/// `$XDG_CONFIG_HOME/cathode/devices.json`, or `$HOME/.config/cathode/devices.json`.
+/// When no fleet file exists, returns an empty `FleetConfig {}` so single-TV setups
+/// configured via `CATHODE_TV_HOST` remain 100% backward compatible.
+namespace cathode
+
+priv const FLEET_DEFAULT_API_PORT: u16 = 6466u16
+priv const FLEET_DEFAULT_PAIR_PORT: u16 = 6467u16
+priv const FLEET_MAX_FILE_BYTES: u64 = 65_536u64
+
+@derive(Eq)
+priv struct DeviceEntry {
+    name: str = "",
+    host: str = "",
+    api_port: u16 = FLEET_DEFAULT_API_PORT,
+    pair_port: u16 = FLEET_DEFAULT_PAIR_PORT,
+    cert_dir: str = "",
+    inspection_url: str = "",
+    inspection_token: str = "",
+}
+
+@derive(Eq)
+priv struct FleetConfig {
+    default_device: str = "",
+    devices: Vec<DeviceEntry> = [],
+}
+
+priv fn is_valid_device_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let first: u8 = name.byte(0u64)
+    let first_ok = (first >= 'a' && first <= 'z')
+        || (first >= 'A' && first <= 'Z')
+        || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    for i in 1u64..n {
+        let b: u8 = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn resolve_config_base_dir() -> str needs { std.sys.Env } {
+    let xdg: str = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !xdg.is_empty() { return xdg }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return "" }
+    "$home/.config"
+}
+
+priv fn resolve_fleet_config_path() -> str needs { std.sys.Env } {
+    let explicit: str = std.sys.Env.var("CATHODE_DEVICES_FILE") ?? ""
+    if !explicit.is_empty() { return explicit }
+    let base: str = resolve_config_base_dir()
+    if base.is_empty() { return "" }
+    "$base/cathode/devices.json"
+}
+
+priv fn parse_fleet_port_node(node: std.json.DocNode) -> Option<u16> {
+    let .Some(val) = node.as_u64() else { return .None }
+    if val == 0u64 || val > 65_535u64 { return .None }
+    .Some(val.to_u16())
+}
+
+priv fn parse_device_entry(name: str, node: std.json.DocNode, config_base_dir: str) -> Option<DeviceEntry> {
+    if !is_valid_device_name(name) || !node.is_object() {
+        return .None
+    }
+    let host_opt: Option<str> = .None
+    let api_port: u16 = FLEET_DEFAULT_API_PORT
+    let pair_port: u16 = FLEET_DEFAULT_PAIR_PORT
+    let cert_dir: str = ""
+    let inspection_url: str = ""
+    let inspection_token: str = ""
+
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        if f.key_eq("host") {
+            let .Some(raw_host) = f.value.as_str() else { return .None }
+            let .Ok(ip) = try std.sys.Ipv4Addr.parse(raw_host) else { return .None }
+            if !is_allowed_bind_ipv4(ip) { return .None }
+            host_opt = .Some(ip.text())
+        } else if f.key_eq("api_port") {
+            let .Some(p) = parse_fleet_port_node(f.value) else { return .None }
+            api_port = p
+        } else if f.key_eq("pair_port") {
+            let .Some(p) = parse_fleet_port_node(f.value) else { return .None }
+            pair_port = p
+        } else if f.key_eq("cert_dir") {
+            let .Some(dir) = f.value.as_str() else { return .None }
+            cert_dir = dir
+        } else if f.key_eq("inspection_url") {
+            let .Some(raw_url) = f.value.as_str() else { return .None }
+            if !raw_url.is_empty() {
+                let .Some(parsed_url) = direct_parse_url(raw_url) else { return .None }
+                inspection_url = parsed_url
+            }
+        } else if f.key_eq("inspection_token") {
+            let .Some(tok) = f.value.as_str() else { return .None }
+            if !tok.is_empty() {
+                if !is_valid_bearer_token(tok) { return .None }
+                inspection_token = tok
+            }
+        } else {
+            return .None
+        }
+    }
+
+    let .Some(host) = host_opt else { return .None }
+    if cert_dir.is_empty() && !config_base_dir.is_empty() {
+        cert_dir = "$config_base_dir/cathode/certs/$name"
+    }
+    .Some(DeviceEntry {
+        name: name.clone(),
+        host,
+        api_port,
+        pair_port,
+        cert_dir,
+        inspection_url,
+        inspection_token,
+    })
+}
+
+priv fn sort_devices_by_name(mut devices: Vec<DeviceEntry>) {
+    let n: u64 = devices.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && devices[j].name < devices[j - 1u64].name {
+            let tmp = devices[j].clone()
+            devices[j] = devices[j - 1u64].clone()
+            devices[j - 1u64] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn parse_fleet_config_json(raw: str, config_base_dir: str) -> Option<FleetConfig> {
+    let .Ok(doc) = try std.json.Doc.parse_with(raw, gateway_strict_json_options()) else {
+        return .None
+    }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+
+    let default_device: str = ""
+    let has_devices: bool = false
+    let devices: Vec<DeviceEntry> = []
+
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if f.key_eq("default") {
+            let .Some(d) = f.value.as_str() else { return .None }
+            default_device = d
+        } else if f.key_eq("devices") {
+            if !f.value.is_object() { return .None }
+            has_devices = true
+            let dit = f.value.fields()
+            while dit.next(f.value) is .Some(df) {
+                let .Some(entry) = parse_device_entry(df.key_str(), df.value, config_base_dir) else {
+                    return .None
+                }
+                devices.push(entry)
+            }
+        } else {
+            return .None
+        }
+    }
+
+    if !has_devices { return .None }
+    sort_devices_by_name(mut devices)
+
+    if devices.is_empty() {
+        if !default_device.is_empty() { return .None }
+        return .Some(FleetConfig {})
+    }
+    if default_device.is_empty() {
+        default_device = devices[0u64].name.clone()
+    } else {
+        let found: bool = for i in 0u64..devices.len() {
+            if devices[i].name == default_device {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return .None }
+    }
+    .Some(FleetConfig { default_device, devices })
+}
+
+priv fn load_fleet_config() -> FleetConfig needs { std.sys.Env, std.sys.Fs } {
+    let path: str = resolve_fleet_config_path()
+    if path.is_empty() { return FleetConfig {} }
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return FleetConfig {} }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return FleetConfig {},
+        std.Malformed { .. } => return FleetConfig {},
+    }
+    if text.is_empty() || text.len() > FLEET_MAX_FILE_BYTES {
+        return FleetConfig {}
+    }
+    parse_fleet_config_json(text, resolve_config_base_dir()) ?? FleetConfig {}
+}
+
+priv fn fleet_device_names(cfg: FleetConfig) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0u64..cfg.devices.len() {
+        names.push(cfg.devices[i].name.clone())
+    }
+    names.sort()
+    names
+}
+
+priv fn fleet_find_device(cfg: FleetConfig, name: str) -> Option<DeviceEntry> {
+    for i in 0u64..cfg.devices.len() {
+        if cfg.devices[i].name == name {
+            return .Some(cfg.devices[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn fleet_default_device(cfg: FleetConfig) -> Option<DeviceEntry> {
+    if cfg.devices.is_empty() { return .None }
+    if !cfg.default_device.is_empty() {
+        if fleet_find_device(cfg, cfg.default_device) is .Some(dev) {
+            return .Some(dev)
+        }
+    }
+    .Some(cfg.devices[0u64].clone())
+}
+
+priv fn device_to_atv_config(entry: DeviceEntry, pairing: bool) -> Option<atv.Config> {
+    let .Ok(ip) = try std.sys.Ipv4Addr.parse(entry.host) else { return .None }
+    if !is_allowed_bind_ipv4(ip) { return .None }
+    let port: u16 = if pairing { entry.pair_port } else { entry.api_port }
+    if port == 0u16 || entry.cert_dir.is_empty() { return .None }
+    .Some(atv.Config { host: ip.text(), port, dir: entry.cert_dir.clone() })
+}
+
+priv fn device_to_direct_config(entry: DeviceEntry) -> DirectConfig {
+    direct_normalize_config(DirectConfig {
+        url: entry.inspection_url.clone(),
+        token: entry.inspection_token.clone(),
+    })
+}
+
+test "fleet: parses valid multi-TV config with defaults and sorting" {
+    let json = r#"{
+        "default": "living_room",
+        "devices": {
+            "living_room": {
+                "host": "192.168.1.50",
+                "inspection_url": "http://192.168.1.50:8789/",
+                "inspection_token": "tok_living"
+            },
+            "bedroom": {
+                "host": "10.0.0.25",
+                "api_port": 7000,
+                "pair_port": 7001,
+                "cert_dir": "/custom/certs/bedroom"
+            }
+        }
+    }"#
+    let cfg = parse_fleet_config_json(json, "/home/u/.config").get()?
+    assert cfg.default_device == "living_room"
+    assert cfg.devices.len() == 2u64
+    let names = fleet_device_names(cfg)
+    assert names.len() == 2u64
+    assert names[0u64] == "bedroom"
+    assert names[1u64] == "living_room"
+
+    let bed = fleet_find_device(cfg, "bedroom").get()?
+    assert bed.host == "10.0.0.25"
+    assert bed.api_port == 7000u16
+    assert bed.pair_port == 7001u16
+    assert bed.cert_dir == "/custom/certs/bedroom"
+    assert bed.inspection_url == ""
+
+    let lr = fleet_default_device(cfg).get()?
+    assert lr.name == "living_room"
+    assert lr.api_port == 6466u16
+    assert lr.pair_port == 6467u16
+    assert lr.cert_dir == "/home/u/.config/cathode/certs/living_room"
+    assert lr.inspection_url == "http://192.168.1.50:8789"
+    assert lr.inspection_token == "tok_living"
+
+    let atv_pair = device_to_atv_config(lr, true).get()?
+    assert atv_pair.host == "192.168.1.50"
+    assert atv_pair.port == 6467u16
+    assert atv_pair.dir == "/home/u/.config/cathode/certs/living_room"
+
+    let direct = device_to_direct_config(lr)
+    assert direct.url == "http://192.168.1.50:8789"
+    assert direct.token == "tok_living"
+}
+
+test "fleet: rejects invalid hosts, ports, inspection_url, and unknown default" {
+    // Public IPv4 rejected.
+    assert parse_fleet_config_json(r#"{"devices":{"tv":{"host":"8.8.8.8"}}}"#, "/cfg") is .None
+    // Hostname rejected.
+    assert parse_fleet_config_json(r#"{"devices":{"tv":{"host":"tv.local"}}}"#, "/cfg") is .None
+    // Out-of-range ports rejected.
+    assert parse_fleet_config_json(r#"{"devices":{"tv":{"host":"192.168.1.10","api_port":0}}}"#, "/cfg") is .None
+    assert parse_fleet_config_json(r#"{"devices":{"tv":{"host":"192.168.1.10","pair_port":65536}}}"#, "/cfg") is .None
+    // Invalid inspection_url rejected (https / public IP / path).
+    assert parse_fleet_config_json(r#"{"devices":{"tv":{"host":"192.168.1.10","inspection_url":"https://192.168.1.10:8789"}}}"#, "/cfg") is .None
+    assert parse_fleet_config_json(r#"{"devices":{"tv":{"host":"192.168.1.10","inspection_url":"http://8.8.8.8:8789"}}}"#, "/cfg") is .None
+    assert parse_fleet_config_json(r#"{"devices":{"tv":{"host":"192.168.1.10","inspection_url":"http://192.168.1.10:8789/extra"}}}"#, "/cfg") is .None
+    // Unknown default device rejected.
+    assert parse_fleet_config_json(r#"{"default":"missing","devices":{"tv":{"host":"192.168.1.10"}}}"#, "/cfg") is .None
+    // Path-traversal device name rejected.
+    assert parse_fleet_config_json(r#"{"devices":{"../evil":{"host":"192.168.1.10"}}}"#, "/cfg") is .None
+    // Omitted default picks first sorted device.
+    let auto_default = parse_fleet_config_json(
+        r#"{"devices":{"z_tv":{"host":"192.168.1.11"},"a_tv":{"host":"192.168.1.10"}}}"#,
+        "/cfg",
+    ).get()?
+    assert auto_default.default_device == "a_tv"
+}
+
+priv layer FleetTestEnv(entries: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for i in 0u64..entries.len() {
+            if entries[i].0 == name {
+                return .Some(entries[i].1.clone())
+            }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for i in 0u64..entries.len() {
+            if entries[i].0 == name {
+                let b = std.bytes.Bytes.new()
+                b.push_str(entries[i].1)
+                return .Some(b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "cathode-fleet-test" }
+}
+
+test "fleet: load_fleet_config returns empty FleetConfig when file does not exist" {
+    provide { std.sys.Host } {
+        provide { FleetTestEnv([("CATHODE_DEVICES_FILE", "/tmp/cathode-nonexistent-devices-99999.json")]) } {
+            let cfg = load_fleet_config()
+            assert cfg.devices.is_empty()
+            assert cfg.default_device.is_empty()
+        }
+    }
+}

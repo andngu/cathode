@@ -1,0 +1,455 @@
+package dev.cathode.bridge.accessibility
+
+import android.accessibilityservice.AccessibilityService
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
+import android.util.Log
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import dev.cathode.bridge.R
+import dev.cathode.bridge.config.BindAddressResult
+import dev.cathode.bridge.config.BindAddressValidator
+import dev.cathode.bridge.config.BridgeConfig
+import dev.cathode.bridge.config.BridgeConfigStore
+import dev.cathode.bridge.config.NetworkInterfaceDiscoverer
+import dev.cathode.bridge.media.MediaPlaybackController
+import dev.cathode.bridge.model.AccessibilityBridgeEvent
+import dev.cathode.bridge.model.NodeAction
+import dev.cathode.bridge.model.PlaybackStateDto
+import dev.cathode.bridge.model.TreeNodeDto
+import dev.cathode.bridge.runtime.BridgeRuntime
+import dev.cathode.bridge.runtime.ServerState
+import dev.cathode.bridge.server.BridgeBackend
+import dev.cathode.bridge.server.BridgeHttpServer
+import dev.cathode.bridge.ui.SetupActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
+
+    private lateinit var configStore: BridgeConfigStore
+    private lateinit var accessibilityExecutor: ExecutorService
+    private lateinit var accessibilityDispatcher: ExecutorCoroutineDispatcher
+    private lateinit var screenshotCapturer: ScreenshotCapturer
+    private lateinit var mediaPlaybackController: MediaPlaybackController
+    private lateinit var serviceScope: CoroutineScope
+
+    private val nodeRegistry = NodeRegistry()
+    private val eventHub = EventHub()
+    private val lifecycleMutex = Mutex()
+
+    private var server: BridgeHttpServer? = null
+    private var activeBoundHost: String? = null
+    private var activeBoundPort: Int? = null
+    private var activeTokenDigest: ByteArray? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    override val events: SharedFlow<AccessibilityBridgeEvent>
+        get() = eventHub.events
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        configStore = BridgeConfigStore(applicationContext)
+        accessibilityExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "cathode-a11y-worker").apply { isDaemon = true }
+        }
+        accessibilityDispatcher = accessibilityExecutor.asCoroutineDispatcher()
+        screenshotCapturer = ScreenshotCapturer(this, accessibilityExecutor)
+        mediaPlaybackController = MediaPlaybackController(applicationContext)
+        serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        ensureNotificationChannel()
+        BridgeRuntime.setAccessibilityConnected(true)
+
+        serviceScope.launch {
+            BridgeRuntime.configChanges.collect {
+                reconcileServerState()
+            }
+        }
+
+        registerNetworkObserver()
+
+        serviceScope.launch {
+            reconcileServerState()
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            // Invalidate cached snapshot handles immediately when foreground window changes.
+            nodeRegistry.invalidate()
+        }
+        if (event.packageName?.toString() != packageName && !event.isPassword) {
+            eventHub.onAccessibilityEvent(event)
+        }
+    }
+
+    override fun onInterrupt() {
+        nodeRegistry.invalidate()
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        teardown()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        teardown()
+        super.onDestroy()
+    }
+
+    override suspend fun getTree(): List<TreeNodeDto> {
+        if (!::accessibilityDispatcher.isInitialized) return emptyList()
+        return withTimeoutOrNull(TREE_TIMEOUT_MS) {
+            withContext(accessibilityDispatcher) {
+                val root = obtainBestActiveRoot()
+                // Keep provisioning controls and revealed tokens out of remote snapshots.
+                if (root?.packageName?.toString() == packageName) {
+                    AndroidAccessibilityNodeHandle.safeRecycle(root)
+                    nodeRegistry.invalidate()
+                    emptyList()
+                } else {
+                    AccessibilityTreeExtractor.extract(root, nodeRegistry)
+                }
+            }
+        } ?: emptyList()
+    }
+
+    override suspend fun performAction(id: String, action: NodeAction, value: Float?): Boolean {
+        if (!::accessibilityDispatcher.isInitialized) return false
+        return withTimeoutOrNull(ACTION_TIMEOUT_MS) {
+            withContext(accessibilityDispatcher) {
+                nodeRegistry.performAction(id, action, value)
+            }
+        } ?: false
+    }
+
+    override suspend fun launchApp(target: String): Boolean {
+        // Never expose the Bridge's own setup/provisioning UI to remote launch calls.
+        if (target == packageName) return false
+        return withContext(Dispatchers.Main) {
+            try {
+                val pm = applicationContext.packageManager
+                val intent = pm.getLeanbackLaunchIntentForPackage(target)
+                    ?: pm.getLaunchIntentForPackage(target)
+                    ?: return@withContext false
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                applicationContext.startActivity(intent)
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to launch package $target: ${e.message}")
+                false
+            }
+        }
+    }
+
+    override suspend fun captureScreenshot(maxWidth: Int?): ScreenshotOutcome {
+        return screenshotCapturer.capture(maxWidth)
+    }
+
+    override suspend fun getPlayback(): PlaybackStateDto {
+        if (!::mediaPlaybackController.isInitialized) return PlaybackStateDto(available = false)
+        return withContext(Dispatchers.IO) {
+            mediaPlaybackController.getPlaybackState()
+        }
+    }
+
+    override suspend fun seekTo(positionMs: Long): Boolean {
+        if (!::mediaPlaybackController.isInitialized) return false
+        return withContext(Dispatchers.IO) {
+            mediaPlaybackController.seekTo(positionMs)
+        }
+    }
+
+    private fun obtainBestActiveRoot(): AccessibilityNodeInfo? {
+        val activeRoot = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        }
+        if (activeRoot != null) return activeRoot
+
+        val windowsList = try {
+            windows
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val preferred = windowsList.firstOrNull {
+            it.isFocused && it.type == AccessibilityWindowInfo.TYPE_APPLICATION
+        } ?: windowsList.firstOrNull {
+            it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION
+        } ?: windowsList.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION
+        }
+        return try {
+            preferred?.root
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun reconcileServerState() = lifecycleMutex.withLock {
+        val config = configStore.loadConfig()
+        val token = configStore.loadToken()
+
+        if (!config.enabled) {
+            stopServerLocked("Bridge is disabled in setup")
+            return@withLock
+        }
+
+        val validationError = config.validationError()
+        if (validationError != null || token == null) {
+            stopServerLocked(validationError ?: "Bearer token is not configured")
+            return@withLock
+        }
+
+        val hostResult = BindAddressValidator.validateHost(config.bindHost)
+        if (hostResult !is BindAddressResult.Valid) {
+            stopServerLocked((hostResult as BindAddressResult.Invalid).reason)
+            return@withLock
+        }
+
+        val targetHost = hostResult.normalizedHost
+        val targetPort = config.port
+
+        if (!NetworkInterfaceDiscoverer.isHostAssignedLocally(targetHost)) {
+            stopServerLocked(
+                reason = "Waiting for interface $targetHost",
+                waitingHost = targetHost,
+                waitingPort = targetPort,
+            )
+            return@withLock
+        }
+
+        // Restart on rotation to disconnect sockets opened with the old bearer token.
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(token.toByteArray())
+        val alreadyBoundSame =
+            server?.isRunning() == true &&
+                activeBoundHost == targetHost &&
+                activeBoundPort == targetPort &&
+                digest.contentEquals(activeTokenDigest)
+        if (alreadyBoundSame) {
+            updateForegroundNotification(config, running = true)
+            BridgeRuntime.setServerState(ServerState.Running(targetHost, targetPort))
+            return@withLock
+        }
+
+        // Restart cleanly on new host/port or fresh start.
+        stopServerOnlyLocked()
+        try {
+            startMinimalForeground(buildNotification("Listening on ${config.endpointDisplayUrl()}"))
+            val newServer = BridgeHttpServer(
+                host = targetHost,
+                port = targetPort,
+                backend = this,
+                tokenProvider = { configStore.loadToken() },
+                onWsClientCountChanged = { count -> BridgeRuntime.setActiveWsClients(count) },
+            )
+            newServer.start()
+            server = newServer
+            activeBoundHost = targetHost
+            activeBoundPort = targetPort
+            activeTokenDigest = digest
+            BridgeRuntime.setServerState(ServerState.Running(targetHost, targetPort))
+            Log.i(TAG, "Bridge server started on ${config.endpointDisplayUrl()}")
+        } catch (e: Exception) {
+            stopServerOnlyLocked()
+            stopForegroundQuietly()
+            val message = "Bind failed on ${config.endpointDisplayUrl()}: ${e.message ?: "unknown"}"
+            Log.e(TAG, message, e)
+            BridgeRuntime.setServerState(ServerState.Error(message))
+        }
+    }
+
+    private fun stopServerLocked(
+        reason: String,
+        waitingHost: String? = null,
+        waitingPort: Int? = null,
+    ) {
+        stopServerOnlyLocked()
+        stopForegroundQuietly()
+        if (waitingHost != null && waitingPort != null) {
+            BridgeRuntime.setServerState(ServerState.WaitingForInterface(waitingHost, waitingPort))
+        } else {
+            BridgeRuntime.setServerState(ServerState.Stopped(reason))
+        }
+    }
+
+    private fun stopServerOnlyLocked() {
+        server?.stop()
+        server = null
+        activeBoundHost = null
+        activeBoundPort = null
+        activeTokenDigest = null
+    }
+
+    private fun teardown() {
+        unregisterNetworkObserver()
+        if (::serviceScope.isInitialized) {
+            serviceScope.cancel()
+        }
+        stopServerOnlyLocked()
+        nodeRegistry.clear()
+        eventHub.clearState()
+        if (::accessibilityDispatcher.isInitialized) {
+            accessibilityDispatcher.close()
+        }
+        if (::accessibilityExecutor.isInitialized && !accessibilityExecutor.isShutdown) {
+            accessibilityExecutor.shutdownNow()
+        }
+        stopForegroundQuietly()
+        BridgeRuntime.setAccessibilityConnected(false)
+    }
+
+    private fun registerNetworkObserver() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                triggerReconcile()
+            }
+
+            override fun onLost(network: Network) {
+                triggerReconcile()
+            }
+
+            override fun onLinkPropertiesChanged(
+                network: Network,
+                linkProperties: android.net.LinkProperties,
+            ) {
+                triggerReconcile()
+            }
+
+            private fun triggerReconcile() {
+                if (::serviceScope.isInitialized) {
+                    serviceScope.launch { reconcileServerState() }
+                }
+            }
+        }
+
+        try {
+            val request = NetworkRequest.Builder()
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            cm.registerNetworkCallback(request, callback)
+            networkCallback = callback
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to register network observer", e)
+        }
+    }
+
+    private fun unregisterNetworkObserver() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+            // Already unregistered.
+        }
+    }
+
+    private fun ensureNotificationChannel() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val channel = NotificationChannel(
+            NOTIFICATION_CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = getString(R.string.notification_channel_desc)
+            setShowBadge(false)
+            enableLights(false)
+            enableVibration(false)
+            setSound(null, null)
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(statusText: String): Notification {
+        val openSetupIntent = Intent(this, SetupActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openSetupIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(getString(R.string.notification_title))
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(pendingIntent)
+            .build()
+    }
+
+    private fun startMinimalForeground(notification: Notification) {
+        try {
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+        } catch (e: Exception) {
+            // Do not crash the accessibility service if OEM/OS restricts foreground transition.
+            Log.w(TAG, "Could not promote accessibility service to foreground", e)
+        }
+    }
+
+    private fun updateForegroundNotification(config: BridgeConfig, running: Boolean) {
+        if (!running) return
+        try {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            nm.notify(NOTIFICATION_ID, buildNotification("Listening on ${config.endpointDisplayUrl()}"))
+        } catch (_: Exception) {
+            // Best-effort notification update.
+        }
+    }
+
+    private fun stopForegroundQuietly() {
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+            // Not in foreground.
+        }
+    }
+
+    companion object {
+        private const val TAG = "CathodeA11yService"
+        private const val NOTIFICATION_CHANNEL_ID = "cathode_bridge_service"
+        private const val NOTIFICATION_ID = 4201
+        private const val TREE_TIMEOUT_MS = 3_000L
+        private const val ACTION_TIMEOUT_MS = 3_000L
+    }
+}

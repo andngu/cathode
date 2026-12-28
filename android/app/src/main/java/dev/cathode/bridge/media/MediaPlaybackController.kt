@@ -1,0 +1,116 @@
+package dev.cathode.bridge.media
+
+import android.content.ComponentName
+import android.content.Context
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.os.SystemClock
+import android.util.Log
+import dev.cathode.bridge.model.PlaybackStateDto
+
+class MediaPlaybackController(
+    private val context: Context,
+    private val elapsedRealtimeClock: () -> Long = { SystemClock.elapsedRealtime() },
+) {
+    private val listenerComponent = ComponentName(context, CathodeMediaListenerService::class.java)
+
+    fun getPlaybackState(): PlaybackStateDto {
+        val controllers = activeControllersOrNull() ?: return PlaybackStateDto(available = false)
+        val controller = selectBestController(controllers)
+            ?: return PlaybackStateDto(available = true, state = STATE_IDLE, playing = false)
+
+        val pbState = controller.playbackState
+        val metadata = controller.metadata
+        val stateName = mapState(pbState?.state)
+        val playing = stateName == STATE_PLAYING
+        val positionMs = computePositionMs(pbState, elapsedRealtimeClock())
+        val durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)
+            ?.takeIf { it > 0L }
+            ?: 0L
+        val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+
+        return PlaybackStateDto(
+            available = true,
+            state = stateName,
+            playing = playing,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            title = title,
+            packageName = controller.packageName,
+        )
+    }
+
+    fun seekTo(positionMs: Long): Boolean {
+        val controllers = activeControllersOrNull() ?: return false
+        val controller = selectBestController(controllers) ?: return false
+        return try {
+            controller.transportControls.seekTo(positionMs.coerceAtLeast(0L))
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "seekTo failed for ${controller.packageName}: ${e.message}")
+            false
+        }
+    }
+
+    private fun activeControllersOrNull(): List<MediaController>? {
+        val manager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+            ?: return null
+        return try {
+            manager.getActiveSessions(listenerComponent)
+        } catch (e: SecurityException) {
+            Log.d(TAG, "Notification listener access not granted: ${e.message}")
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to query active media sessions: ${e.message}")
+            null
+        }
+    }
+
+    companion object {
+        private const val TAG = "MediaPlaybackController"
+
+        const val STATE_PLAYING = "playing"
+        const val STATE_PAUSED = "paused"
+        const val STATE_BUFFERING = "buffering"
+        const val STATE_STOPPED = "stopped"
+        const val STATE_IDLE = "idle"
+
+        internal fun selectBestController(controllers: List<MediaController>): MediaController? {
+            if (controllers.isEmpty()) return null
+            return controllers.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+                ?: controllers.firstOrNull {
+                    val s = it.playbackState?.state
+                    s == PlaybackState.STATE_BUFFERING || s == PlaybackState.STATE_CONNECTING
+                }
+                ?: controllers.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PAUSED }
+                ?: controllers.firstOrNull()
+        }
+
+        internal fun mapState(state: Int?): String = when (state) {
+            PlaybackState.STATE_PLAYING -> STATE_PLAYING
+            PlaybackState.STATE_PAUSED -> STATE_PAUSED
+            PlaybackState.STATE_BUFFERING,
+            PlaybackState.STATE_CONNECTING,
+            -> STATE_BUFFERING
+            PlaybackState.STATE_STOPPED -> STATE_STOPPED
+            else -> STATE_IDLE
+        }
+
+        internal fun computePositionMs(pbState: PlaybackState?, nowElapsedRealtimeMs: Long): Long {
+            if (pbState == null) return 0L
+            val basePosition = pbState.position
+            if (basePosition == PlaybackState.PLAYBACK_POSITION_UNKNOWN || basePosition < 0L) {
+                return 0L
+            }
+            if (pbState.state == PlaybackState.STATE_PLAYING && pbState.lastPositionUpdateTime > 0L) {
+                val elapsed = (nowElapsedRealtimeMs - pbState.lastPositionUpdateTime).coerceAtLeast(0L)
+                val speed = pbState.playbackSpeed.takeIf { it.isFinite() && it > 0f } ?: 1f
+                val interpolated = basePosition + (elapsed * speed).toLong()
+                return interpolated.coerceAtLeast(0L)
+            }
+            return basePosition.coerceAtLeast(0L)
+        }
+    }
+}

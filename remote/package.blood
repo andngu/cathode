@@ -1,0 +1,10 @@
+Package {
+    name: "atv"
+    src: "."
+    caps: [.Clock, .Stdio]
+    deps: [Dep { name: "proto", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["atv_*"]
+        linux: Link { c_sources: ["tls.c"], libs: ["ssl", "crypto"] }
+    }
+}

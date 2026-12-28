@@ -1,0 +1,368 @@
+package dev.cathode.bridge.server
+
+import dev.cathode.bridge.accessibility.ScreenshotCapturer
+import dev.cathode.bridge.accessibility.ScreenshotOutcome
+import dev.cathode.bridge.config.BindAddressResult
+import dev.cathode.bridge.config.BindAddressValidator
+import dev.cathode.bridge.config.TokenGenerator
+import dev.cathode.bridge.model.AccessibilityBridgeEvent
+import dev.cathode.bridge.model.ActionRequestDto
+import dev.cathode.bridge.model.ActionResponseDto
+import dev.cathode.bridge.model.ErrorResponseDto
+import dev.cathode.bridge.model.LaunchRequestDto
+import dev.cathode.bridge.model.NodeAction
+import dev.cathode.bridge.model.PlaybackStateDto
+import dev.cathode.bridge.model.ScreenshotResponseDto
+import dev.cathode.bridge.model.SeekRequestDto
+import dev.cathode.bridge.model.TreeNodeDto
+import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import io.ktor.serialization.kotlinx.json.json
+import io.ktor.server.application.Application
+import io.ktor.server.application.call
+import io.ktor.server.application.install
+import io.ktor.server.cio.CIO
+import io.ktor.server.cio.CIOApplicationEngine
+import io.ktor.server.engine.ApplicationEngine
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.request.receiveText
+import io.ktor.server.response.respond
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.routing.routing
+import io.ktor.server.websocket.WebSockets
+import io.ktor.server.websocket.pingPeriod
+import io.ktor.server.websocket.timeout
+import io.ktor.server.websocket.webSocket
+import io.ktor.websocket.CloseReason
+import io.ktor.websocket.Frame
+import io.ktor.websocket.close
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.time.Duration
+import java.util.concurrent.atomic.AtomicInteger
+
+interface BridgeBackend {
+    suspend fun getTree(): List<TreeNodeDto>
+    suspend fun performAction(id: String, action: NodeAction, value: Float? = null): Boolean
+    suspend fun launchApp(target: String): Boolean
+    suspend fun captureScreenshot(maxWidth: Int?): ScreenshotOutcome
+    suspend fun getPlayback(): PlaybackStateDto
+    suspend fun seekTo(positionMs: Long): Boolean
+    val events: SharedFlow<AccessibilityBridgeEvent>
+}
+
+object BridgeJson {
+    val instance: Json = Json {
+        encodeDefaults = true
+        ignoreUnknownKeys = false
+        explicitNulls = false
+    }
+}
+
+fun Application.configureBridgeModule(
+    backend: BridgeBackend,
+    tokenProvider: () -> String?,
+    maxWsClients: Int = BridgeHttpServer.MAX_WS_CLIENTS,
+    onWsClientCountChanged: (Int) -> Unit = {},
+) {
+    val activeWsClients = AtomicInteger(0)
+
+    install(ContentNegotiation) {
+        json(BridgeJson.instance, contentType = ContentType.Application.Json)
+    }
+
+    install(StatusPages) {
+        exception<Throwable> { call, cause ->
+            if (cause is CancellationException) throw cause
+            call.respond(
+                HttpStatusCode.InternalServerError,
+                ErrorResponseDto("internal server error"),
+            )
+        }
+    }
+
+    install(WebSockets) {
+        pingPeriod = Duration.ofSeconds(15)
+        timeout = Duration.ofSeconds(30)
+        maxFrameSize = 64 * 1024L
+        masking = false
+    }
+
+    // Protect ALL routes (HTTP + WebSocket upgrade) before routing runs.
+    installBearerAuth(tokenProvider)
+
+    routing {
+        get("/tree") {
+            val tree = backend.getTree()
+            call.respond(HttpStatusCode.OK, tree)
+        }
+
+        post("/action") {
+            val rawBody = try {
+                call.receiveText()
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            if (rawBody.length > BridgeHttpServer.MAX_ACTION_BODY_BYTES) {
+                call.respond(HttpStatusCode.PayloadTooLarge, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            val request = try {
+                BridgeJson.instance.decodeFromString<ActionRequestDto>(rawBody)
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            val nodeId = request.id.trim()
+            val action = NodeAction.fromWire(request.action)
+            if (nodeId.isEmpty() || action == null) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+            if (action == NodeAction.SET_PROGRESS && (request.value == null || !request.value.isFinite())) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            val ok = backend.performAction(nodeId, action, request.value)
+            call.respond(HttpStatusCode.OK, ActionResponseDto(ok = ok))
+        }
+
+        post("/launch") {
+            val rawBody = try {
+                call.receiveText()
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            if (rawBody.length > BridgeHttpServer.MAX_ACTION_BODY_BYTES) {
+                call.respond(HttpStatusCode.PayloadTooLarge, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            val request = try {
+                BridgeJson.instance.decodeFromString<LaunchRequestDto>(rawBody)
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            val target = request.target.trim()
+            if (target.length > 256 || !BridgeHttpServer.PACKAGE_NAME_REGEX.matches(target)) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            val ok = backend.launchApp(target)
+            call.respond(HttpStatusCode.OK, ActionResponseDto(ok = ok))
+        }
+
+        get("/playback") {
+            val state = backend.getPlayback()
+            call.respond(HttpStatusCode.OK, state)
+        }
+
+        post("/seek") {
+            val rawBody = try {
+                call.receiveText()
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            if (rawBody.length > BridgeHttpServer.MAX_ACTION_BODY_BYTES) {
+                call.respond(HttpStatusCode.PayloadTooLarge, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            val request = try {
+                BridgeJson.instance.decodeFromString<SeekRequestDto>(rawBody)
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            if (request.positionMs < 0L) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            val ok = backend.seekTo(request.positionMs)
+            call.respond(HttpStatusCode.OK, ActionResponseDto(ok = ok))
+        }
+
+        get("/screenshot") {
+            val rawMaxWidth = call.request.queryParameters["max_width"]
+            val maxWidth = if (rawMaxWidth != null) {
+                val parsed = rawMaxWidth.toIntOrNull()
+                if (parsed == null || parsed <= 0 || parsed > ScreenshotCapturer.MAX_ALLOWED_WIDTH) {
+                    call.respond(
+                        HttpStatusCode.BadRequest,
+                        ErrorResponseDto(
+                            "max_width must be an integer between 1 and ${ScreenshotCapturer.MAX_ALLOWED_WIDTH}",
+                        ),
+                    )
+                    return@get
+                }
+                parsed
+            } else {
+                null
+            }
+
+            when (val outcome = backend.captureScreenshot(maxWidth)) {
+                is ScreenshotOutcome.Success -> {
+                    call.respond(
+                        HttpStatusCode.OK,
+                        ScreenshotResponseDto(
+                            data = outcome.dataBase64,
+                            mimeType = outcome.mimeType,
+                        ),
+                    )
+                }
+                is ScreenshotOutcome.RateLimited -> {
+                    call.respond(
+                        HttpStatusCode.TooManyRequests,
+                        ErrorResponseDto(outcome.message),
+                    )
+                }
+                is ScreenshotOutcome.Unavailable -> {
+                    call.respond(
+                        HttpStatusCode.ServiceUnavailable,
+                        ErrorResponseDto(outcome.message),
+                    )
+                }
+            }
+        }
+
+        webSocket("/events") {
+            val currentCount = activeWsClients.incrementAndGet()
+            if (currentCount > maxWsClients) {
+                activeWsClients.decrementAndGet()
+                close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "Too many event clients"))
+                return@webSocket
+            }
+            onWsClientCountChanged(currentCount)
+
+            // Per-client bounded channel so slow clients drop oldest events instead of stalling the bus.
+            val outbound = Channel<String>(
+                capacity = BridgeHttpServer.WS_PER_CLIENT_BUFFER,
+                onBufferOverflow = BufferOverflow.DROP_OLDEST,
+            )
+
+            try {
+                coroutineScope {
+                    val eventCollector = launch {
+                        backend.events.collect { event ->
+                            outbound.trySend(BridgeJson.instance.encodeToString(event))
+                        }
+                    }
+
+                    val frameSender = launch {
+                        for (payload in outbound) {
+                            send(Frame.Text(payload))
+                        }
+                    }
+
+                    try {
+                        // Drain incoming frames until client closes or times out.
+                        for (frame in incoming) {
+                            if (frame is Frame.Close) break
+                        }
+                    } finally {
+                        eventCollector.cancel()
+                        outbound.close()
+                        frameSender.cancel()
+                    }
+                }
+            } finally {
+                outbound.close()
+                val remaining = activeWsClients.decrementAndGet().coerceAtLeast(0)
+                onWsClientCountChanged(remaining)
+            }
+        }
+    }
+}
+
+class BridgeHttpServer(
+    private val host: String,
+    private val port: Int,
+    private val backend: BridgeBackend,
+    private val tokenProvider: () -> String?,
+    private val onWsClientCountChanged: (Int) -> Unit = {},
+) {
+    @Volatile
+    private var engine: ApplicationEngine? = null
+
+    @Synchronized
+    fun start() {
+        if (engine != null) return
+
+        val hostValidation = BindAddressValidator.validateHost(host)
+        require(hostValidation is BindAddressResult.Valid) {
+            (hostValidation as BindAddressResult.Invalid).reason
+        }
+        require(BindAddressValidator.isValidPort(port)) {
+            "Invalid port: $port"
+        }
+        val token = tokenProvider()
+        require(token != null && TokenGenerator.validate(token) == null) {
+            "Valid Bearer token must be configured before starting server"
+        }
+
+        val server = embeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>(
+            factory = CIO,
+            port = port,
+            host = hostValidation.normalizedHost,
+            configure = {
+                connectionGroupSize = 2
+                workerGroupSize = 2
+                callGroupSize = 4
+                connectionIdleTimeoutSeconds = 45
+            },
+        ) {
+            configureBridgeModule(
+                backend = backend,
+                tokenProvider = tokenProvider,
+                onWsClientCountChanged = onWsClientCountChanged,
+            )
+        }
+        server.start(wait = false)
+        engine = server
+    }
+
+    @Synchronized
+    fun stop() {
+        val current = engine ?: return
+        engine = null
+        try {
+            current.stop(gracePeriodMillis = 500L, timeoutMillis = 1_500L)
+        } catch (_: Exception) {
+            // Best-effort shutdown.
+        } finally {
+            onWsClientCountChanged(0)
+        }
+    }
+
+    fun isRunning(): Boolean = engine != null
+
+    companion object {
+        const val MAX_WS_CLIENTS = 8
+        const val WS_PER_CLIENT_BUFFER = 32
+        const val MAX_ACTION_BODY_BYTES = 4 * 1024
+        val PACKAGE_NAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")
+    }
+}

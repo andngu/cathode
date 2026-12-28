@@ -1,0 +1,346 @@
+/// Core sandboxed Lua 5.1 evaluator for Cathode `tv_eval`.
+namespace cathode.sandbox
+
+/// Trusted Lua bootstrap run before user code executes.
+/// Moves registered native host closures into the `tv` global table, binds `args`, and deletes
+/// all temporary `__cathode_*` globals from `_G`.
+priv const TV_BOOTSTRAP: str = """
+tv = {
+    state = __cathode_tv_state,
+    wake = __cathode_tv_wake,
+    launch = __cathode_tv_launch,
+    keys = __cathode_tv_keys,
+    text = __cathode_tv_text,
+    sleep = __cathode_tv_sleep,
+    snapshot = __cathode_tv_snapshot,
+    diff = __cathode_tv_diff,
+    click = __cathode_tv_click,
+    focus = __cathode_tv_focus,
+    set_progress = __cathode_tv_set_progress,
+    playback = __cathode_tv_playback,
+    seek = __cathode_tv_seek,
+    find_quote = __cathode_tv_find_quote,
+    wait_for_app = __cathode_tv_wait_for_app,
+    wait_for_text = __cathode_tv_wait_for_text,
+    wait_for_any_text = __cathode_tv_wait_for_any_text,
+    wait_for_change = __cathode_tv_wait_for_change,
+}
+args = __cathode_args()
+__cathode_args = nil
+__cathode_tv_state = nil
+__cathode_tv_wake = nil
+__cathode_tv_launch = nil
+__cathode_tv_keys = nil
+__cathode_tv_text = nil
+__cathode_tv_sleep = nil
+__cathode_tv_snapshot = nil
+__cathode_tv_diff = nil
+__cathode_tv_click = nil
+__cathode_tv_focus = nil
+__cathode_tv_set_progress = nil
+__cathode_tv_playback = nil
+__cathode_tv_seek = nil
+__cathode_tv_find_quote = nil
+__cathode_tv_wait_for_app = nil
+__cathode_tv_wait_for_text = nil
+__cathode_tv_wait_for_any_text = nil
+__cathode_tv_wait_for_change = nil
+"""
+
+priv layer ArgsBootstrapHost(args_json: str, max_bytes: u64): lua.Host {
+    fn call(name: str, _args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name != "__cathode_args" {
+            fail lua.Error.host("unknown bootstrap function '$name'")
+        }
+        let payload: CallbackPayload = try {
+            decode_callback_response("args", args_json, max_bytes)?
+        } catch {
+            CodecErr { is_limit, message } => {
+                if is_limit {
+                    fail lua.Error { kind: .Limit, message: move message }
+                }
+                fail lua.Error.host(message)
+            },
+        }
+        match payload {
+            .Value(lv) => [move lv],
+            .HostError(msg) => fail lua.Error.host(msg),
+        }
+    }
+
+    fn print(_line: str) {}
+}
+
+priv fn internal_host_name(method: str) -> str {
+    "__cathode_tv_$method"
+}
+
+/// Strictly map an internal registered host name back to one of the 10 allowlisted `tv.*`
+/// method names, returning `.None` for anything else.
+priv fn resolve_tv_method(host_name: str) -> Option<str> {
+    for i in 0..TV_METHODS.len() {
+        let m: str = TV_METHODS[i]
+        if host_name == internal_host_name(m) {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+/// Internal `lua.Host` adapter bridging `pkg/lua` host calls to `TvCallback` while enforcing
+/// the 10-method allowlist, `max_host_calls`, and JSON payload caps.
+priv layer SandboxHost(
+    config: Config,
+    call_counter: Shared<Atomic<u64>>,
+): lua.Host needs { TvCallback } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        let .Some(method) = resolve_tv_method(name) else {
+            fail lua.Error.host("unknown host function '$name'")
+        }
+        let prev_calls: u64 = Shared.with(call_counter) { a =>
+            a.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        }
+        if prev_calls >= config.max_host_calls {
+            // Limit error is intentionally uncatchable by Lua `pcall`/`xpcall`.
+            fail lua.Error {
+                kind: .Limit,
+                message: "script exceeded maximum tv.* host call limit (${config.max_host_calls})",
+            }
+        }
+        let args_json: str = try {
+            lua_args_to_json_array(args, config.max_callback_args_bytes)?
+        } catch {
+            CodecErr { is_limit, message } => {
+                if is_limit {
+                    fail lua.Error { kind: .Limit, message: move message }
+                }
+                fail lua.Error.host("tv.$method: $message")
+            },
+        }
+        let resp_json: str = TvCallback.invoke(method, args_json)
+        let payload: CallbackPayload = try {
+            decode_callback_response(method, resp_json, config.max_callback_response_bytes)?
+        } catch {
+            CodecErr { is_limit, message } => {
+                if is_limit {
+                    fail lua.Error { kind: .Limit, message: move message }
+                }
+                fail lua.Error.host(message)
+            },
+        }
+        match payload {
+            .Value(lv) => [move lv],
+            .HostError(msg) => fail lua.Error.host(msg),
+        }
+    }
+
+    fn print(_line: str) {}
+}
+
+/// Truncate `raw_logs` to at most `max_lines` lines and `max_bytes` total UTF-8 bytes without
+/// splitting multi-byte UTF-8 scalars.
+priv fn bound_logs(raw_logs: Vec<str>, max_lines: u64, max_bytes: u64) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let used_bytes: u64 = 0
+    let truncated: bool = false
+    for i in 0..raw_logs.len() {
+        if out.len() >= max_lines {
+            truncated = true
+            break
+        }
+        let line: view str = raw_logs[i]
+        let rem: u64 = if max_bytes >= used_bytes { max_bytes - used_bytes } else { 0 }
+        if line.len() <= rem {
+            used_bytes += line.len()
+            out.push(line.to_owned())
+        } else {
+            truncated = true
+            if rem > 0 {
+                let cut: u64 = line.floor_char_boundary(rem)
+                if cut > 0 {
+                    let prefix: view str = line[0..cut]
+                    out.push(prefix.to_owned())
+                    used_bytes += cut
+                }
+            }
+            break
+        }
+    }
+    (move out, truncated)
+}
+
+priv fn map_lua_error_kind(kind: lua.ErrorKind) -> ErrorKind {
+    match kind {
+        .Syntax => .Syntax,
+        .Runtime => .Runtime,
+        .Limit => .Limit,
+        .Host => .Host,
+    }
+}
+
+priv fn lua_limits_from_config(config: Config) -> lua.Limits {
+    lua.Limits {
+        max_steps: config.max_steps,
+        max_depth: config.max_depth,
+        max_tables: config.max_tables,
+        max_mem_bytes: config.max_mem_bytes,
+    }
+}
+
+priv fn bootstrap_tv_vm(key: std.crypto.SipKey, args_json: str, config: Config) -> lua.Vm fails { Error } {
+    // Use generous bootstrap headroom for creating the `tv` table & closures, then apply the
+    // caller's exact limits before compiling or running untrusted user code.
+    let init_limits: lua.Limits = lua.Limits.standard()
+    let vm: lua.Vm = try { lua.Vm.with_hash_key(key, init_limits)? } catch {
+        e => fail Error {
+            kind: map_lua_error_kind(e.kind),
+            message: e.message,
+            logs: [],
+            logs_truncated: false,
+        },
+    }
+    // Derive a per-VM `math.random` seed from the SipHash key instead of `pkg/lua`'s default 0.
+    vm.set_seed(key.hash13("cathode.sandbox.math.rng"))
+    try {
+        for i in 0..TV_METHODS.len() {
+            vm.register_fn(internal_host_name(TV_METHODS[i]))?
+        }
+        vm.register_fn("__cathode_args")?
+        let _ = provide { ArgsBootstrapHost(args_json, config.max_callback_args_bytes) } {
+            vm.eval_with_host(TV_BOOTSTRAP)?
+        }
+    } catch {
+        e => fail Error {
+            kind: map_lua_error_kind(e.kind),
+            message: "sandbox bootstrap failed: ${e.message}",
+            logs: [],
+            logs_truncated: false,
+        },
+    }
+    // Enforce exact caller limits on user code compilation and execution.
+    vm.set_limits(lua_limits_from_config(config))
+    vm
+}
+
+/// Evaluate `code` in a fresh `caps: []` Lua 5.1 VM seeded with OS randomness (`std.sys.Random`),
+/// routing `tv.*` calls synchronously through the active `TvCallback` service.
+pub fn eval(
+    code: str,
+    config: Config = Config {},
+) -> EvalResult needs { std.sys.Random, TvCallback } fails { Error } {
+    eval_with_args(code, "{}", config)?
+}
+
+/// Evaluate `code` with a JSON object exposed as the global `args` table in Lua.
+pub fn eval_with_args(
+    code: str,
+    args_json: str,
+    config: Config = Config {},
+) -> EvalResult needs { std.sys.Random, TvCallback } fails { Error } {
+    let key: std.crypto.SipKey = try { std.crypto.SipKey.random()? } catch {
+        e => fail Error {
+            kind: .Entropy,
+            message: "failed to read OS entropy for SipHash key (errno ${e.code})",
+            logs: [],
+            logs_truncated: false,
+        },
+    }
+    eval_with_key_and_args(code, args_json, key, config)?
+}
+
+@derive(Copy)
+priv struct FnBridge {
+    pub cb: fn(str, str) -> str
+}
+
+priv layer TvCallback.FromBridge(bridge: FnBridge): TvCallback {
+    fn invoke(method: str, args_json: str) -> str {
+        let f: fn(str, str) -> str = bridge.cb
+        f(method, args_json).clone()
+    }
+}
+
+/// Evaluate `code` in a fresh `caps: []` Lua 5.1 VM seeded with OS randomness (`std.sys.Random`),
+/// routing `tv.*` calls synchronously through a direct function pointer
+/// `callback(method: str, args_json: str) -> str`.
+pub fn eval_fn(
+    code: str,
+    callback: fn(str, str) -> str,
+    config: Config = Config {},
+) -> EvalResult needs { std.sys.Random } fails { Error } {
+    provide { TvCallback.FromBridge(FnBridge { cb: callback }) } {
+        eval(code, config)?
+    }
+}
+
+/// Evaluate `code` in a fresh `caps: []` Lua 5.1 VM keyed with a caller-supplied
+/// `std.crypto.SipKey`. Production callers should prefer `eval` or `eval_fn` so every VM gets
+/// fresh OS entropy.
+pub fn eval_with_key(
+    code: str,
+    key: std.crypto.SipKey,
+    config: Config = Config {},
+) -> EvalResult needs { TvCallback } fails { Error } {
+    eval_with_key_and_args(code, "{}", key, config)?
+}
+
+pub fn eval_with_key_and_args(
+    code: str,
+    args_json: str,
+    key: std.crypto.SipKey,
+    config: Config = Config {},
+) -> EvalResult needs { TvCallback } fails { Error } {
+    if code.len() > config.max_code_bytes {
+        fail Error {
+            kind: .Limit,
+            message: "Lua script (${code.len()} bytes) exceeded max_code_bytes (${config.max_code_bytes})",
+            logs: [],
+            logs_truncated: false,
+        }
+    }
+    let vm: lua.Vm = bootstrap_tv_vm(key, args_json, config)?
+    let call_counter: Shared<Atomic<u64>> = Shared.new_atomic<u64>(0u64)
+    defer Shared.release(move call_counter)
+
+    let run_res: Result<lua.Value, lua.Error> = provide { SandboxHost(config, call_counter) } {
+        try { vm.eval_with_host(code)? }
+    }
+    let raw_logs: Vec<str> = vm.take_output()
+    let (logs, logs_truncated) = bound_logs(raw_logs, config.max_log_lines, config.max_log_bytes)
+    let raw_calls: u64 = Shared.with(call_counter) { a =>
+        a.load(std.sync.Ordering.Relaxed)
+    }
+    let host_calls: u64 = if raw_calls > config.max_host_calls {
+        config.max_host_calls
+    } else {
+        raw_calls
+    }
+
+    let ret_val: lua.Value = match run_res {
+        .Ok(v) => v,
+        .Err(e) => fail Error {
+            kind: map_lua_error_kind(e.kind),
+            message: e.message,
+            logs: move logs,
+            logs_truncated,
+        },
+    }
+
+    let result_json: str = try {
+        lua_value_to_json_str(ret_val, config.max_result_json_bytes)?
+    } catch {
+        CodecErr { is_limit, message } => fail Error {
+            kind: if is_limit { .Limit } else { .Runtime },
+            message: move message,
+            logs: move logs,
+            logs_truncated,
+        },
+    }
+
+    EvalResult {
+        result_json: move result_json,
+        logs: move logs,
+        logs_truncated,
+        host_calls,
+    }
+}

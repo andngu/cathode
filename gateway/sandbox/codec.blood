@@ -1,0 +1,228 @@
+/// Strict bidirectional conversion between `pkg/lua` `lua.Value` and RFC 8259 JSON.
+namespace cathode.sandbox
+
+priv const MAX_CONVERT_DEPTH: u64 = 64
+
+priv struct CodecErr {
+    pub is_limit: bool
+    pub message: str
+}
+
+priv fn codec_err(message: str) -> CodecErr {
+    CodecErr { is_limit: false, message: message.clone() }
+}
+
+priv fn codec_limit(message: str) -> CodecErr {
+    CodecErr { is_limit: true, message: message.clone() }
+}
+
+priv struct NamedField {
+    pub key: str
+    pub value: std.json.Value
+}
+
+/// Encode a single Lua `Value` into an RFC 8259 JSON string bounded by `max_bytes`.
+priv fn lua_value_to_json_str(v: lua.Value, max_bytes: u64) -> str fails { CodecErr } {
+    let jv: std.json.Value = lua_value_to_json(v, 0)?
+    let out: str = std.json.encode(jv)
+    if out.len() > max_bytes {
+        fail codec_limit("serialized JSON (${out.len()} bytes) exceeded limit ($max_bytes bytes)")
+    }
+    out
+}
+
+/// Encode positional Lua call arguments as a JSON array `[...]` bounded by `max_bytes`.
+priv fn lua_args_to_json_array(args: [lua.Value], max_bytes: u64) -> str fails { CodecErr } {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..args.len() {
+        items.push(lua_value_to_json(args[i], 1)?)
+    }
+    let jv: std.json.Value = .List { items: move items }
+    let out: str = std.json.encode(jv)
+    if out.len() > max_bytes {
+        fail codec_limit("tv callback args JSON (${out.len()} bytes) exceeded limit ($max_bytes bytes)")
+    }
+    out
+}
+
+/// Convert a finite `f64` to `std.json.Number`, formatting exact IEEE-754 integers without `.0`.
+priv fn lua_num_to_json(x: f64) -> std.json.Value fails { CodecErr } {
+    if !std.f64.is_finite(x) {
+        fail codec_err("cannot encode non-finite Lua number (NaN/Inf) as JSON")
+    }
+    if x == 0.0 {
+        return .Number { value: std.json.Number { text: "0" } }
+    }
+    // Format exact integers up to 2^53 - 1 cleanly as JSON integers (e.g. `40`, not `40.0`).
+    if std.f64.trunc(x) == x && x >= -9007199254740991.0 && x <= 9007199254740991.0 {
+        let n: i64 = x.to_i64()
+        return .Number { value: std.json.Number { text: std.json.encode(n) } }
+    }
+    .Number { value: std.json.Number { text: std.json.encode(x) } }
+}
+
+priv fn lua_table_to_json(entries: [lua.Entry], depth: u64) -> std.json.Value fails { CodecErr } {
+    let n: u64 = entries.len()
+    if n == 0 {
+        // Empty Lua table `{}` encodes as empty JSON object `{}` (lua-cjson default).
+        return std.json.object().finish()
+    }
+    // Detect contiguous 1..=n integer-keyed sequence.
+    // `pkg/lua` guarantees table keys are unique, so if every key is an integer in `1..=n`,
+    // the keys form an exact permutation of `1..=n`.
+    let is_array: bool = for i in 0..n {
+        match lua.Value.as_i64(entries[i].key) {
+            .Some(k) => {
+                if k < 1 || k.to_u64() > n {
+                    break false
+                }
+            },
+            .None => break false,
+        }
+    } else {
+        true
+    }
+    if is_array {
+        let ordered: Vec<std.json.Value> = Vec.filled<std.json.Value>(n, .Null)
+        for i in 0..n {
+            let .Some(k) = lua.Value.as_i64(entries[i].key) else {
+                fail codec_err("internal array index conversion error")
+            }
+            let idx: u64 = (k - 1).to_u64()
+            let jv: std.json.Value = lua_value_to_json(entries[i].value, depth + 1)?
+            let _ = std.mem.replace(mut ordered[idx], move jv)
+        }
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for v in move ordered {
+            items.push(move v)
+        }
+        return .List { items: move items }
+    }
+
+    // Object table: every key must be a valid UTF-8 string. Sort keys for deterministic JSON
+    // despite randomized SipHash table order.
+    let fields: Vec<NamedField> = Vec.with_capacity<NamedField>(n)
+    for i in 0..n {
+        let .Some(k) = lua.Value.to_str(entries[i].key) else {
+            let ktype: str = lua.Value.type_name(entries[i].key)
+            fail codec_err("cannot encode Lua table with non-string or non-UTF-8 key (type '$ktype') as JSON object")
+        }
+        let jv: std.json.Value = lua_value_to_json(entries[i].value, depth + 1)?
+        fields.push(NamedField { key: move k, value: move jv })
+    }
+    fields.sort_by { a, b => std.bytes.cmp(a.key, b.key) }
+    let ob = std.json.object()
+    for f in move fields {
+        ob.push(f.key, f.value)
+    }
+    ob.finish()
+}
+
+priv fn lua_value_to_json(v: lua.Value, depth: u64) -> std.json.Value fails { CodecErr } {
+    if depth > MAX_CONVERT_DEPTH {
+        fail codec_limit("maximum JSON conversion depth ($MAX_CONVERT_DEPTH) exceeded")
+    }
+    match v {
+        .Nil => .Null,
+        .Bool(b) => .Bool { value: b },
+        .Num(x) => lua_num_to_json(x)?,
+        .Str(bs) => {
+            let s: str = try { std.text.from_utf8_slice(bs)? } catch {
+                std.Malformed { .. } => fail codec_err("cannot encode non-UTF-8 Lua string as JSON"),
+            }
+            .Str { value: move s }
+        },
+        .Table(entries) => lua_table_to_json(entries, depth)?,
+        .Function => fail codec_err("cannot encode Lua function as JSON"),
+    }
+}
+
+/// Outcome of decoding a synchronous `tv.*` callback JSON string.
+priv enum CallbackPayload {
+    /// Normal JSON value converted into a `lua.Value`.
+    Value(lua.Value)
+    /// Protocol error object `{"error": "<msg>"}` -> catchable Lua host error.
+    HostError(str)
+}
+
+/// Decode a callback's JSON response string into either a `lua.Value` or a protocol error string.
+priv fn decode_callback_response(
+    method: str,
+    resp_json: str,
+    max_bytes: u64,
+) -> CallbackPayload fails { CodecErr } {
+    if resp_json.len() > max_bytes {
+        fail codec_limit("tv.$method callback response (${resp_json.len()} bytes) exceeded limit ($max_bytes bytes)")
+    }
+    let jv: std.json.Value = try {
+        std.json.decode_value_bytes(resp_json, MAX_CONVERT_DEPTH)?
+    } catch {
+        b => fail codec_err("tv.$method returned invalid JSON: ${b.format()}"),
+    }
+    // Check callback error protocol: top-level JSON object with a string `"error"` key.
+    if jv is .Object { keys, values } {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        let ks: [str] = keys.slice(0, n)
+        let vs: [std.json.Value] = values.slice(0, n)
+        // Last-key-wins scan, matching `std.json.Value.get`.
+        let i: u64 = n
+        while i > 0 {
+            i -= 1
+            if ks[i] == "error" {
+                if vs[i] is .Str { value: msg } {
+                    return .HostError(msg.clone())
+                }
+                break
+            }
+        }
+    }
+    .Value(json_to_lua_value(jv, 0)?)
+}
+
+priv fn json_to_lua_value(v: std.json.Value, depth: u64) -> lua.Value fails { CodecErr } {
+    if depth > MAX_CONVERT_DEPTH {
+        fail codec_limit("maximum JSON decoding depth ($MAX_CONVERT_DEPTH) exceeded")
+    }
+    match v {
+        .Null => .Nil,
+        .Bool { value } => .Bool(value),
+        .Number { value } => {
+            let x: f64 = try { std.num.parse_f64(value.text)? } catch {
+                std.Malformed { .. } => fail codec_err("invalid JSON number '${value.text}'"),
+            }
+            if !std.f64.is_finite(x) {
+                fail codec_err("JSON number '${value.text}' overflows Lua f64")
+            }
+            .Num(x)
+        },
+        .Str { value } => lua.Value.from_str(value),
+        .List { items } => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            let entries: Vec<lua.Entry> = Vec.with_capacity<lua.Entry>(s.len())
+            for i in 0..s.len() {
+                let lv: lua.Value = json_to_lua_value(s[i], depth + 1)?
+                if !lua.Value.is_nil(lv) {
+                    entries.push(lua.Entry {
+                        key: lua.Value.from_i64((i + 1).to_i64()),
+                        value: move lv,
+                    })
+                }
+            }
+            .Table(move entries)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0, n)
+            let vs: [std.json.Value] = values.slice(0, n)
+            let entries: Vec<lua.Entry> = Vec.with_capacity<lua.Entry>(n)
+            for i in 0..n {
+                let lv: lua.Value = json_to_lua_value(vs[i], depth + 1)?
+                entries.push(lua.Entry {
+                    key: lua.Value.from_str(ks[i]),
+                    value: move lv,
+                })
+            }
+            .Table(move entries)
+        },
+    }
+}

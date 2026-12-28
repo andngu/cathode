@@ -1,0 +1,799 @@
+/// Skills-over-MCP thin CLI client subcommands (`state`, `eval`, `screenshot`, `help`).
+///
+/// Talks directly to the running `cathode` daemon over HTTP JSON-RPC (`POST /mcp`)
+/// using `CATHODE_BIND`, `CATHODE_PORT`, and `CATHODE_TOKEN` (falling back to
+/// `$XDG_CONFIG_HOME/cathode/env` or `$HOME/.config/cathode/env` when `CATHODE_TOKEN`
+/// is not set in the environment).
+namespace cathode
+
+priv const CLI_MAX_STDIN_BYTES: u64 = 65_536u64
+priv const CLI_DEFAULT_HTTP_TIMEOUT_MS: u64 = 15_000u64
+
+@derive(Eq)
+priv struct CliEndpoint {
+    url: str = "",
+    token: str = "",
+}
+
+@derive(Eq)
+priv struct CliStateArgs {
+    device: str = "",
+}
+
+@derive(Eq)
+priv struct CliEvalArgs {
+    device: str = "",
+    macro_name: str = "",
+    save_as: str = "",
+    args_json: str = "",
+    include_diff: bool = false,
+    timeout_ms: u64 = 0u64,
+    code: str = "",
+    has_code: bool = false,
+}
+
+@derive(Eq)
+priv struct CliScreenshotArgs {
+    device: str = "",
+    max_width: u64 = 0u64,
+    output_path: str = "",
+}
+
+@derive(Eq)
+priv struct CliPairArgs {
+    device: str = "",
+}
+
+@derive(Eq)
+priv struct CliImageData {
+    mime_type: str = "",
+    data_base64: str = "",
+}
+
+priv fn cli_help_text() -> str {
+    let b = std.bytes.Bytes.with_capacity(768u64)
+    b.push_str("Usage: cathode [command] [options]\n\n")
+    b.push_str("Commands:\n")
+    b.push_str("  (no args)                 Start the Cathode MCP HTTP daemon\n")
+    b.push_str("  pair [--device <name>]    Pair with an Android TV over TLS\n")
+    b.push_str("  state [--device <name>]   Read current TV state as compact JSON\n")
+    b.push_str("  eval [options] [<code>]   Run a Lua script or saved macro (reads stdin if omitted)\n")
+    b.push_str("      --device <name>       Target TV device name\n")
+    b.push_str("      --macro <name>        Replay a saved local Lua macro\n")
+    b.push_str("      --save-as <name>      Save script as a local macro on success\n")
+    b.push_str("      --args <json>         JSON object exposed as global args in Lua\n")
+    b.push_str("      --diff                Include compact post-eval UI diff\n")
+    b.push_str("      --timeout <ms>        Timeout in ms (1..20000, default 10000)\n")
+    b.push_str("  screenshot [options]      Capture a TV screenshot\n")
+    b.push_str("      --device <name>       Target TV device name\n")
+    b.push_str("      --max-width <n>       Maximum width in pixels (1..4096, default 1280)\n")
+    b.push_str("      -o <file>             Write decoded image bytes to file\n")
+    b.push_str("  help, --help, -h          Show this help message\n")
+    b.into_str_lossy()
+}
+
+priv fn cli_parse_u64(raw: str) -> Option<u64> {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > 10u64 { return .None }
+    let val: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        val = val * 10u64 + (b - '0').to_u64()
+    }
+    .Some(val)
+}
+
+priv fn cli_strip_quotes(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n: u64 = trimmed.len()
+    if n >= 2u64 {
+        let first = trimmed.byte(0u64)
+        let last = trimmed.byte(n - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return trimmed[1u64..n - 1u64].clone()
+        }
+    }
+    trimmed.clone()
+}
+
+priv fn cli_parse_env_file(text: str) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let n: u64 = text.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let eol: u64 = pos
+        while eol < n && text.byte(eol) != '\n' {
+            eol += 1u64
+        }
+        let line: str = text[pos..eol].trim().clone()
+        pos = if eol < n { eol + 1u64 } else { n }
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("export ") {
+            line = line[7u64..line.len()].trim().clone()
+        }
+        let eq: u64 = std.text.find_byte_in(line, 0u64, line.len(), '=')
+        if eq == 0u64 || eq >= line.len() {
+            continue
+        }
+        let key: str = line[0u64..eq].trim().clone()
+        let val: str = cli_strip_quotes(line[eq + 1u64..line.len()].clone())
+        if !key.is_empty() {
+            pairs.push((key, val))
+        }
+    }
+    pairs
+}
+
+priv fn cli_env_lookup(pairs: Vec<(str, str)>, key: str) -> str {
+    let found: str = ""
+    for i in 0u64..pairs.len() {
+        if pairs[i].0 == key {
+            found = pairs[i].1.clone()
+        }
+    }
+    found
+}
+
+priv fn cli_load_env_file_pairs() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let base: str = resolve_config_base_dir()
+    if base.is_empty() { return [] }
+    let path: str = "$base/cathode/env"
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed { .. } => return [],
+    }
+    cli_parse_env_file(text)
+}
+
+priv fn cli_resolve_endpoint() -> Result<CliEndpoint, str> needs { std.sys.Env, std.sys.Fs } {
+    let token: str = std.sys.Env.var("CATHODE_TOKEN") ?? ""
+    let bind_raw: str = std.sys.Env.var("CATHODE_BIND") ?? ""
+    let port_raw: str = std.sys.Env.var("CATHODE_PORT") ?? ""
+
+    if token.is_empty() {
+        let file_pairs = cli_load_env_file_pairs()
+        token = cli_env_lookup(file_pairs, "CATHODE_TOKEN")
+        if bind_raw.is_empty() {
+            bind_raw = cli_env_lookup(file_pairs, "CATHODE_BIND")
+        }
+        if port_raw.is_empty() {
+            port_raw = cli_env_lookup(file_pairs, "CATHODE_PORT")
+        }
+    }
+
+    if !is_valid_bearer_token(token) {
+        return .Err("CATHODE_TOKEN is not set (checked environment and ~/.config/cathode/env)")
+    }
+
+    let bind_text: str = if bind_raw.is_empty() {
+        "127.0.0.1"
+    } else {
+        let .Ok(ip) = try std.sys.Ipv4Addr.parse(bind_raw) else {
+            return .Err("invalid CATHODE_BIND IPv4 address: $bind_raw")
+        }
+        if !is_allowed_bind_ipv4(ip) {
+            return .Err("CATHODE_BIND must be loopback, RFC 1918, or Tailscale IPv4: $bind_raw")
+        }
+        ip.text()
+    }
+
+    let port: u16 = if port_raw.is_empty() {
+        GATEWAY_DEFAULT_PORT
+    } else {
+        let .Some(p) = parse_strict_port(port_raw) else {
+            return .Err("invalid CATHODE_PORT: $port_raw")
+        }
+        p
+    }
+
+    .Ok(CliEndpoint {
+        url: "http://$bind_text:$port/mcp",
+        token,
+    })
+}
+
+priv fn cli_parse_pair_args(args: Vec<str>) -> Result<CliPairArgs, str> {
+    let out = CliPairArgs {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--device" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --device")
+            }
+            out.device = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return .Err("unknown option for pair: ${args[i]}")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn cli_parse_state_args(args: Vec<str>) -> Result<CliStateArgs, str> {
+    let out = CliStateArgs {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--device" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --device")
+            }
+            out.device = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return .Err("unknown option for state: ${args[i]}")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn cli_parse_eval_args(args: Vec<str>) -> Result<CliEvalArgs, str> {
+    let out = CliEvalArgs {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--device" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --device") }
+            out.device = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--macro" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --macro") }
+            out.macro_name = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--save-as" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --save-as") }
+            out.save_as = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--args" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --args") }
+            let raw_args = args[i + 1u64].clone()
+            let .Ok(doc) = try std.json.Doc.parse_with(raw_args, gateway_strict_json_options()) else {
+                return .Err("--args must be a valid JSON object")
+            }
+            if !doc.root().is_object() {
+                return .Err("--args must be a JSON object")
+            }
+            out.args_json = raw_args
+            i += 2u64
+        } else if arg == "--diff" {
+            out.include_diff = true
+            i += 1u64
+        } else if arg == "--timeout" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --timeout") }
+            let .Some(ms) = cli_parse_u64(args[i + 1u64]) else {
+                return .Err("--timeout must be an integer between 1 and 20000")
+            }
+            if ms == 0u64 || ms > GATEWAY_MAX_EVAL_TIMEOUT_MS {
+                return .Err("--timeout must be between 1 and 20000")
+            }
+            out.timeout_ms = ms
+            i += 2u64
+        } else if arg.starts_with("-") {
+            return .Err("unknown option for eval: $arg")
+        } else {
+            if out.has_code {
+                return .Err("unexpected extra positional argument: $arg")
+            }
+            out.code = arg
+            out.has_code = true
+            i += 1u64
+        }
+    }
+    if out.has_code && !out.macro_name.is_empty() {
+        return .Err("eval accepts either <code> or --macro, not both")
+    }
+    .Ok(out)
+}
+
+priv fn cli_parse_screenshot_args(args: Vec<str>) -> Result<CliScreenshotArgs, str> {
+    let out = CliScreenshotArgs {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--device" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --device") }
+            out.device = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--max-width" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --max-width") }
+            let .Some(w) = cli_parse_u64(args[i + 1u64]) else {
+                return .Err("--max-width must be an integer between 1 and 4096")
+            }
+            if w == 0u64 || w > GATEWAY_MAX_SCREENSHOT_WIDTH {
+                return .Err("--max-width must be between 1 and 4096")
+            }
+            out.max_width = w
+            i += 2u64
+        } else if arg == "-o" || arg == "--output" {
+            if i + 1u64 >= args.len() { return .Err("missing value for $arg") }
+            out.output_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return .Err("unknown option for screenshot: $arg")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn cli_build_mcp_call_body(tool_name: str, arguments_json: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(arguments_json.len() + 96u64)
+    buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":")
+    std.json.push_str(mut buf, tool_name)
+    buf.push_str(",\"arguments\":")
+    buf.push_str(arguments_json)
+    buf.push_str("}}")
+    buf.into_str_lossy()
+}
+
+priv fn cli_build_state_arguments(parsed: CliStateArgs) -> str {
+    if parsed.device.is_empty() {
+        return "{}"
+    }
+    "{\"device\":${std.json.encode(parsed.device)}}"
+}
+
+priv fn cli_build_eval_arguments(parsed: CliEvalArgs) -> str {
+    let buf = std.bytes.Bytes.with_capacity(parsed.code.len() + 128u64)
+    buf.push_byte('{')
+    let first: bool = true
+    if !parsed.device.is_empty() {
+        buf.push_str("\"device\":")
+        std.json.push_str(mut buf, parsed.device)
+        first = false
+    }
+    if !parsed.macro_name.is_empty() {
+        if !first { buf.push_byte(',') }
+        buf.push_str("\"macro\":")
+        std.json.push_str(mut buf, parsed.macro_name)
+        first = false
+    } else if parsed.has_code {
+        if !first { buf.push_byte(',') }
+        buf.push_str("\"code\":")
+        std.json.push_str(mut buf, parsed.code)
+        first = false
+    }
+    if !parsed.save_as.is_empty() {
+        if !first { buf.push_byte(',') }
+        buf.push_str("\"save_as\":")
+        std.json.push_str(mut buf, parsed.save_as)
+        first = false
+    }
+    if !parsed.args_json.is_empty() {
+        if !first { buf.push_byte(',') }
+        buf.push_str("\"args\":")
+        buf.push_str(parsed.args_json)
+        first = false
+    }
+    if parsed.include_diff {
+        if !first { buf.push_byte(',') }
+        buf.push_str("\"include_diff\":true")
+        first = false
+    }
+    if parsed.timeout_ms > 0u64 {
+        if !first { buf.push_byte(',') }
+        buf.push_str("\"timeout_ms\":${parsed.timeout_ms}")
+    }
+    buf.push_byte('}')
+    buf.into_str_lossy()
+}
+
+priv fn cli_build_screenshot_arguments(parsed: CliScreenshotArgs) -> str {
+    let buf = std.bytes.Bytes.with_capacity(96u64)
+    buf.push_byte('{')
+    let first: bool = true
+    if !parsed.device.is_empty() {
+        buf.push_str("\"device\":")
+        std.json.push_str(mut buf, parsed.device)
+        first = false
+    }
+    if parsed.max_width > 0u64 {
+        if !first { buf.push_byte(',') }
+        buf.push_str("\"max_width\":${parsed.max_width}")
+    }
+    buf.push_byte('}')
+    buf.into_str_lossy()
+}
+
+priv fn cli_extract_mcp_text_result(raw_body: str) -> Result<str, str> {
+    let .Ok(doc) = try std.json.Doc.parse_with(raw_body, gateway_strict_json_options()) else {
+        return .Err("daemon returned invalid JSON")
+    }
+    let root = doc.root()
+    if root.get("error") is .Some(rpc_err) && !rpc_err.is_null() {
+        if rpc_err.is_object() {
+            if rpc_err.get("message") is .Some(m) && m.as_str() is .Some(s) {
+                return .Err(s)
+            }
+        }
+        if rpc_err.as_str() is .Some(s) {
+            return .Err(s)
+        }
+        return .Err("JSON-RPC error")
+    }
+    let .Some(res) = root.get("result") else {
+        return .Err("daemon response missing result")
+    }
+    let is_err: bool = match res.get("isError") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if is_err {
+        if res.get("content") is .Some(content)
+            && content.at(0u64) is .Some(first)
+            && first.get("text") is .Some(t)
+            && t.as_str() is .Some(msg)
+        {
+            return .Err(msg)
+        }
+        return .Err("tool error")
+    }
+    if res.get("content") is .Some(content)
+        && content.at(0u64) is .Some(first)
+        && first.get("text") is .Some(t)
+        && t.as_str() is .Some(text)
+    {
+        return .Ok(text)
+    }
+    if res.get("structuredContent") is .Some(sc) {
+        if (try std.bytes.to_str(sc.raw_bytes())) is .Ok(s) {
+            return .Ok(s)
+        }
+    }
+    .Err("daemon response missing text content")
+}
+
+priv fn cli_extract_mcp_image_result(raw_body: str) -> Result<CliImageData, str> {
+    let .Ok(doc) = try std.json.Doc.parse_with(raw_body, gateway_strict_json_options()) else {
+        return .Err("daemon returned invalid JSON")
+    }
+    let root = doc.root()
+    if root.get("error") is .Some(rpc_err) && !rpc_err.is_null() {
+        if rpc_err.is_object() {
+            if rpc_err.get("message") is .Some(m) && m.as_str() is .Some(s) {
+                return .Err(s)
+            }
+        }
+        return .Err("JSON-RPC error")
+    }
+    let .Some(res) = root.get("result") else {
+        return .Err("daemon response missing result")
+    }
+    let is_err: bool = match res.get("isError") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if is_err {
+        if res.get("content") is .Some(content)
+            && content.at(0u64) is .Some(first)
+            && first.get("text") is .Some(t)
+            && t.as_str() is .Some(msg)
+        {
+            return .Err(msg)
+        }
+        return .Err("screenshot error")
+    }
+    let .Some(content) = res.get("content") else {
+        return .Err("daemon response missing content")
+    }
+    let .Some(first) = content.at(0u64) else {
+        return .Err("daemon response content is empty")
+    }
+    let .Some(mime_node) = first.get("mimeType") else {
+        return .Err("screenshot response missing mimeType")
+    }
+    let .Some(mime_type) = mime_node.as_str() else {
+        return .Err("screenshot response mimeType is not a string")
+    }
+    let .Some(data_node) = first.get("data") else {
+        return .Err("screenshot response missing data")
+    }
+    let .Some(data_base64) = data_node.as_str() else {
+        return .Err("screenshot response data is not a string")
+    }
+    .Ok(CliImageData { mime_type, data_base64 })
+}
+
+priv fn cli_base64_val(b: u8) -> i16 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i16() }
+    if b >= 'a' && b <= 'z' { return (b - 'a' + 26u8).to_i16() }
+    if b >= '0' && b <= '9' { return (b - '0' + 52u8).to_i16() }
+    if b == '+' { return 62i16 }
+    if b == '/' { return 63i16 }
+    -1i16
+}
+
+priv fn cli_base64_decode(input: str) -> Option<std.bytes.Bytes> {
+    let n: u64 = input.len()
+    let out = std.bytes.Bytes.with_capacity((n / 4u64) * 3u64 + 3u64)
+    let buf: u32 = 0u32
+    let bits: u32 = 0u32
+    let pad: u32 = 0u32
+    for i in 0u64..n {
+        let b: u8 = input.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        if b == '=' {
+            pad += 1u32
+            continue
+        }
+        if pad > 0u32 {
+            return .None
+        }
+        let v: i16 = cli_base64_val(b)
+        if v < 0i16 {
+            return .None
+        }
+        buf = (buf << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push_byte(((buf >> bits) & 255u32).to_u8())
+        }
+    }
+    if pad > 2u32 {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn cli_read_stdin(limit: u64) -> str needs { std.sys.Stdio } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < limit {
+        let n = std.sys.Stdio.read_in(mut data) ?? break
+        if n == 0u64 { break }
+    }
+    if data.len() > limit {
+        return data.to_str_range(0u64, limit) ?? ""
+    }
+    data.into_str_lossy()
+}
+
+priv fn cli_post_mcp(endpoint: CliEndpoint, body: str, timeout_ms: u64) -> Result<str, str> needs { http.Client } {
+    let timeout = http.ClientTimeout {
+        connect_ms: std.num.min(timeout_ms, 5_000u64),
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    let req = http.ClientRequest.post(endpoint.url)
+        .with_json_body(body)
+        .with_timeout(timeout)
+        .with_bearer(endpoint.token) ?? return .Err("invalid bearer token")
+    let req2 = req.with_header("Accept", "application/json") ?? return .Err("failed to set Accept header")
+    let req3 = req2.with_header("MCP-Protocol-Version", "2025-11-25") ?? return .Err("failed to set protocol header")
+    let resp = match try http.Client.execute(req3) {
+        .Ok(r) => r,
+        .Err(.Request { kind: .Timeout { .. }, .. }) => return .Err("request timed out connecting to ${endpoint.url}"),
+        .Err(_) => return .Err("could not reach cathode daemon at ${endpoint.url}"),
+    }
+    let text: str = resp.text() ?? return .Err("daemon returned non-UTF-8 response")
+    if !resp.is_ok() {
+        if (try std.json.Doc.parse_with(text, gateway_strict_json_options())) is .Ok(d) {
+            if d.root().get("error") is .Some(e) && e.as_str() is .Some(msg) {
+                return .Err("HTTP ${resp.status}: $msg")
+            }
+        }
+        return .Err("HTTP ${resp.status} from ${endpoint.url}")
+    }
+    .Ok(text)
+}
+
+priv fn cli_run_state(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError } {
+    let parsed = match cli_parse_state_args(args) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode state: $msg")
+            return 2u8
+        }
+    }
+    let endpoint = match cli_resolve_endpoint() {
+        .Ok(ep) => ep,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode state: $msg")
+            return 1u8
+        }
+    }
+    let body = cli_build_mcp_call_body("tv_state", cli_build_state_arguments(parsed))
+    let raw = match cli_post_mcp(endpoint, body, CLI_DEFAULT_HTTP_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode state: $msg")
+            return 1u8
+        }
+    }
+    match cli_extract_mcp_text_result(raw) {
+        .Ok(text) => {
+            std.sys.Stdio.write_out("$text\n")?
+            0u8
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode state: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cli_run_eval(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError } {
+    let parsed = match cli_parse_eval_args(args) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode eval: $msg")
+            return 2u8
+        }
+    }
+    if !parsed.has_code && parsed.macro_name.is_empty() {
+        let stdin_code = cli_read_stdin(CLI_MAX_STDIN_BYTES)
+        if stdin_code.trim().is_empty() {
+            std.sys.Stdio.eprintln("cathode eval: provide Lua code as an argument, via stdin, or use --macro <name>")
+            return 2u8
+        }
+        parsed.code = stdin_code
+        parsed.has_code = true
+    }
+    let endpoint = match cli_resolve_endpoint() {
+        .Ok(ep) => ep,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode eval: $msg")
+            return 1u8
+        }
+    }
+    let eval_ms: u64 = if parsed.timeout_ms > 0u64 { parsed.timeout_ms } else { GATEWAY_DEFAULT_EVAL_TIMEOUT_MS }
+    let http_ms: u64 = std.num.max(eval_ms + 5_000u64, CLI_DEFAULT_HTTP_TIMEOUT_MS)
+    let body = cli_build_mcp_call_body("tv_eval", cli_build_eval_arguments(parsed))
+    let raw = match cli_post_mcp(endpoint, body, http_ms) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode eval: $msg")
+            return 1u8
+        }
+    }
+    match cli_extract_mcp_text_result(raw) {
+        .Ok(text) => {
+            std.sys.Stdio.write_out("$text\n")?
+            0u8
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode eval: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cli_run_screenshot(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError } {
+    let parsed = match cli_parse_screenshot_args(args) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode screenshot: $msg")
+            return 2u8
+        }
+    }
+    let endpoint = match cli_resolve_endpoint() {
+        .Ok(ep) => ep,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode screenshot: $msg")
+            return 1u8
+        }
+    }
+    let body = cli_build_mcp_call_body("tv_screenshot", cli_build_screenshot_arguments(parsed))
+    let raw = match cli_post_mcp(endpoint, body, CLI_DEFAULT_HTTP_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode screenshot: $msg")
+            return 1u8
+        }
+    }
+    let img = match cli_extract_mcp_image_result(raw) {
+        .Ok(im) => im,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode screenshot: $msg")
+            return 1u8
+        }
+    }
+    let .Some(decoded) = cli_base64_decode(img.data_base64) else {
+        std.sys.Stdio.eprintln("cathode screenshot: daemon returned invalid base64 image data")
+        return 1u8
+    }
+    let byte_len: u64 = decoded.len()
+    if !parsed.output_path.is_empty() {
+        try {
+            std.sys.Fs.write_atomic(parsed.output_path, decoded.view_of())?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("cathode screenshot: failed to write $path ($kind)")
+                return 1u8
+            }
+        }
+        let meta = "{\"path\":${std.json.encode(parsed.output_path)},\"mimeType\":${std.json.encode(img.mime_type)},\"bytes\":$byte_len}\n"
+        std.sys.Stdio.write_out(meta)?
+        return 0u8
+    }
+    let meta = "{\"mimeType\":${std.json.encode(img.mime_type)},\"bytes\":$byte_len}\n"
+    std.sys.Stdio.write_out(meta)?
+    0u8
+}
+
+test "cli: env file parser handles comments, export, and quotes" {
+    let raw = "# Cathode config\nexport CATHODE_TOKEN=\"tok_123\"\nCATHODE_BIND='127.0.0.1'\nCATHODE_PORT=9000\n\nINVALID_LINE\n"
+    let pairs = cli_parse_env_file(raw)
+    assert cli_env_lookup(pairs, "CATHODE_TOKEN") == "tok_123"
+    assert cli_env_lookup(pairs, "CATHODE_BIND") == "127.0.0.1"
+    assert cli_env_lookup(pairs, "CATHODE_PORT") == "9000"
+    assert cli_env_lookup(pairs, "MISSING") == ""
+}
+
+test "cli: argument parsers validate state, eval, screenshot, and pair flags" {
+    let st = cli_parse_state_args(["state", "--device", "living_room"]).ok().get()?
+    assert st.device == "living_room"
+    assert cli_build_state_arguments(st) == r#"{"device":"living_room"}"#
+    assert cli_parse_state_args(["state", "--device"]) is .Err(_)
+    assert cli_parse_state_args(["state", "--bogus"]) is .Err(_)
+
+    let ev = cli_parse_eval_args([
+        "eval",
+        "--device", "bedroom",
+        "--save-as", "home_nav",
+        "--args", r#"{"q":"matrix"}"#,
+        "--diff",
+        "--timeout", "5000",
+        "return tv.state()",
+    ]).ok().get()?
+    assert ev.device == "bedroom"
+    assert ev.save_as == "home_nav"
+    assert ev.args_json == r#"{"q":"matrix"}"#
+    assert ev.include_diff
+    assert ev.timeout_ms == 5000u64
+    assert ev.has_code
+    assert ev.code == "return tv.state()"
+    let ev_json = cli_build_eval_arguments(ev)
+    let ev_doc = std.json.Doc.parse(ev_json)?
+    assert ev_doc.root().get("device").get()?.as_str() == .Some("bedroom")
+    assert ev_doc.root().get("save_as").get()?.as_str() == .Some("home_nav")
+    assert ev_doc.root().get("include_diff").get()?.as_bool() == .Some(true)
+    assert ev_doc.root().get("timeout_ms").get()?.as_u64() == .Some(5000u64)
+    assert ev_doc.root().get("args").get()?.get("q").get()?.as_str() == .Some("matrix")
+
+    // Mutually exclusive code and --macro.
+    assert cli_parse_eval_args(["eval", "--macro", "m1", "return 1"]) is .Err(_)
+    // Invalid --args / --timeout.
+    assert cli_parse_eval_args(["eval", "--args", "not-json", "return 1"]) is .Err(_)
+    assert cli_parse_eval_args(["eval", "--args", "[1,2]", "return 1"]) is .Err(_)
+    assert cli_parse_eval_args(["eval", "--timeout", "0", "return 1"]) is .Err(_)
+    assert cli_parse_eval_args(["eval", "--timeout", "20001", "return 1"]) is .Err(_)
+
+    let sh = cli_parse_screenshot_args(["screenshot", "--device", "tv1", "--max-width", "800", "-o", "out.png"]).ok().get()?
+    assert sh.device == "tv1"
+    assert sh.max_width == 800u64
+    assert sh.output_path == "out.png"
+    assert cli_build_screenshot_arguments(sh) == r#"{"device":"tv1","max_width":800}"#
+    assert cli_parse_screenshot_args(["screenshot", "--max-width", "4097"]) is .Err(_)
+
+    let pr = cli_parse_pair_args(["pair", "--device", "living_room"]).ok().get()?
+    assert pr.device == "living_room"
+    assert cli_parse_pair_args(["pair", "--device"]) is .Err(_)
+}
+
+test "cli: MCP response extractors and base64 decoder" {
+    let ok_text = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"power\":\"on\"}"}]}}"#
+    assert cli_extract_mcp_text_result(ok_text) == .Ok(r#"{"power":"on"}"#)
+
+    let err_tool = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"unknown_device"}]}}"#
+    assert cli_extract_mcp_text_result(err_tool) == .Err("unknown_device")
+
+    let err_rpc = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid params"}}"#
+    assert cli_extract_mcp_text_result(err_rpc) == .Err("invalid params")
+
+    let ok_img = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"image","data":"SGVsbG8h","mimeType":"image/png"}]}}"#
+    let img = cli_extract_mcp_image_result(ok_img).ok().get()?
+    assert img.mime_type == "image/png"
+    assert img.data_base64 == "SGVsbG8h"
+
+    let decoded = cli_base64_decode("SGVsbG8h").get()?
+    assert decoded.into_str_lossy() == "Hello!"
+    assert cli_base64_decode("YWJj").get()?.into_str_lossy() == "abc"
+    assert cli_base64_decode("YQ==").get()?.into_str_lossy() == "a"
+    assert cli_base64_decode("YWI=").get()?.into_str_lossy() == "ab"
+    assert cli_base64_decode("!!!invalid!!!") is .None
+}

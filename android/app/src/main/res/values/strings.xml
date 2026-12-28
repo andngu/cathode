@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cathode Bridge</string>
+    <string name="accessibility_service_label">Cathode TV Bridge</string>
+    <string name="media_listener_service_label">Cathode Media Session Listener</string>
+    <string name="accessibility_service_summary">Local authenticated TV accessibility bridge for Cathode</string>
+    <string name="accessibility_service_description">Exposes an authenticated local HTTP and WebSocket bridge on an explicitly configured private LAN or Tailscale IP address for Cathode Android TV control.</string>
+    <string name="notification_channel_name">Cathode Bridge Service</string>
+    <string name="notification_channel_desc">Minimal status notification while the Cathode TV accessibility bridge server is active.</string>
+    <string name="notification_title">Cathode Bridge Active</string>
+    <string name="a11y_connected">Accessibility service connected</string>
+    <string name="a11y_disabled">Enable the accessibility service in Android Settings</string>
+    <string name="server_running">Listening on http://%1$s:%2$d  •  WebSocket clients %3$d</string>
+    <string name="server_waiting">Waiting for the local interface %1$s:%2$d</string>
+    <string name="server_error">Server error — %1$s</string>
+    <string name="server_stopped">Server stopped — %1$s</string>
+    <string name="endpoint_enabled">%1$s  •  Enabled</string>
+    <string name="endpoint_disabled">%1$s  •  Disabled</string>
+    <string name="start_bridge">Start Bridge Server</string>
+    <string name="stop_bridge">Stop Bridge Server</string>
+    <string name="current_port">Port %1$d</string>
+    <string name="token_missing">Generate or provision a token before starting the server.</string>
+    <string name="reveal_token">Reveal Token</string>
+    <string name="hide_token">Hide Token</string>
+    <string name="token_visible">Token (%1$s)\n%2$s\n%3$s</string>
+    <string name="token_masked">Token (%1$s)  %2$s</string>
+</resources>

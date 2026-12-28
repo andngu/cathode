@@ -1,0 +1,11 @@
+/// `cathode.sandbox`: capability-sandboxed Lua 5.1 runtime for Cathode `tv_eval` scripts,
+/// built on `anomalyco/blood` v0.0.25 `pkg/lua` (`caps: []`).
+Package {
+    name: "cathode.sandbox"
+    src: "."
+    caps: []
+    test_caps: [.Random]
+    deps: [
+        Dep { name: "lua", source: .Blood, caps: [] }
+    ]
+}

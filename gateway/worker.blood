@@ -1,0 +1,130 @@
+namespace cathode
+
+// One request in flight per worker. The VM never receives network addresses,
+// tokens or certificate paths. Code, arguments and results are compact JSON,
+// so a newline unambiguously terminates each message on the private pipes.
+@derive(std.Json)
+priv struct Invocation {
+    method: str
+    args: str
+}
+
+@derive(std.Json)
+priv struct EvalPayload {
+    code: str
+    args: str
+}
+
+priv fn read_line(limit: u64) -> str needs { std.sys.Stdio } {
+    let data = std.bytes.Bytes.new()
+    while data.len() <= limit {
+        let n = std.sys.Stdio.read_in(mut data) ?? return ""
+        if n == 0 { return "" }
+        if data.byte(data.len() - 1) == '\n' {
+            return data.to_str_range(0, data.len() - 1) ?? ""
+        }
+    }
+    ""
+}
+
+priv layer TvHost: cathode.sandbox.TvCallback needs { std.sys.Stdio } {
+    fn invoke(method: str, args_json: str) -> str {
+        let line = std.json.encode(Invocation { method: method.clone(), args: args_json.clone() })
+        std.sys.Stdio.write_out("$line\n") ?? return failure("gateway_unavailable")
+        read_line(4_194_304)
+    }
+}
+
+priv fn supervise_eval(
+    mut proc: std.sys.PipeChild,
+    code: str,
+    args_json: str,
+    mut nav: Navigation,
+) -> str
+    needs { std.sys.Process, std.sys.Clock, RemoteClient, InspectionClient, SubtitleLookup }
+    fails { std.sys.IoError } {
+    let payload = std.json.encode(EvalPayload { code: code.clone(), args: args_json.clone() })
+    proc.write_all("$payload\n")?
+    loop {
+        let data = std.bytes.Bytes.new()
+        while data.len() == 0 || data.byte(data.len() - 1) != '\n' {
+            if proc.read_some(mut data)? == 0 || data.len() > 2_000_000 {
+                return failure("worker_failed")
+            }
+        }
+        let line = data.to_str_range(0, data.len() - 1) ?? return failure("worker_failed")
+        if line.starts_with("=") { return line[1..line.len()].clone() }
+        let call = std.json.decode<Invocation>(line) ?? return failure("worker_failed")
+        let reply = dispatch(mut nav, call.method, call.args)
+        proc.write_all("$reply\n")?
+    }
+}
+
+priv fn run_eval(
+    code: str,
+    args_json: str,
+    timeout_ms: u64,
+    include_diff: bool,
+    last_nodes: std.sync.Shared<std.sync.Mutex<Vec<Node>>>,
+) -> str
+    needs { std.sys.Process, std.sys.Clock, RemoteClient, InspectionClient, SubtitleLookup } {
+    if timeout_ms == 0 || timeout_ms > 20_000 || code.is_empty() || code.len() > 65_536 {
+        return failure("invalid_arguments")
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let prev_before = std.sync.Shared.with_mutex(last_nodes) { saved => saved.clone() }
+    let nav = Navigation { deadline, prev_nodes: prev_before.clone() }
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.env = .Some([])
+    std.sys.arg(mut cmd, "--eval-worker")
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000)
+    let proc = std.sys.spawn_stdin(cmd) ?? return failure("worker_unavailable")
+    let reply = supervise_eval(mut proc, code, args_json, mut nav) catch {
+        err => {
+            proc.abort()
+            return failure(if err.kind is .TimedOut { "timeout" } else { "worker_failed" })
+        }
+    }
+    let out = proc.close() catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return failure("timeout")
+        std.sys.IoError { .. } => return failure("worker_failed")
+    }
+    if !(out.status is .Code { code: 0 }) { return failure("worker_failed") }
+    let value = std.json.Value.parse(reply) ?? return failure("worker_failed")
+    if !value.is_object() { return failure("worker_failed") }
+    if !field(reply, "error").is_null() {
+        let err_str = field(reply, "error").as_str() ?? "error"
+        let logs_val = field(reply, "logs")
+        let logs_field = if !logs_val.is_null() {
+            ",\"logs\":${logs_val.encode()}"
+        } else {
+            ""
+        }
+        let screen_field = ""
+        if err_str == "timeout" || err_str == "stale_ref" {
+            if nav.nodes.is_empty() {
+                let _ = refresh(mut nav, 500u64)
+            }
+            if !nav.nodes.is_empty() {
+                screen_field = ",\"screen\":${std.json.encode(format_compact(nav.nodes))}"
+            }
+        }
+        return "{\"error\":${std.json.encode(err_str)},\"elapsed_ms\":${out.elapsed_ms}$logs_field$screen_field}"
+    }
+    let result = value.get("result") ?? return failure("worker_failed")
+    let logs = value.get("logs") ?? return failure("worker_failed")
+    let diff_field = ""
+    if include_diff {
+        let left = remaining(deadline)
+        if left > 50u64 {
+            let _ = refresh(mut nav, std.num.min(left, 2_000u64))
+        }
+        let diff_str = format_diff(prev_before, nav.nodes)
+        diff_field = ",\"diff\":${std.json.encode(diff_str)}"
+    }
+    if !nav.nodes.is_empty() {
+        let latest = nav.nodes.clone()
+        std.sync.Shared.with_mutex(last_nodes) { mut saved => saved = latest.clone() }
+    }
+    "{\"result\":${result.encode()},\"logs\":${logs.encode()},\"elapsed_ms\":${out.elapsed_ms}$diff_field}"
+}

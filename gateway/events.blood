@@ -1,0 +1,85 @@
+namespace cathode
+
+// Only wake a waiter. Never forward unsolicited screen contents to Lua, and
+// always refetch the authoritative tree after an event or a missed-event timer.
+@derive(Copy)
+priv struct BridgeEvents {
+    online: bool = false
+    pending: bool = false
+    stop: bool = false
+}
+
+priv fn events_stopped(events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>) -> bool {
+    std.sync.Shared.with_mutex(events) { state => state.stop }
+}
+
+priv fn event_stream(events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>, config: DirectConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let url = "ws://${config.url[7..config.url.len()]}/events"
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${config.token}")]
+    let options = http.WsDialConfig {
+        allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 1000,
+        client: http.WsClientConfig { max_frame_bytes: 65536, max_message_bytes: 65536 }
+    }
+    let conn = http.WsConn.connect(url, headers.view_of(), .None, options) ?? return
+    defer conn.abort()
+    std.sync.Shared.with_mutex(events) { mut state => state.online = true }
+    defer std.sync.Shared.with_mutex(events) { mut state => state.online = false }
+    while !events_stopped(events) {
+        match try conn.next_event(std.sys.Clock.now() + 250_000_000) {
+            .Ok(.Some(.Message(.Text(_)))) => {
+                std.sync.Shared.with_mutex(events) { mut state => state.pending = true }
+            },
+            .Ok(.None) | .Ok(.Some(.Closed(_))) => return,
+            .Ok(_) | .Err(.Transport(.Timeout {})) => {},
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn watch_events(events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>, config: DirectConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if config.url.is_empty() { return }
+    while !events_stopped(events) {
+        event_stream(events, config)
+        for _ in 0..20 {
+            if events_stopped(events) { return }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+}
+
+priv fn wait_event_settled(
+    events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>,
+    ms: u64,
+    settle_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    let seen = false
+    let quiet_since = 0u64
+    loop {
+        let (online, pending) = std.sync.Shared.with_mutex(events) { mut state =>
+            let ready = state.pending
+            state.pending = false
+            (state.online, ready)
+        }
+        let now = std.sys.Clock.now()
+        if pending {
+            seen = true
+            quiet_since = now
+            if settle_ms == 0u64 || !online { return true }
+        } else if seen && settle_ms > 0u64 {
+            if now >= quiet_since + settle_ms * 1_000_000 { return true }
+        }
+        let left = remaining(deadline)
+        if left == 0 { return seen }
+        let step = if online { 5u64 } else { DIRECT_POLL_INTERVAL_MS }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(left, step).to_i64()))
+        if !online { return seen }
+    }
+}
+
+priv fn wait_event(events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>, ms: u64) -> bool
+    needs { std.sys.Clock } {
+    wait_event_settled(events, ms, 0u64)
+}

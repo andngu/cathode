@@ -1,0 +1,315 @@
+/// Wire-level tests for pure Blood Android TV Remote v2 and Polo pairing codecs,
+/// verified byte-for-byte against `androidtvremote2==0.3.3` reference vectors.
+namespace atv
+
+priv fn hex(s: str) -> Vec<u8> {
+    std.text.from_hex(s) ?? []
+}
+
+priv fn assert_hex(got: Vec<u8>, want_hex: str) {
+    let want = hex(want_hex)
+    assert std.bytes.eq(got.view_of(), want.view_of())
+}
+
+priv fn receive_ok(mut state: State, payload_hex: str) -> Vec<u8> {
+    let payload = hex(payload_hex)
+    receive(mut state, payload.view_of()) catch {
+        WireError {} => {
+            assert false
+            []
+        },
+    }
+}
+
+priv fn receive_fails(mut state: State, payload: [u8]) -> bool {
+    try {
+        let _ = receive(mut state, payload)?
+        false
+    } catch {
+        WireError {} => true,
+    }
+}
+
+test "default state fields" {
+    let s = State {}
+    assert !s.connected
+    assert s.power is .None
+    assert s.active_app is .None
+    assert s.volume is .None
+    assert s.muted is .None
+}
+
+test "remote v2 handshake negotiates features and marks connected only on remote_start" {
+    let s = State {}
+
+    // 1. Server sends remote_configure with 639 (includes VOICE); client intersects with 615 -> 615.
+    let resp1 = receive_ok(
+        mut s,
+        "0a5108ff04124c0a11534849454c4420416e64726f696420545612064e56494449411801220231312a24636f6d2e676f6f676c652e616e64726f69642e74762e72656d6f74652e736572766963653203352e30",
+    )
+    assert_hex(resp1, "0a1c08e704121718012201312a0961747672656d6f74653205312e302e30")
+    assert !s.connected
+    assert s.power is .None
+    assert s.active_features == 615
+
+    // 2. Server sends remote_set_active; client echoes negotiated active_features (615).
+    let resp2 = receive_ok(mut s, "120308ff04")
+    assert_hex(resp2, "120308e704")
+    assert !s.connected
+    assert s.power is .None
+
+    // 3. Ping before remote_start responds with matching val1 and does not set connected.
+    let pong = receive_ok(mut s, "4202082a")
+    assert_hex(pong, "4a02082a")
+    assert !s.connected
+
+    // 4. Volume update before remote_start updates volume/muted but does not set connected.
+    let vol_resp = receive_ok(mut s, "9203043019380c")
+    assert vol_resp.is_empty()
+    assert !s.connected
+    assert s.volume == .Some(12u64)
+    assert s.volume_max == .Some(25u64)
+    assert s.muted == .Some(false)
+
+    // 5. remote_start(false) marks connected and power=false (TV in standby).
+    let start_off = receive_ok(mut s, "c20200")
+    assert start_off.is_empty()
+    assert s.connected
+    assert s.power == .Some(false)
+
+    // 6. remote_start(true) keeps connected and sets power=true.
+    let start_on = receive_ok(mut s, "c202020801")
+    assert start_on.is_empty()
+    assert s.connected
+    assert s.power == .Some(true)
+}
+
+test "remote_configure feature intersection with subset and zero" {
+    let s1 = State {}
+    let r1 = receive_ok(mut s1, "0a03088304") // code1 = 515
+    assert_hex(r1, "0a1c088304121718012201312a0961747672656d6f74653205312e302e30")
+    assert s1.active_features == 515
+    assert !s1.connected
+
+    let s2 = State {}
+    let r2 = receive_ok(mut s2, "0a00") // code1 = 0
+    assert_hex(r2, "0a19121718012201312a0961747672656d6f74653205312e302e30")
+    assert s2.active_features == 0
+    let a2 = receive_ok(mut s2, "120308ff04")
+    assert_hex(a2, "1200")
+}
+
+test "ping responses handle positive, zero, and negative val1" {
+    let s = State {}
+    assert_hex(receive_ok(mut s, "4202082a"), "4a02082a")
+    assert_hex(receive_ok(mut s, "4200"), "4a00")
+    assert_hex(receive_ok(mut s, "420b08fbffffffffffffffff01"), "4a0b08fbffffffffffffffff01")
+    assert !s.connected
+}
+
+test "volume updates including muted zero level" {
+    let s = State {}
+    assert receive_ok(mut s, "92030430644001").is_empty()
+    assert s.volume == .Some(0u64)
+    assert s.volume_max == .Some(100u64)
+    assert s.muted == .Some(true)
+    assert !s.connected
+}
+
+test "ime state transitions and counter fallback match androidtvremote2" {
+    let s = State {}
+
+    // Batch edit before inject sets fallback counters.
+    assert receive_ok(mut s, "aa01040805100b").is_empty()
+    assert s.ime_counter == 5
+    assert s.ime_field_counter == 11
+    assert !s.has_ime_counter
+    assert !s.has_ime_field_counter
+
+    // Key inject updates active_app and authoritative non-zero counters.
+    assert receive_ok(mut s, "a201190a130803620f636f6d2e737472656d696f2e6f6e6512020809").is_empty()
+    assert s.active_app == .Some("com.stremio.one")
+    assert s.ime_counter == 3
+    assert s.ime_field_counter == 9
+    assert s.has_ime_counter
+    assert s.has_ime_field_counter
+
+    // Batch edit does NOT overwrite authoritative counters.
+    assert receive_ok(mut s, "aa01040805100b").is_empty()
+    assert s.ime_counter == 3
+    assert s.ime_field_counter == 9
+
+    // Show request without status leaves field counter untouched.
+    assert receive_ok(mut s, "b20100").is_empty()
+    assert s.ime_field_counter == 9
+
+    // Show request with status updates field counter.
+    assert receive_ok(mut s, "b201041202080e").is_empty()
+    assert s.ime_field_counter == 14
+    assert s.has_ime_field_counter
+
+    // Text encoding uses current counters and Unicode character count ("café" = 4 chars, 5 bytes).
+    assert_hex(text(s, "café"), "aa01150803100e1a0f0801120b080410041a05636166c3a9")
+
+    // Empty inject clears active_app to .None and resets has_* so batch edit fallback works again.
+    assert receive_ok(mut s, "a201040a001200").is_empty()
+    assert s.active_app is .None
+    assert s.ime_counter == 0
+    assert s.ime_field_counter == 0
+    assert !s.has_ime_counter
+    assert !s.has_ime_field_counter
+
+    assert receive_ok(mut s, "aa01040805100b").is_empty()
+    assert s.ime_counter == 5
+    assert s.ime_field_counter == 11
+    assert !s.connected
+}
+
+test "unhandled valid remote messages return empty response and preserve state" {
+    let s = State {}
+    assert receive_ok(mut s, "").is_empty()
+    assert receive_ok(mut s, "1a020801").is_empty() // remote_error
+    assert receive_ok(mut s, "f201020807").is_empty() // remote_voice_begin
+    assert receive_ok(mut s, "0801").is_empty() // mismatched wire type on field 1 skipped as unknown
+    assert !s.connected
+}
+
+test "malformed payloads fail WireError without mutating state" {
+    let s = State { connected: true, power: .Some(true), active_features: 615 }
+    let before = State { connected: true, power: .Some(true), active_features: 615 }
+
+    // Truncated varint
+    assert receive_fails(mut s, [0x08u8, 0x80u8])
+    // Invalid field number 0
+    assert receive_fails(mut s, [0x00u8, 0x01u8])
+    // Invalid wire type 6
+    assert receive_fails(mut s, [0x0eu8])
+    // Length out of bounds
+    assert receive_fails(mut s, [0x0au8, 0x10u8, 0x08u8, 0x01u8])
+    // Truncated nested submessage inside remote_start
+    assert receive_fails(mut s, [0xc2u8, 0x02u8, 0x02u8, 0x08u8, 0x80u8])
+    // Invalid UTF-8 in remote_ime_key_inject.app_info.app_package
+    assert receive_fails(mut s, [0xa2u8, 0x01u8, 0x06u8, 0x0au8, 0x04u8, 0x62u8, 0x02u8, 0xffu8, 0xfeu8])
+
+    assert s == before
+}
+
+test "outgoing key, launch, and text vectors match androidtvremote2" {
+    assert_hex(key(3), "520408031003") // KEYCODE_HOME
+    assert_hex(key(0), "52021003")
+
+    assert_hex(
+        launch("com.stremio.one"),
+        "d205240a226d61726b65743a2f2f6c61756e63683f69643d636f6d2e737472656d696f2e6f6e65",
+    )
+    assert_hex(
+        launch("https://www.youtube.com/watch?v=abc"),
+        "d205250a2368747470733a2f2f7777772e796f75747562652e636f6d2f77617463683f763d616263",
+    )
+    assert_hex(
+        launch("market://launch?id=com.stremio.one"),
+        "d205240a226d61726b65743a2f2f6c61756e63683f69643d636f6d2e737472656d696f2e6f6e65",
+    )
+
+    let s0 = State {}
+    assert_hex(text(s0, "hi"), "aa010e1a0c08011208080210021a026869")
+    assert text(s0, "").is_empty()
+
+    let s1 = State { ime_counter: 2, ime_field_counter: 7 }
+    assert_hex(text(s1, "hello"), "aa0115080210071a0f0801120b080510051a0568656c6c6f")
+}
+
+test "keycode lookup covers canonical names, sidecar aliases, case insensitivity, and rejects invalid" {
+    assert keycode("KEYCODE_SOFT_LEFT") == .Some(1)
+    assert keycode("soft_left") == .Some(1)
+    assert keycode("KEYCODE_HOME") == .Some(3)
+    assert keycode("home") == .Some(3)
+    assert keycode("  KeYcOdE_dPaD_cEnTeR  ") == .Some(23)
+    assert keycode("demo_app_4") == .Some(304)
+    assert keycode("KEYCODE_DEMO_APP_4") == .Some(304)
+
+    // All 17 sidecar aliases (case-insensitive)
+    assert keycode("up") == .Some(19)
+    assert keycode("DOWN") == .Some(20)
+    assert keycode("Left") == .Some(21)
+    assert keycode("right") == .Some(22)
+    assert keycode("center") == .Some(23)
+    assert keycode("ok") == .Some(23)
+    assert keycode("select") == .Some(23)
+    assert keycode("play_pause") == .Some(85)
+    assert keycode("play") == .Some(126)
+    assert keycode("pause") == .Some(127)
+    assert keycode("stop") == .Some(86)
+    assert keycode("rewind") == .Some(89)
+    assert keycode("fast_forward") == .Some(90)
+    assert keycode("next") == .Some(87)
+    assert keycode("previous") == .Some(88)
+    assert keycode("vol_up") == .Some(24)
+    assert keycode("vol_down") == .Some(25)
+
+    // Reject unknown / malformed
+    assert keycode("") is .None
+    assert keycode("   ") is .None
+    assert keycode("KEYCODE_UNKNOWN") is .None
+    assert keycode("UNKNOWN") is .None
+    assert keycode("KEYCODE_UP") is .None
+    assert keycode("text:hello") is .None
+    assert keycode("NOT_A_KEY") is .None
+}
+
+test "polo pairing outgoing vectors match androidtvremote2" {
+    assert_hex(
+        pair_request("Cathode"),
+        "080210c80152140a0961747672656d6f74651207436174686f6465",
+    )
+    assert_hex(
+        pair_request(""),
+        "080210c801520d0a0961747672656d6f74651200",
+    )
+    assert_hex(pair_options(), "080210c801a201080a04080310061801")
+    assert_hex(pair_config(), "080210c801f201080a04080310061001")
+
+    let secret: Vec<u8> = []
+    for i: u8 in 0..32 {
+        secret.push(i)
+    }
+    assert_hex(
+        pair_secret(secret.view_of()),
+        "080210c801c202220a20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    )
+    let empty: Vec<u8> = []
+    assert_hex(pair_secret(empty.view_of()), "080210c801c202020a00")
+}
+
+test "polo pair_check verifies STATUS_OK and expected ack submessage" {
+    let pair_ack = hex("080210c8015a100a0e4c6976696e6720526f6f6d205456")
+    let srv_opts = hex("080210c801a201081204080310061802")
+    let cfg_ack = hex("080210c801fa0100")
+    let sec_ack = hex("080210c801ca02050a03abcdef")
+    let bad_sec = hex("0802109203ca02030a01ab")
+    let status_err = hex("08021090035a040a025456")
+    let missing_status = hex("0802fa0100")
+
+    assert pair_check(pair_ack.view_of(), 11)
+    assert pair_check(srv_opts.view_of(), 20)
+    assert pair_check(cfg_ack.view_of(), 31)
+    assert pair_check(sec_ack.view_of(), 41)
+
+    // Mismatched expected field
+    assert !pair_check(pair_ack.view_of(), 20)
+    assert !pair_check(cfg_ack.view_of(), 41)
+    assert !pair_check(cfg_ack.view_of(), 0)
+
+    // Bad or missing status
+    assert !pair_check(bad_sec.view_of(), 41)
+    assert !pair_check(status_err.view_of(), 11)
+    assert !pair_check(missing_status.view_of(), 31)
+
+    // Empty / corrupt / wrong wire type / bad nested UTF-8
+    assert !pair_check([], 11)
+    assert !pair_check([0x08u8, 0x80u8], 11)
+    // status=200 + field 31 encoded as varint instead of LengthDelimited
+    assert !pair_check([0x08u8, 0x02u8, 0x10u8, 0xc8u8, 0x01u8, 0xf8u8, 0x01u8, 0x01u8], 31)
+    // status=200 + field 11 with invalid UTF-8 in server_name
+    assert !pair_check([0x08u8, 0x02u8, 0x10u8, 0xc8u8, 0x01u8, 0x5au8, 0x04u8, 0x0au8, 0x02u8, 0xffu8, 0xfeu8], 11)
+}

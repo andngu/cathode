@@ -1,0 +1,77 @@
+namespace atv
+
+// Polo and Remote v2 use protobuf delimited messages, not a fixed-width prefix.
+// Retain unread bytes across TLS records, including split varints and coalesced frames.
+priv const MAX_FRAME: u64 = 1_048_576
+@derive(Copy)
+priv struct FrameError {}
+priv struct Decoder {
+    bytes: Vec<u8> = []
+    offset: u64 = 0
+}
+
+priv fn frame(payload: [u8]) -> Vec<u8> {
+    let writer = proto.Writer.new()
+    writer.raw_varint(payload.len())
+    writer.raw(payload)
+    writer.finish()
+}
+
+priv fn take_frame(mut d: Decoder) -> Option<Vec<u8>> fails { FrameError } {
+    let size: u64 = 0
+    let scale: u64 = 1
+    for i in 0..3 {
+        let pos = d.offset + i
+        if pos >= d.bytes.len() { return .None }
+        let b = d.bytes[pos].to_u64()
+        size += (b % 128) * scale
+        if b < 128 {
+            if size == 0 || size > MAX_FRAME || (i > 0 && b == 0) { fail FrameError {} }
+            let end = pos + 1 + size
+            if end > d.bytes.len() { return .None }
+            let payload = d.bytes.slice(pos + 1, end)
+            d.offset = end
+            return .Some(move payload)
+        }
+        scale *= 128
+    }
+    fail FrameError {}
+}
+
+priv fn read_tls(mut d: Decoder, handle: u64, ms: u64) -> bool needs { Tls } fails { FrameError } {
+    if d.offset != 0 {
+        d.bytes = d.bytes.slice(d.offset, d.bytes.len())
+        d.offset = 0
+    }
+    let buf: [u8; 4096] = [0; 4096]
+    let n = Tls.read(handle, mut buf, ms)
+    if n < 0 || n > 4096 { fail FrameError {} }
+    for i in 0..n.to_u64() { d.bytes.push(buf[i]) }
+    n > 0
+}
+
+priv fn send_frame(handle: u64, payload: Vec<u8>, ms: u64) -> bool needs { Tls } {
+    if ms == 0 || payload.is_empty() || payload.len() > MAX_FRAME { return false }
+    let data = frame(payload.view_of())
+    Tls.write(handle, data.view_of(), ms) == 1
+}
+
+test "delimited packets span reads and leave the next frame intact" {
+    let d = Decoder { bytes: [128] }
+    assert take_frame(mut d)? is .None
+    d.bytes.push(1)
+    for _ in 0..128 { d.bytes.push(42) }
+    let extra = frame([11, 22])
+    d.bytes.append_copy(extra)
+    assert take_frame(mut d)? is .Some(a) && a.len() == 128 && a[127] == 42
+    assert take_frame(mut d)? is .Some(b) && b.len() == 2 && b[0] == 11
+    assert take_frame(mut d)? is .None
+}
+
+test "reject zero, oversize and unterminated frame lengths" {
+    let inputs: Vec<Vec<u8>> = [[0], [255,255,127], [128,128,128], [129,0]]
+    for bytes in inputs {
+        let d = Decoder { bytes: bytes.clone() }
+        assert (try take_frame(mut d)) is .Err(_)
+    }
+}

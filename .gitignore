@@ -1,0 +1,15 @@
+/build/
+/sidecar/build/
+.venv/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.env
+*.pem
+*.key
+*.crt
+/android/.kotlin/
+
+# Native Remote v2 trust state
+peer.sha256

@@ -1,0 +1,12 @@
+Package {
+    name: "cathode"
+    src: "."
+    entry: "cathode.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "cathode.sandbox" }
+        Dep { name: "atv", caps: [.Clock, .Stdio], allow_ffi: true }
+    ]
+}

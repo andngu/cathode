@@ -1,0 +1,184 @@
+namespace cathode
+
+priv fn evaluate(code: str, args_json: str) -> str needs { std.sys.Random, cathode.sandbox.TvCallback } {
+    let result = cathode.sandbox.eval_with_args(code, args_json) catch {
+        cathode.sandbox.Error { message, logs, .. } => {
+            return "{\"error\":${std.json.encode(message)},\"logs\":${std.json.encode(logs)}}"
+        }
+    }
+    "{\"result\":${result.result_json},\"logs\":${std.json.encode(result.logs)}}"
+}
+
+priv fn remote_config(pairing: bool) -> Option<atv.Config> needs { std.sys.Env } {
+    let host = std.sys.Env.var("CATHODE_TV_HOST") ?? return .None
+    let ip = std.sys.Ipv4Addr.parse(host) ?? return .None
+    if !is_allowed_bind_ipv4(ip) { return .None }
+    let raw = if pairing {
+        std.sys.Env.var("CATHODE_PAIR_PORT") ?? "6467"
+    } else {
+        std.sys.Env.var("CATHODE_API_PORT") ?? "6466"
+    }
+    let port = parse_strict_port(raw) ?? return .None
+    let dir = std.sys.Env.var("CATHODE_CERT_DIR") ?? ""
+    if dir.is_empty() {
+        let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        if base.is_empty() {
+            let home = std.sys.Env.var("HOME") ?? return .None
+            base = "$home/.config"
+        }
+        dir = "$base/cathode/certs"
+    }
+    .Some(atv.Config { host, port, dir })
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--eval-worker" {
+            let line = read_line(400_000)
+            let (code, args_json) = if line.starts_with("{") {
+                let req = std.json.decode<EvalPayload>(line) ?? return 2
+                (req.code, if req.args.is_empty() { "{}" } else { req.args })
+            } else {
+                let c = std.json.decode<str>(line) ?? return 2
+                (c, "{}")
+            }
+            let reply = provide { TvHost } { evaluate(code, args_json) }
+            std.sys.Stdio.write_out("=$reply\n")?
+            return 0
+        }
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+            std.sys.Stdio.write_out(cli_help_text())?
+            return 0
+        }
+        if !args.is_empty() && (args[0] == "state" || args[0] == "eval" || args[0] == "screenshot") {
+            return provide {
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            } {
+                match args[0] {
+                    "state" => cli_run_state(args)?,
+                    "eval" => cli_run_eval(args)?,
+                    "screenshot" => cli_run_screenshot(args)?,
+                    _ => 2u8,
+                }
+            }
+        }
+        let pairing = !args.is_empty() && args[0] == "pair"
+        if !args.is_empty() && !pairing {
+            std.sys.Stdio.eprintln("cathode: unknown command \"${args[0]}\". Run \"cathode --help\" for usage.")
+            return 2
+        }
+        if pairing {
+            let parsed_pair = match cli_parse_pair_args(args) {
+                .Ok(p) => p,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("cathode pair: $msg")
+                    return 2
+                }
+            }
+            let fleet = load_fleet_config()
+            let cfg_opt: Option<atv.Config> = if !parsed_pair.device.is_empty() {
+                match fleet_find_device(fleet, parsed_pair.device) {
+                    .Some(dev) => device_to_atv_config(dev, true),
+                    .None => {
+                        std.sys.Stdio.eprintln("cathode pair: unknown device \"${parsed_pair.device}\" in fleet config.")
+                        return 1
+                    }
+                }
+            } else if fleet_default_device(fleet) is .Some(dev) {
+                device_to_atv_config(dev, true)
+            } else {
+                remote_config(true)
+            }
+            let .Some(config) = cfg_opt else {
+                std.sys.Stdio.eprintln("Check CATHODE_TV_HOST, CATHODE_PAIR_PORT and the credential path.")
+                return 1
+            }
+            return provide { atv.Tls } { atv.pair(config) }
+        }
+        // Open the signal watcher before forking the TLS or HTTP workers.
+        let gateway = match try load_gateway_config() {
+            .Ok(c) => c,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("cathode: configuration error: ${err.message}")
+                return 1u8
+            }
+        }
+        let fleet = load_fleet_config()
+        let device_names = fleet_device_names(fleet)
+        let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) ?? return 1
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        let mode = std.sys.Env.var("CATHODE_REMOTE_MODE") ?? "native"
+        provide {
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            atv.Tls
+        } {
+            if mode == "sidecar" {
+                return provide { RemoteHttp, InspectionHttp } { serve(gateway, signals, device_names) }
+            }
+            if mode != "native" {
+                std.sys.Stdio.eprintln("CATHODE_REMOTE_MODE must be native or sidecar.")
+                return 1
+            }
+            let fleet_default = fleet_default_device(fleet)
+            let cfg_opt: Option<atv.Config> = match fleet_default {
+                .Some(dev) => device_to_atv_config(dev, false),
+                .None => remote_config(false),
+            }
+            let .Some(cfg) = cfg_opt else {
+                std.sys.Stdio.eprintln("Set CATHODE_TV_HOST to a private IPv4 address and check the TV port and certificate directory.")
+                return 1
+            }
+            let pin = Vec.filled<u8>(32, 0)
+            if atv.Tls.load(cfg.dir, mut pin.slice_mut(0, 32)) != 1 {
+                std.sys.Stdio.eprintln("Native mode requires the paired client identity and peer.sha256. Run cathode pair first.")
+                return 1
+            }
+            cfg.pin = move pin
+            let session = atv.open_session()
+            defer std.sync.Shared.release_mutex(move session)
+            let inspection = std.sys.Env.var("CATHODE_INSPECTION_MODE") ?? "native"
+            if inspection != "native" && inspection != "sidecar" && inspection != "mcp" {
+                std.sys.Stdio.eprintln("CATHODE_INSPECTION_MODE must be native, sidecar or mcp.")
+                return 1
+            }
+            let direct = match fleet_default {
+                .Some(dev) => {
+                    if !dev.inspection_url.is_empty() {
+                        device_to_direct_config(dev)
+                    } else {
+                        direct_config()
+                    }
+                }
+                .None => direct_config(),
+            }
+            if inspection == "native" && direct.url.is_empty() {
+                std.sys.Stdio.eprintln("Direct inspection unavailable. Check CATHODE_INSPECTION_URL and CATHODE_INSPECTION_TOKEN.")
+            }
+            provide { NativeRemote(session) } {
+                scope {
+                    let bg = fork { atv.supervise(session, cfg) }
+                    let status = if inspection == "sidecar" || inspection == "mcp" {
+                        provide { InspectionHttp } { serve(gateway, signals, device_names) }
+                    } else {
+                        let events = std.sync.Shared.new_mutex(BridgeEvents {})
+                        defer std.sync.Shared.release_mutex(move events)
+                        scope {
+                            let ws = fork { watch_events(events, direct) }
+                            let result = provide { DirectInspection(direct, events) } { serve(gateway, signals, device_names) }
+                            std.sync.Shared.with_mutex(events) { mut state => state.stop = true }
+                            ws.join_ok()
+                            result
+                        }
+                    }
+                    atv.shutdown(session)
+                    bg.join_ok()
+                    status
+                }
+            }
+        }
+    }
+}

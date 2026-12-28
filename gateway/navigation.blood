@@ -1,0 +1,417 @@
+namespace cathode
+
+priv const DREAMX_PKG: str = "com.google.android.apps.tv.dreamx"
+
+@derive(std.Json)
+priv struct NativeNode {
+    id: str
+    label: str
+    role: str
+    clickable: bool
+    focusable: bool
+    focused: bool
+    visible: bool
+    bounds: Vec<i64>
+    range: Vec<f64> = []
+}
+
+@derive(std.Json)
+priv struct Node {
+    ref: str
+    label: str
+    role: str
+    clickable: bool
+    focusable: bool
+    focused: bool
+    bounds: Vec<i64>
+    range: Option<Vec<f64>> = .None
+}
+
+// Each evaluation owns one ref table. Replacing the tree never reuses a number.
+priv struct Navigation {
+    deadline: u64
+    serial: u64 = 0
+    ids: Vec<str> = []
+    nodes: Vec<Node> = []
+    prev_nodes: Vec<Node> = []
+}
+
+priv fn sanitize_label(label: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            out.push(' ')
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_node_compact(node: Node) -> str {
+    let star = if node.focused { "*" } else { "" }
+    let tag = if node.clickable {
+        " [click]"
+    } else if node.focusable {
+        " [focus]"
+    } else {
+        ""
+    }
+    let range_tag = match node.range {
+        .Some(r) if r.len() == 3u64 => " [range:${r[0]}..${r[1]}@${r[2]}]",
+        _ => "",
+    }
+    let clean = sanitize_label(node.label)
+    if clean.is_empty() {
+        return "${node.ref}$star (${node.role})$tag$range_tag"
+    }
+    "${node.ref}$star \"$clean\"$tag$range_tag"
+}
+
+priv fn format_compact(nodes: Vec<Node>) -> str {
+    let lines: Vec<str> = []
+    for node in nodes {
+        if node.label.trim().is_empty() && !node.focused && !node.clickable { continue }
+        lines.push(format_node_compact(node))
+    }
+    if lines.is_empty() { return "(empty)" }
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out = "$out\n" }
+        out = "$out${lines[i]}"
+    }
+    out
+}
+
+priv fn same_node_identity(a: Node, b: Node) -> bool {
+    a.label == b.label && a.role == b.role && a.clickable == b.clickable && a.focusable == b.focusable
+}
+
+priv fn format_diff(prev: Vec<Node>, curr: Vec<Node>) -> str {
+    if prev.is_empty() { return format_compact(curr) }
+    let lines: Vec<str> = []
+    for node in curr {
+        if node.label.trim().is_empty() && !node.focused && !node.clickable { continue }
+        let existed = false
+        let was_focused = false
+        for old in prev {
+            if same_node_identity(old, node) {
+                existed = true
+                if old.focused { was_focused = true }
+                break
+            }
+        }
+        if !existed {
+            lines.push("+ ${format_node_compact(node)}")
+        } else if node.focused && !was_focused {
+            lines.push("* ${format_node_compact(node)}")
+        }
+    }
+    if lines.is_empty() { return "(no change)" }
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out = "$out\n" }
+        out = "$out${lines[i]}"
+    }
+    out
+}
+
+priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if deadline > now { (deadline - now) / 1_000_000 } else { 0 }
+}
+
+priv fn keep(node: NativeNode) -> bool {
+    if !node.visible || node.id.is_empty() || node.bounds.len() != 4 { return false }
+    if node.bounds[2] <= node.bounds[0] || node.bounds[3] <= node.bounds[1] { return false }
+    if node.clickable || node.focusable || node.focused { return true }
+    node.role != "container" && !node.role.ends_with("FrameLayout") && !node.label.trim().is_empty()
+}
+
+priv fn refresh(mut nav: Navigation, ms: u64) -> str needs { InspectionClient } {
+    if !nav.nodes.is_empty() {
+        nav.prev_nodes = nav.nodes.clone()
+    }
+    nav.nodes.clear()
+    nav.ids.clear()
+    let raw = InspectionClient.get_tree(ms)
+    let nodes = std.json.decode<Vec<NativeNode>>(raw) ?? return failure("inspection_unavailable")
+    for node in nodes {
+        if keep(node) {
+            nav.serial += 1
+            nav.ids.push(node.id.clone())
+            let node_range: Option<Vec<f64>> = if node.range.len() == 3u64 { .Some(node.range.clone()) } else { .None }
+            nav.nodes.push(Node {
+                ref: "@e${nav.serial}", label: node.label.clone(), role: node.role.clone(),
+                clickable: node.clickable, focusable: node.focusable, focused: node.focused,
+                bounds: node.bounds.clone(), range: node_range
+            })
+        }
+    }
+    std.json.encode(nav.nodes)
+}
+
+priv fn field(raw: str, key: str) -> std.json.Value {
+    let value = std.json.Value.parse(raw) ?? return .Null
+    value.get(key) ?? .Null
+}
+
+priv fn ok(raw: str) -> bool {
+    field(raw, "ok").as_bool() ?? false
+}
+
+priv fn act(nav: Navigation, ref: str, click: bool) -> str needs { InspectionClient, RemoteClient, std.sys.Clock } {
+    for i in 0..nav.nodes.len() {
+        let node = nav.nodes[i]
+        if node.ref != ref { continue }
+        let id = nav.ids[i]
+        // A snapshot can be stale after a key press. Reconfirm before using CENTER.
+        let focused = false
+        if !click || node.focused || node.focusable {
+            let result = InspectionClient.perform_action(id, "focus", remaining(nav.deadline))
+            let error = field(result, "error").as_str() ?? ""
+            if !click || (!error.is_empty() && error != "action_unsupported") { return result }
+            focused = ok(result)
+        }
+        let result = InspectionClient.perform_action(id, "click", remaining(nav.deadline))
+        // Never press CENTER after a transport failure or an unconfirmed focus.
+        if field(result, "ok").as_bool() == .Some(false) && focused {
+            return RemoteClient.send_keys(["DPAD_CENTER"], 40, remaining(nav.deadline))
+        }
+        return result
+    }
+    failure("stale_ref")
+}
+
+priv fn wait_until(mut nav: Navigation, app: bool, query: str, timeout_ms: u64) -> str
+    needs { InspectionClient, RemoteClient, std.sys.Clock } {
+    let end = std.num.min(nav.deadline, std.sys.Clock.now() + timeout_ms * 1_000_000)
+    let last_err: str = ""
+    while remaining(end) > 0 {
+        if app {
+            let state = RemoteClient.get_state(remaining(end))
+            if !field(state, "error").is_null() { return state }
+            if field(state, "connected").as_bool() == .Some(true) && field(state, "active_app").as_str() == .Some(query.clone()) { return state }
+        } else {
+            let snapshot = refresh(mut nav, remaining(end))
+            if nav.nodes.is_empty() && snapshot != "[]" {
+                // Retry transient inspection blips during Android window transitions until the wait deadline.
+                if field(snapshot, "error").as_str() == .Some("inspection_unavailable") {
+                    last_err = snapshot
+                } else {
+                    return snapshot
+                }
+            } else {
+                last_err = ""
+                for node in nav.nodes {
+                    if node.label.contains(query) { return snapshot }
+                }
+            }
+        }
+        // The inspection client blocks until an event or the appropriate poll interval.
+        // Avoid a tight loop when the wait endpoint itself is down.
+        if app || !InspectionClient.subscribe_events(std.num.min(remaining(end), 1000u64)) {
+            let pause = std.num.min(remaining(end), 100u64)
+            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        }
+    }
+    if !last_err.is_empty() { return last_err }
+    failure("timeout")
+}
+
+priv fn wait_until_any_text(mut nav: Navigation, queries: Vec<str>, timeout_ms: u64) -> str
+    needs { InspectionClient, std.sys.Clock } {
+    let end = std.num.min(nav.deadline, std.sys.Clock.now() + timeout_ms * 1_000_000)
+    let last_err: str = ""
+    while remaining(end) > 0 {
+        let snapshot = refresh(mut nav, remaining(end))
+        if nav.nodes.is_empty() && snapshot != "[]" {
+            if field(snapshot, "error").as_str() == .Some("inspection_unavailable") {
+                last_err = snapshot
+            } else {
+                return snapshot
+            }
+        } else {
+            last_err = ""
+            for node in nav.nodes {
+                for q in queries {
+                    if node.label.contains(q) {
+                        return "{\"matched\":${std.json.encode(q)},\"nodes\":$snapshot}"
+                    }
+                }
+            }
+        }
+        if !InspectionClient.subscribe_events(std.num.min(remaining(end), 1000u64)) {
+            let pause = std.num.min(remaining(end), 100u64)
+            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        }
+    }
+    if !last_err.is_empty() { return last_err }
+    failure("timeout")
+}
+
+priv fn needs_wake(state: str) -> bool {
+    if !field(state, "error").is_null() { return false }
+    if field(state, "power").as_bool() == .Some(false) { return true }
+    field(state, "active_app").as_str() == .Some(DREAMX_PKG)
+}
+
+priv fn ensure_awake(deadline: u64) -> str needs { RemoteClient, std.sys.Clock } {
+    let ms = remaining(deadline)
+    if ms == 0 { return failure("timeout") }
+    let state = RemoteClient.get_state(ms)
+    if !field(state, "error").is_null() { return state }
+
+    if field(state, "power").as_bool() == .Some(false) {
+        let rem = remaining(deadline)
+        if rem == 0 { return failure("timeout") }
+        let _ = RemoteClient.send_keys(["WAKEUP"], 40, rem)
+        let end = std.num.min(deadline, std.sys.Clock.now() + 1_500u64 * 1_000_000)
+        let attempts: u64 = 0
+        while remaining(end) > 0 && attempts < 10u64 {
+            attempts += 1
+            let pause = std.num.min(remaining(end), 150u64)
+            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+            let poll_ms = remaining(deadline)
+            if poll_ms == 0 { break }
+            state = RemoteClient.get_state(poll_ms)
+            if !field(state, "error").is_null() { return state }
+            if field(state, "power").as_bool() == .Some(true) { break }
+        }
+    }
+
+    if field(state, "active_app").as_str() == .Some(DREAMX_PKG) {
+        let rem = remaining(deadline)
+        if rem == 0 { return failure("timeout") }
+        let _ = RemoteClient.send_keys(["BACK", "HOME"], 200, rem)
+        let end = std.num.min(deadline, std.sys.Clock.now() + 1_500u64 * 1_000_000)
+        let attempts: u64 = 0
+        while remaining(end) > 0 && attempts < 10u64 {
+            attempts += 1
+            let pause = std.num.min(remaining(end), 150u64)
+            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+            let poll_ms = remaining(deadline)
+            if poll_ms == 0 { break }
+            state = RemoteClient.get_state(poll_ms)
+            if !field(state, "error").is_null() { return state }
+            if field(state, "active_app").as_str() != .Some(DREAMX_PKG) { break }
+        }
+    }
+
+    state
+}
+
+priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
+    needs { InspectionClient, RemoteClient, SubtitleLookup, std.sys.Clock } {
+    let ms = remaining(nav.deadline)
+    if ms == 0 { return failure("timeout") }
+    let bad = failure("invalid_arguments")
+    let a = std.json.decode<Vec<std.json.Value>>(args) ?? return bad
+    if method == "state" && a.is_empty() { return RemoteClient.get_state(ms) }
+    if method == "wake" && a.is_empty() { return ensure_awake(nav.deadline) }
+    if method == "playback" && a.is_empty() { return InspectionClient.playback(ms) }
+    if method == "find_quote" { return dispatch_find_quote(a, ms) }
+    if method == "wait_for_change" {
+        if a.len() > 2 { return bad }
+        let cap = if a.len() >= 1 { a[0].as_u64() ?? return bad } else { 300u64 }
+        let settle = if a.len() == 2 { a[1].as_u64() ?? return bad } else { 100u64 }
+        if cap == 0 || cap > 20_000 || settle > 2_000 { return bad }
+        let changed = InspectionClient.wait_for_change(std.num.min(cap, ms), settle)
+        return if changed { "true" } else { "false" }
+    }
+    if method == "diff" && a.is_empty() {
+        let raw = refresh(mut nav, ms)
+        if nav.nodes.is_empty() && raw != "[]" { return raw }
+        return std.json.encode(format_diff(nav.prev_nodes, nav.nodes))
+    }
+    if method == "snapshot" && (a.is_empty() || (a.len() == 1 && a[0].is_object())) {
+        let raw = refresh(mut nav, ms)
+        if nav.nodes.is_empty() && raw != "[]" { return raw }
+        if a.len() == 1 {
+            let want_diff = (a[0].get("diff") ?? .Null).as_bool() == .Some(true)
+            if want_diff {
+                return std.json.encode(format_diff(nav.prev_nodes, nav.nodes))
+            }
+            let want_compact = (a[0].get("compact") ?? .Null).as_bool() == .Some(true)
+            if want_compact {
+                return std.json.encode(format_compact(nav.nodes))
+            }
+        }
+        return raw
+    }
+    if a.is_empty() || a.len() > 2 { return bad }
+    let arg = a[0].as_str() ?? ""
+    if method == "sleep" && a.len() == 1 {
+        let delay = a[0].as_u64() ?? return bad
+        if delay >= ms { return failure("timeout") }
+        std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+        return "true"
+    }
+    if method == "seek" && a.len() == 1 {
+        let pos = a[0].as_u64() ?? return bad
+        return InspectionClient.seek(pos, ms)
+    }
+    if method == "keys" {
+        let keys = std.json.decode<Vec<str>>(a[0].encode()) ?? return bad
+        let delay = if a.len() == 2 { a[1].as_u64() ?? return bad } else { 40u64 }
+        if keys.is_empty() || keys.len() > 500 || delay > 5000 { return bad }
+        if (keys.len() - 1) * delay >= ms { return failure("timeout") }
+        return RemoteClient.send_keys(keys, delay, ms)
+    }
+    if method == "wait_for_any_text" {
+        let queries = std.json.decode<Vec<str>>(a[0].encode()) ?? return bad
+        if queries.is_empty() || queries.len() > 16 { return bad }
+        for q in queries {
+            if q.is_empty() { return bad }
+        }
+        let timeout = if a.len() == 2 { a[1].as_u64() ?? return bad } else { ms }
+        return wait_until_any_text(mut nav, queries, std.num.min(timeout, ms))
+    }
+    if !a[0].is_str() { return bad }
+    if method == "set_progress" && a.len() == 2 {
+        let val = match a[1].as_f64() {
+            .Some(v) => v,
+            .None => match a[1].as_i64() {
+                .Some(i) => i.to_f64(),
+                .None => return bad,
+            },
+        }
+        for i in 0..nav.nodes.len() {
+            if nav.nodes[i].ref == arg {
+                return InspectionClient.set_progress(nav.ids[i], val, ms)
+            }
+        }
+        return failure("stale_ref")
+    }
+    if method == "text" {
+        let submit = if a.len() == 2 { a[1].as_bool() ?? return bad } else { false }
+        return RemoteClient.send_text(arg, submit, ms)
+    }
+    if arg.is_empty() { return bad }
+    if method == "wait_for_app" || method == "wait_for_text" {
+        let timeout = if a.len() == 2 { a[1].as_u64() ?? return bad } else { ms }
+        return wait_until(mut nav, method == "wait_for_app", arg, std.num.min(timeout, ms))
+    }
+    if a.len() == 1 {
+        if method == "launch" {
+            let pre_state = RemoteClient.get_state(std.num.min(remaining(nav.deadline), 1_500u64))
+            if needs_wake(pre_state) {
+                let _ = ensure_awake(nav.deadline)
+            }
+            let launch_ms = remaining(nav.deadline)
+            if launch_ms == 0 { return failure("timeout") }
+            if !arg.contains(":") {
+                let direct = InspectionClient.launch_app(arg, launch_ms)
+                if ok(direct) { return direct }
+                let err = field(direct, "error").as_str() ?? ""
+                if err != "inspection_unavailable" && err != "action_unsupported" && err != "not_found" {
+                    return direct
+                }
+            }
+            return RemoteClient.launch(arg, remaining(nav.deadline))
+        }
+        if method == "click" || method == "focus" { return act(nav, arg, method == "click") }
+    }
+    bad
+}

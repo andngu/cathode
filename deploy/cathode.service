@@ -1,0 +1,15 @@
+[Unit]
+Description=Cathode Android TV MCP Gateway
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/cathode/env
+ExecStart=%h/.local/bin/cathode
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

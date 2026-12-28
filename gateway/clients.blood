@@ -1,0 +1,104 @@
+namespace cathode
+
+// Only this layer knows the sidecar protocol. No destination comes from Lua.
+priv shareable service RemoteClient {
+    fn get_state(ms: u64) -> str
+    fn launch(target: str, ms: u64) -> str
+    fn send_keys(keys: Vec<str>, delay_ms: u64, ms: u64) -> str
+    fn send_text(text: str, submit: bool, ms: u64) -> str
+}
+
+priv shareable service InspectionClient {
+    fn get_tree(ms: u64) -> str
+    fn perform_action(id: str, action: str, ms: u64) -> str
+    fn set_progress(id: str, value: f64, ms: u64) -> str
+    fn launch_app(target: str, ms: u64) -> str
+    fn playback(ms: u64) -> str
+    fn seek(position_ms: u64, ms: u64) -> str
+    fn screenshot(width: u64) -> str
+    fn subscribe_events(ms: u64) -> bool
+    fn wait_for_change(ms: u64, settle_ms: u64) -> bool
+}
+
+priv fn failure(reason: str) -> str {
+    "{\"error\":${std.json.encode(reason)}}"
+}
+
+priv fn exchange(path: str, body: str, ms: u64, unavailable: str) -> str needs { http.Client } {
+    if ms == 0 { return failure("timeout") }
+    let url = "http://127.0.0.1:8788$path"
+    let request = if body.is_empty() {
+        http.ClientRequest.get(url)
+    } else {
+        http.ClientRequest.post(url).with_json_body(body)
+    }
+    let timed = request.with_timeout(http.ClientTimeout { total_ms: ms })
+        .with_header("X-Timeout-Ms", "$ms") ?? return failure("invalid_timeout")
+    let response = http.Client.execute(timed) ?? return failure(unavailable)
+    let value = response.json<std.json.Value>() ?? return failure(unavailable)
+    if !response.is_ok() {
+        let error = value.get("error") ?? return failure(unavailable)
+        return failure(error.as_str() ?? unavailable)
+    }
+    value.encode()
+}
+
+priv layer RemoteHttp: RemoteClient needs { http.Client } {
+    fn get_state(ms: u64) -> str {
+        exchange("/state", "", ms, "remote_unavailable")
+    }
+
+    fn launch(target: str, ms: u64) -> str {
+        exchange("/launch", "{\"target\":${std.json.encode(target)}}", ms, "remote_unavailable")
+    }
+
+    fn send_keys(keys: Vec<str>, delay_ms: u64, ms: u64) -> str {
+        let payload = "{\"keys\":${std.json.encode(keys)},\"delay_ms\":$delay_ms}"
+        exchange("/keys", payload, ms, "remote_unavailable")
+    }
+
+    fn send_text(text: str, submit: bool, ms: u64) -> str {
+        let payload = "{\"text\":${std.json.encode(text)},\"submit\":$submit}"
+        exchange("/text", payload, ms, "remote_unavailable")
+    }
+}
+
+priv layer InspectionHttp: InspectionClient needs { http.Client } {
+    fn get_tree(ms: u64) -> str {
+        exchange("/tree", "", ms, "inspection_unavailable")
+    }
+
+    fn perform_action(id: str, action: str, ms: u64) -> str {
+        let payload = "{\"id\":${std.json.encode(id)},\"action\":${std.json.encode(action)}}"
+        exchange("/action", payload, ms, "inspection_unavailable")
+    }
+
+    fn set_progress(_id: str, _value: f64, _ms: u64) -> str {
+        failure("action_unsupported")
+    }
+
+    fn launch_app(_target: str, _ms: u64) -> str {
+        failure("action_unsupported")
+    }
+
+    fn playback(_ms: u64) -> str {
+        failure("action_unsupported")
+    }
+
+    fn seek(_position_ms: u64, _ms: u64) -> str {
+        failure("action_unsupported")
+    }
+
+    fn screenshot(width: u64) -> str {
+        exchange("/screenshot?max_width=$width", "", 5000, "inspection_unavailable")
+    }
+
+    fn subscribe_events(ms: u64) -> bool {
+        ok(exchange("/wait", "", ms, "inspection_unavailable"))
+    }
+
+    fn wait_for_change(ms: u64, _settle_ms: u64) -> bool {
+        ok(exchange("/wait", "", ms, "inspection_unavailable"))
+    }
+}
+

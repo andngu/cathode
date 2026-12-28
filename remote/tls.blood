@@ -1,0 +1,13 @@
+namespace atv
+
+pub shareable extern service Tls {
+    fn prepare(dir: [u8]) -> i32 = "atv_tls_prepare";
+    fn load(dir: [u8], mut pin: [u8]) -> i32 = "atv_tls_load";
+    fn connect(host: [u8], port: u16, dir: [u8], pin: [u8], timeout_ms: u64) -> u64 = "atv_tls_connect";
+    fn read(handle: u64, mut data: [u8], timeout_ms: u64) -> i32 = "atv_tls_read";
+    fn write(handle: u64, data: [u8], timeout_ms: u64) -> i32 = "atv_tls_write";
+    fn close(handle: u64) = "atv_tls_close";
+    fn peer_der(handle: u64, mut data: [u8]) -> i32 = "atv_tls_peer_der";
+    fn pairing_material(handle: u64, mut data: [u8]) -> i32 = "atv_tls_pairing_material";
+    fn save_pin(dir: [u8], pin: [u8]) -> i32 = "atv_tls_save_pin";
+}

@@ -1,0 +1,583 @@
+/// Comprehensive unit and security tests for `cathode.sandbox`.
+namespace cathode.sandbox
+
+priv struct RecordedCall {
+    pub method: str
+    pub args_json: str
+}
+
+priv struct MockState {
+    pub calls: Vec<RecordedCall>
+    pub fail_click_once: bool
+    pub oversized_response: bool
+    pub invalid_json_response: bool
+    pub return_null_error_field: bool
+}
+
+priv fn MockState.new() -> MockState {
+    MockState {
+        calls: [],
+        fail_click_once: false,
+        oversized_response: false,
+        invalid_json_response: false,
+        return_null_error_field: false,
+    }
+}
+
+priv layer MockTv(state: Shared<Mutex<MockState>>): TvCallback {
+    fn invoke(method: str, args_json: str) -> str {
+        Shared.with_mutex(state) { mut s =>
+            s.calls.push(RecordedCall {
+                method: method.clone(),
+                args_json: args_json.clone(),
+            })
+            if s.oversized_response {
+                let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+                big.push_byte('"')
+                for _ in 0..3000 {
+                    big.push_byte('x')
+                }
+                big.push_byte('"')
+                return big.to_str() ?? "\"\""
+            }
+            if s.invalid_json_response {
+                return "{not valid json"
+            }
+            if s.return_null_error_field {
+                return "{\"ok\":true,\"error\":null}"
+            }
+            if method == "state" {
+                return "{\"power\":true,\"active_app\":\"com.google.android.tvlauncher\",\"volume\":12,\"muted\":false}"
+            }
+            if method == "launch" {
+                return "{\"ok\":true}"
+            }
+            if method == "keys" {
+                return "{\"sent\":true}"
+            }
+            if method == "text" {
+                return "{\"ok\":true}"
+            }
+            if method == "sleep" {
+                return "null"
+            }
+            if method == "snapshot" || method == "wait_for_text" {
+                return "[{\"ref\":\"@e1\",\"label\":\"Home\",\"role\":\"button\",\"clickable\":true,\"focusable\":true,\"focused\":false},{\"ref\":\"@e2\",\"label\":\"Severance (2022)\",\"role\":\"card\",\"clickable\":true,\"focusable\":true,\"focused\":true}]"
+            }
+            if method == "click" {
+                if s.fail_click_once {
+                    s.fail_click_once = false
+                    return "{\"error\":\"inspection_unavailable: node not found\"}"
+                }
+                return "true"
+            }
+            if method == "focus" {
+                return "true"
+            }
+            if method == "wait_for_app" {
+                return "true"
+            }
+            "{\"error\":\"unexpected method\"}"
+        }
+    }
+}
+
+priv fn stateless_echo_cb(method: str, args_json: str) -> str {
+    if method == "click" {
+        return "{\"error\":\"click failed\"}"
+    }
+    let ob = std.json.object()
+    ob.push("method", .Str { value: method.clone() })
+    ob.push("args_raw", .Str { value: args_json.clone() })
+    std.json.encode(ob.finish())
+}
+
+priv fn fixed_test_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+}
+
+// ============================================================================
+// Pure Lua & JSON Result Encoding
+// ============================================================================
+
+test "pure lua primitive and structured json results" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+
+    provide { MockTv(st) } {
+        let r_nil = eval_with_key("", fixed_test_key())?
+        assert r_nil.result_json == "null"
+        assert r_nil.logs.is_empty()
+        assert !r_nil.logs_truncated
+        assert r_nil.host_calls == 0
+
+        let r_bool = eval_with_key("return true", fixed_test_key())?
+        assert r_bool.result_json == "true"
+
+        let r_int = eval_with_key("return 42", fixed_test_key())?
+        assert r_int.result_json == "42"
+
+        let r_neg_zero = eval_with_key("return -0.0", fixed_test_key())?
+        assert r_neg_zero.result_json == "0"
+
+        let r_float = eval_with_key("return 3.25", fixed_test_key())?
+        assert r_float.result_json == "3.25"
+
+        let r_str = eval_with_key("return 'hi \"TV\"'", fixed_test_key())?
+        assert r_str.result_json == "\"hi \\\"TV\\\"\""
+
+        // Out-of-order array construction still serializes in 1..N order.
+        let r_arr = eval_with_key("local t = {}; t[3] = 'c'; t[1] = 'a'; t[2] = 'b'; return t", fixed_test_key())?
+        assert r_arr.result_json == "[\"a\",\"b\",\"c\"]"
+
+        // Object keys are sorted deterministically despite SipHash order.
+        let r_obj = eval_with_key("return { z = 1, a = true, m = { x = 2 } }", fixed_test_key())?
+        assert r_obj.result_json == "{\"a\":true,\"m\":{\"x\":2},\"z\":1}"
+
+        // Empty Lua table encodes as `{}`.
+        let r_empty = eval_with_key("return {}", fixed_test_key())?
+        assert r_empty.result_json == "{}"
+
+        // Multiple return values keep only the first.
+        let r_multi = eval_with_key("return 10, 20, 30", fixed_test_key())?
+        assert r_multi.result_json == "10"
+    }
+}
+
+// ============================================================================
+// All 10 tv.* Bindings & Entrypoints
+// ============================================================================
+
+test "all 10 tv methods are bound and forward positional json args" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+
+    let script = """
+        local names = {
+            "state", "launch", "keys", "text", "sleep",
+            "snapshot", "click", "focus", "wait_for_app", "wait_for_text",
+        }
+        for _, n in ipairs(names) do
+            assert(type(tv[n]) == "function", "missing tv." .. n)
+        end
+        local s = tv.state()
+        assert(s.power == true and s.volume == 12)
+        tv.launch("com.stremio.one")
+        tv.keys({"DPAD_DOWN", "DPAD_CENTER"}, 40)
+        tv.text("Severance", true)
+        tv.sleep(150)
+        local snap = tv.snapshot({ interactive_only = true })
+        assert(#snap == 2 and snap[2].ref == "@e2")
+        tv.focus("@e2")
+        tv.click("@e2")
+        tv.wait_for_app("com.stremio.one", 5000)
+        local found = tv.wait_for_text("Severance", 5000)
+        return { count = #found, top = found[2].label }
+    """
+
+    let res = provide { MockTv(st) } {
+        eval_with_key(script, fixed_test_key())?
+    }
+    assert res.result_json == "{\"count\":2,\"top\":\"Severance (2022)\"}"
+    assert res.host_calls == 10
+
+    Shared.with_mutex(st) { mut s =>
+        assert s.calls.len() == 10
+        assert s.calls[0].method == "state"
+        assert s.calls[0].args_json == "[]"
+        assert s.calls[1].method == "launch"
+        assert s.calls[1].args_json == "[\"com.stremio.one\"]"
+        assert s.calls[2].method == "keys"
+        assert s.calls[2].args_json == "[[\"DPAD_DOWN\",\"DPAD_CENTER\"],40]"
+        assert s.calls[3].method == "text"
+        assert s.calls[3].args_json == "[\"Severance\",true]"
+        assert s.calls[4].method == "sleep"
+        assert s.calls[4].args_json == "[150]"
+        assert s.calls[5].method == "snapshot"
+        assert s.calls[5].args_json == "[{\"interactive_only\":true}]"
+        assert s.calls[6].method == "focus"
+        assert s.calls[6].args_json == "[\"@e2\"]"
+        assert s.calls[7].method == "click"
+        assert s.calls[7].args_json == "[\"@e2\"]"
+        assert s.calls[8].method == "wait_for_app"
+        assert s.calls[8].args_json == "[\"com.stremio.one\",5000]"
+        assert s.calls[9].method == "wait_for_text"
+        assert s.calls[9].args_json == "[\"Severance\",5000]"
+    }
+}
+
+test "eval_fn direct function callback and OS random seeding" {
+    provide { std.sys.Random.Live } {
+        let res = eval_fn(
+            "local r = tv.launch('com.youtube.tv'); print('launched', r.method); return r",
+            stateless_echo_cb,
+        )?
+        assert res.result_json == "{\"args_raw\":\"[\\\"com.youtube.tv\\\"]\",\"method\":\"launch\"}"
+        assert res.logs.len() == 1
+        assert res.logs[0] == "launched\tlaunch"
+        assert res.host_calls == 1
+    }
+}
+
+test "eval with OS random SipHash seeding isolates fresh VMs" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+
+    provide { std.sys.Random.Live, MockTv(st) } {
+        let r1 = eval("leaked = 999; tv.state = nil; return leaked")?
+        assert r1.result_json == "999"
+
+        let r2 = eval("return { leaked = leaked, has_state = type(tv.state) == 'function' }")?
+        assert r2.result_json == "{\"has_state\":true}"
+    }
+}
+
+// ============================================================================
+// PRD Compound Workflow & Callback Error Protocol
+// ============================================================================
+
+test "prd compound workflow filters snapshot and recovers via pcall on callback error" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+    Shared.with_mutex(st) { mut s => s.fail_click_once = true }
+
+    let script = """
+        tv.launch("com.stremio.one")
+        tv.wait_for_app("com.stremio.one", 3000)
+        local nodes = tv.wait_for_text("Severance", 3000)
+        local target = nil
+        for _, n in ipairs(nodes) do
+            if n.clickable and string.find(n.label, "Severance", 1, true) then
+                target = n
+                break
+            end
+        end
+        assert(target ~= nil)
+        print("found", target.ref)
+        local ok, err = pcall(tv.click, target.ref)
+        local fallback = false
+        if not ok then
+            print("click err", err)
+            tv.focus(target.ref)
+            tv.keys({"DPAD_CENTER"})
+            fallback = true
+        end
+        return { ref = target.ref, fallback = fallback }
+    """
+
+    let res = provide { MockTv(st) } {
+        eval_with_key(script, fixed_test_key())?
+    }
+    assert res.result_json == "{\"fallback\":true,\"ref\":\"@e2\"}"
+    assert res.logs.len() == 2
+    assert res.logs[0] == "found\t@e2"
+    assert res.logs[1].contains("inspection_unavailable")
+    assert res.host_calls == 6
+}
+
+test "uncaught callback error object surfaces as Host error with logs preserved" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+    Shared.with_mutex(st) { mut s => s.fail_click_once = true }
+
+    let outcome = provide { MockTv(st) } {
+        try eval_with_key("print('before fail'); tv.click('@e9')", fixed_test_key())
+    }
+    assert outcome is .Err(e) && e.kind == .Host
+        && e.message.contains("inspection_unavailable")
+        && e.logs.len() == 1 && e.logs[0] == "before fail"
+}
+
+test "callback object with null error field is treated as normal value" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+    Shared.with_mutex(st) { mut s => s.return_null_error_field = true }
+
+    let res = provide { MockTv(st) } {
+        eval_with_key("local v = tv.state(); return v.ok", fixed_test_key())?
+    }
+    assert res.result_json == "true"
+}
+
+test "invalid json from callback raises catchable host error" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+    Shared.with_mutex(st) { mut s => s.invalid_json_response = true }
+
+    let caught = provide { MockTv(st) } {
+        eval_with_key("local ok, err = pcall(tv.state); return { ok = ok, has_msg = string.find(err, 'invalid JSON', 1, true) ~= nil }", fixed_test_key())?
+    }
+    assert caught.result_json == "{\"has_msg\":true,\"ok\":false}"
+
+    let uncaught = provide { MockTv(st) } {
+        try eval_with_key("tv.state()", fixed_test_key())
+    }
+    assert uncaught is .Err(e) && e.kind == .Host && e.message.contains("invalid JSON")
+}
+
+// ============================================================================
+// Sandbox Isolation & Hidden Globals
+// ============================================================================
+
+test "dangerous stdlibs and internal bootstrap globals are absent" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+
+    let script = """
+        local forbidden = {
+            "io", "os", "debug", "package", "require",
+            "dofile", "loadfile", "load", "loadstring",
+            "setfenv", "getfenv", "coroutine",
+            "__cathode_tv_state", "__cathode_tv_launch", "__cathode_tv_keys",
+            "__cathode_tv_text", "__cathode_tv_sleep", "__cathode_tv_snapshot",
+            "__cathode_tv_click", "__cathode_tv_focus", "__cathode_tv_wait_for_app",
+            "__cathode_tv_wait_for_text",
+        }
+        for _, name in ipairs(forbidden) do
+            if _G[name] ~= nil then
+                return { leaked = name }
+            end
+        end
+        return { isolated = true }
+    """
+    let res = provide { MockTv(st) } {
+        eval_with_key(script, fixed_test_key())?
+    }
+    assert res.result_json == "{\"isolated\":true}"
+}
+
+test "syntax and runtime errors report exact kinds" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+
+    provide { MockTv(st) } {
+        let syn = try eval_with_key("function (", fixed_test_key())
+        assert syn is .Err(e) && e.kind == .Syntax
+
+        let run = try eval_with_key("print('step 1'); error('kaboom')", fixed_test_key())
+        assert run is .Err(e) && e.kind == .Runtime
+            && e.message.contains("kaboom")
+            && e.logs.len() == 1 && e.logs[0] == "step 1"
+    }
+}
+
+// ============================================================================
+// Resource Limits & Output Bounding
+// ============================================================================
+
+test "step limit aborts infinite loop and cannot be caught by pcall" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+    let cfg = Config { max_steps: 5_000 }
+
+    let res = provide { MockTv(st) } {
+        try eval_with_key("local ok = pcall(function() while true do end end); return ok", fixed_test_key(), cfg)
+    }
+    assert res is .Err(e) && e.kind == .Limit
+}
+
+test "call depth, memory, table, and code size limits are enforced" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+
+    provide { MockTv(st) } {
+        let depth_res = try eval_with_key(
+            "local function f(n) return f(n + 1) + 1 end; return f(0)",
+            fixed_test_key(),
+            Config { max_depth: 16 },
+        )
+        assert depth_res is .Err(e) && e.kind == .Limit
+
+        let mem_res = try eval_with_key(
+            "local s = '0123456789abcdef'; for i = 1, 25 do s = s .. s end; return #s",
+            fixed_test_key(),
+            Config { max_mem_bytes: 65_536 },
+        )
+        assert mem_res is .Err(e) && e.kind == .Limit
+
+        let tbl_res = try eval_with_key(
+            "local t = {}; for i = 1, 100 do t[i] = {} end; return #t",
+            fixed_test_key(),
+            Config { max_tables: 10 },
+        )
+        assert tbl_res is .Err(e) && e.kind == .Limit
+
+        let code_res = try eval_with_key(
+            "return '12345678901234567890'",
+            fixed_test_key(),
+            Config { max_code_bytes: 8 },
+        )
+        assert code_res is .Err(e) && e.kind == .Limit
+    }
+}
+
+test "max_host_calls aborts callback flood and is uncatchable by pcall" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+    let cfg = Config { max_host_calls: 3 }
+
+    let res = provide { MockTv(st) } {
+        try eval_with_key(
+            "pcall(function() for i = 1, 10 do tv.state() end end); return 'escaped'",
+            fixed_test_key(),
+            cfg,
+        )
+    }
+    assert res is .Err(e) && e.kind == .Limit
+    Shared.with_mutex(st) { mut s =>
+        assert s.calls.len() == 3
+    }
+}
+
+test "result json size, callback args size, and callback response size caps are enforced" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+
+    provide { MockTv(st) } {
+        let big_ret = try eval_with_key(
+            "return string.rep('a', 200)",
+            fixed_test_key(),
+            Config { max_result_json_bytes: 64 },
+        )
+        assert big_ret is .Err(e) && e.kind == .Limit
+
+        let big_arg = try eval_with_key(
+            "tv.text(string.rep('b', 200))",
+            fixed_test_key(),
+            Config { max_callback_args_bytes: 64 },
+        )
+        assert big_arg is .Err(e) && e.kind == .Limit
+
+        Shared.with_mutex(st) { mut s => s.oversized_response = true }
+        let big_resp = try eval_with_key(
+            "return tv.state()",
+            fixed_test_key(),
+            Config { max_callback_response_bytes: 512 },
+        )
+        assert big_resp is .Err(e) && e.kind == .Limit
+    }
+}
+
+test "print logs are bounded by max_log_lines and utf8-safe max_log_bytes" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+
+    provide { MockTv(st) } {
+        let line_capped = eval_with_key(
+            "for i = 1, 10 do print('line-' .. i) end; return true",
+            fixed_test_key(),
+            Config { max_log_lines: 3 },
+        )?
+        assert line_capped.logs.len() == 3
+        assert line_capped.logs[0] == "line-1"
+        assert line_capped.logs[2] == "line-3"
+        assert line_capped.logs_truncated
+
+        // Each Greek letter is 2 UTF-8 bytes; cap at 5 bytes must cut cleanly at 4 bytes ("αβ").
+        let byte_capped = eval_with_key(
+            "print('αβγδε'); print('second'); return true",
+            fixed_test_key(),
+            Config { max_log_bytes: 5 },
+        )?
+        assert byte_capped.logs.len() == 1
+        assert byte_capped.logs[0] == "αβ"
+        assert byte_capped.logs_truncated
+    }
+}
+
+// ============================================================================
+// JSON Conversion Rejection Edge Cases
+// ============================================================================
+
+test "non-json-serializable lua values fail cleanly" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+
+    provide { MockTv(st) } {
+        let r_nan = try eval_with_key("return 0/0", fixed_test_key())
+        assert r_nan is .Err(e) && e.kind == .Runtime
+
+        let r_inf = try eval_with_key("return 1/0", fixed_test_key())
+        assert r_inf is .Err(e) && e.kind == .Runtime
+
+        let r_fn = try eval_with_key("return function() end", fixed_test_key())
+        assert r_fn is .Err(e) && e.kind == .Runtime
+
+        let r_cyc = try eval_with_key("local t = {}; t.self = t; return t", fixed_test_key())
+        assert r_cyc is .Err(e) && e.kind == .Runtime
+
+        let r_utf8 = try eval_with_key("return string.char(255, 254)", fixed_test_key())
+        assert r_utf8 is .Err(e) && e.kind == .Runtime
+
+        let r_sparse = try eval_with_key("return { [1] = 'a', [3] = 'c' }", fixed_test_key())
+        assert r_sparse is .Err(e) && e.kind == .Runtime
+
+        let r_bool_key = try eval_with_key("return { [true] = 1 }", fixed_test_key())
+        assert r_bool_key is .Err(e) && e.kind == .Runtime
+
+        // Bad arg passed to tv.* raises a catchable Host error.
+        let bad_arg = eval_with_key("local ok = pcall(tv.launch, function() end); return ok", fixed_test_key())?
+        assert bad_arg.result_json == "false"
+    }
+}
+
+priv layer FailingRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv fn null_array_cb(method: str, args_json: str) -> str {
+    if method == "snapshot" {
+        return "[\"first\",null,{\"nested\":[1,2.5,true]}]"
+    }
+    args_json.clone()
+}
+
+test "entropy failure surfaces as Entropy error kind" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+
+    let outcome = provide { FailingRandom, MockTv(st) } {
+        try eval("return 1")
+    }
+    assert outcome is .Err(e) && e.kind == .Entropy && e.message.contains("entropy")
+}
+
+test "os random seeding varies math.random across fresh VMs" {
+    provide { std.sys.Random.Live } {
+        let r1 = eval_fn("return { math.random(), math.random(), math.random() }", stateless_echo_cb)?
+        let r2 = eval_fn("return { math.random(), math.random(), math.random() }", stateless_echo_cb)?
+        assert r1.result_json != r2.result_json
+    }
+}
+
+test "positional nil args and sparse null json arrays round-trip cleanly" {
+    provide { std.sys.Random.Live } {
+        let r_nil_arg = eval_fn("return tv.text('hello', nil)", stateless_echo_cb)?
+        assert r_nil_arg.result_json == "{\"args_raw\":\"[\\\"hello\\\",null]\",\"method\":\"text\"}"
+
+        let r_lead_nil = eval_fn("return tv.text(nil, true)", stateless_echo_cb)?
+        assert r_lead_nil.result_json == "{\"args_raw\":\"[null,true]\",\"method\":\"text\"}"
+
+        let r_arr = eval_fn(
+            "local a = tv.snapshot(); return { a1 = a[1], a2_nil = a[2] == nil, n2 = a[3].nested[2], n3 = a[3].nested[3] }",
+            null_array_cb,
+        )?
+        assert r_arr.result_json == "{\"a1\":\"first\",\"a2_nil\":true,\"n2\":2.5,\"n3\":true}"
+    }
+}
+
+test "xpcall cannot catch step limit errors" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+
+    let res = provide { MockTv(st) } {
+        try eval_with_key(
+            "local ok = xpcall(function() while true do end end, function(e) return 'swallowed' end); return ok",
+            fixed_test_key(),
+            Config { max_steps: 5_000 },
+        )
+    }
+    assert res is .Err(e) && e.kind == .Limit
+}

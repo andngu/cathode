@@ -1,0 +1,204 @@
+/// Direct Blood HTTP inspection client for the native Android Cathode Bridge APK.
+///
+/// Validates `CATHODE_INSPECTION_URL` (cleartext `http://` targeting an explicit loopback,
+/// RFC 1918 private LAN, or Tailscale `100.64.0.0/10` IPv4 address with optional strict port
+/// `1..=65535`) and `CATHODE_INSPECTION_TOKEN` (visible ASCII Bearer token without whitespace).
+/// Fails closed when unconfigured or invalid, sends single-hop requests with `Authorization:
+/// Bearer` and `X-Timeout-Ms` over `http.Client`, never follows redirects, and never falls back
+/// to the Python sidecar.
+namespace cathode
+
+priv const DIRECT_SCREENSHOT_TIMEOUT_MS: u64 = 5_000u64
+priv const DIRECT_POLL_INTERVAL_MS: u64 = 100u64
+priv const DIRECT_MAX_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+
+@derive(Eq)
+priv struct DirectConfig {
+    url: str = "",
+    token: str = "",
+}
+
+/// Validates and canonicalizes a direct cleartext HTTP inspection base URL.
+///
+/// Accepts `http://<ipv4>[:<port>][/]` where `<ipv4>` is an explicit bare IPv4 address passing
+/// `is_allowed_bind_ipv4` and optional `<port>` passes `parse_strict_port`. Rejects `https://`,
+/// hostnames, IPv6 literals, userinfo, non-root paths, query strings, fragments, whitespace, and
+/// control or non-ASCII bytes.
+priv fn direct_parse_url(raw: str) -> Option<str> {
+    if !raw.starts_with("http://") {
+        return .None
+    }
+    let rest_end: u64 = raw.len()
+    if rest_end <= 7u64 {
+        return .None
+    }
+    if raw.byte(rest_end - 1u64) == '/' {
+        rest_end -= 1u64
+    }
+    if rest_end <= 7u64 {
+        return .None
+    }
+    let authority: str = raw[7u64..rest_end].clone()
+    let n: u64 = authority.len()
+    for i in 0u64..n {
+        let b: u8 = authority.byte(i)
+        if b <= ' '
+            || b >= 127u8
+            || b == '/'
+            || b == '?'
+            || b == '#'
+            || b == '@'
+            || b == '\\'
+            || b == '['
+            || b == ']'
+        {
+            return .None
+        }
+    }
+    let colon: u64 = std.text.find_byte_in(authority, 0u64, n, ':')
+    if colon < n {
+        let host_part: str = authority[0u64..colon].clone()
+        let port_part: str = authority[colon + 1u64..n].clone()
+        let .Some(port) = parse_strict_port(port_part) else {
+            return .None
+        }
+        let .Ok(ip) = try std.sys.Ipv4Addr.parse(host_part) else {
+            return .None
+        }
+        if !is_allowed_bind_ipv4(ip) {
+            return .None
+        }
+        return .Some("http://${ip.text()}:$port")
+    }
+    let .Ok(ip) = try std.sys.Ipv4Addr.parse(authority) else {
+        return .None
+    }
+    if !is_allowed_bind_ipv4(ip) {
+        return .None
+    }
+    .Some("http://${ip.text()}")
+}
+
+priv fn direct_normalize_config(config: DirectConfig) -> DirectConfig {
+    let .Some(url) = direct_parse_url(config.url) else {
+        return DirectConfig {}
+    }
+    if !is_valid_bearer_token(config.token) {
+        return DirectConfig {}
+    }
+    DirectConfig { url, token: config.token.clone() }
+}
+
+/// Loads and validates `DirectConfig` from `CATHODE_INSPECTION_URL` and
+/// `CATHODE_INSPECTION_TOKEN`, returning an empty `DirectConfig {}` on missing or invalid values.
+priv fn direct_config() -> DirectConfig needs { std.sys.Env } {
+    let .Some(raw_url) = std.sys.Env.var("CATHODE_INSPECTION_URL") else {
+        return DirectConfig {}
+    }
+    let .Some(token) = std.sys.Env.var("CATHODE_INSPECTION_TOKEN") else {
+        return DirectConfig {}
+    }
+    direct_normalize_config(DirectConfig { url: raw_url, token })
+}
+
+priv fn direct_exchange(config: DirectConfig, path: str, body: str, ms: u64) -> str needs { http.Client } {
+    if config.url.is_empty() || config.token.is_empty() {
+        return failure("inspection_unavailable")
+    }
+    if ms == 0u64 {
+        return failure("timeout")
+    }
+    let url: str = "${config.url}$path"
+    let request: http.ClientRequest = if body.is_empty() {
+        http.ClientRequest.get(url)
+    } else {
+        http.ClientRequest.post(url).with_json_body(body)
+    }
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: std.num.min(ms, DIRECT_MAX_CONNECT_TIMEOUT_MS),
+        headers_ms: ms,
+        total_ms: ms,
+        idle_ms: ms,
+    }
+    let authed: http.ClientRequest = request
+        .with_timeout(timeout)
+        .with_bearer(config.token) ?? return failure("inspection_unavailable")
+    let accepted: http.ClientRequest = authed
+        .with_header("Accept", "application/json") ?? return failure("inspection_unavailable")
+    let timed: http.ClientRequest = accepted
+        .with_header("X-Timeout-Ms", "$ms") ?? return failure("invalid_timeout")
+    let response = match try http.Client.execute(timed) {
+        .Ok(r) => r,
+        .Err(.Request { kind: .Timeout { .. }, .. }) => {
+            return failure("timeout")
+        }
+        .Err(_) => return failure("inspection_unavailable"),
+    }
+    if response.status >= 300u16 && response.status < 400u16 {
+        return failure("inspection_unavailable")
+    }
+    let value: std.json.Value = response.json<std.json.Value>() ?? return failure("inspection_unavailable")
+    if !response.is_ok() {
+        let error: std.json.Value = value.get("error") ?? return failure("inspection_unavailable")
+        let msg: str = error.as_str() ?? "inspection_unavailable"
+        return failure(if msg.is_empty() { "inspection_unavailable" } else { msg })
+    }
+    value.encode()
+}
+
+/// Direct native Android APK `InspectionClient` implementation over `http.Client`.
+///
+/// Uses the same routes as `InspectionHttp` (`/tree`, `/action`, `/screenshot?max_width=...`)
+/// against the validated direct `http://<ipv4>[:<port>]` base URL with `Authorization: Bearer`
+/// and `X-Timeout-Ms`. Fails closed when `config` is empty or invalid. Uses a bounded 100 ms
+/// poll sleep when the event stream is unavailable.
+priv layer DirectInspection(config: DirectConfig, events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>): InspectionClient needs { http.Client, std.sys.Clock } {
+    let resolved: DirectConfig = direct_normalize_config(config)
+
+    fn get_tree(ms: u64) -> str {
+        direct_exchange(resolved, "/tree", "", ms)
+    }
+
+    fn perform_action(id: str, action: str, ms: u64) -> str {
+        let payload: str = "{\"id\":${std.json.encode(id)},\"action\":${std.json.encode(action)}}"
+        direct_exchange(resolved, "/action", payload, ms)
+    }
+
+    fn set_progress(id: str, value: f64, ms: u64) -> str {
+        let payload: str = "{\"id\":${std.json.encode(id)},\"action\":\"set_progress\",\"value\":${std.json.encode(value)}}"
+        direct_exchange(resolved, "/action", payload, ms)
+    }
+
+    fn launch_app(target: str, ms: u64) -> str {
+        let payload: str = "{\"target\":${std.json.encode(target)}}"
+        direct_exchange(resolved, "/launch", payload, ms)
+    }
+
+    fn playback(ms: u64) -> str {
+        direct_exchange(resolved, "/playback", "", ms)
+    }
+
+    fn seek(position_ms: u64, ms: u64) -> str {
+        let payload: str = "{\"positionMs\":$position_ms}"
+        direct_exchange(resolved, "/seek", payload, ms)
+    }
+
+    fn screenshot(width: u64) -> str {
+        direct_exchange(resolved, "/screenshot?max_width=${std.num.min(width, 3840u64)}", "", DIRECT_SCREENSHOT_TIMEOUT_MS)
+    }
+
+    fn subscribe_events(ms: u64) -> bool {
+        if resolved.url.is_empty() || resolved.token.is_empty() || ms == 0u64 {
+            return false
+        }
+        let _ = wait_event(events, ms)
+        true
+    }
+
+    fn wait_for_change(ms: u64, settle_ms: u64) -> bool {
+        if resolved.url.is_empty() || resolved.token.is_empty() || ms == 0u64 {
+            return false
+        }
+        wait_event_settled(events, ms, settle_ms)
+    }
+}

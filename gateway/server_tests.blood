@@ -1,0 +1,729 @@
+/// Unit and in-memory HTTP/MCP integration tests for `gateway/server.blood`.
+namespace cathode
+
+priv struct ServerTestBackendState {
+    priv eval_calls: u64 = 0u64,
+    priv last_eval_code: str = "",
+    priv last_eval_timeout: u64 = 0u64,
+    priv eval_reply: str = r#"{"result":42,"logs":["ok"],"elapsed_ms":7}"#,
+    priv state_calls: u64 = 0u64,
+    priv state_reply: str = r#"{"power":"on","active_app":"YouTube","volume":25,"muted":false,"connected":true}"#,
+    priv screenshot_calls: u64 = 0u64,
+    priv last_screenshot_width: u64 = 0u64,
+    priv screenshot_reply: str = r#"{"data":"iVBORw0KGgo=","mimeType":"image/png"}"#,
+    priv nested_eval_reply_error: bool = false,
+    priv trigger_reentrant_eval: bool = false,
+    priv devices: Vec<str> = [],
+}
+
+priv service ServerTestSpy {
+    fn snapshot() -> ServerTestBackendState
+    fn set_eval_reply(reply: str)
+    fn set_state_reply(reply: str)
+    fn set_screenshot_reply(reply: str)
+    fn set_reentrant(enable: bool)
+    fn set_devices(devs: Vec<str>)
+}
+
+priv layer ServerTestUnreachableTv: TvBackend {
+    fn eval(_code: str, _args_json: str, _timeout_ms: u64, _include_diff: bool) -> str {
+        r#"{"error":"unexpected concurrent eval execution"}"#
+    }
+    fn state() -> str {
+        r#"{"error":"unexpected state call"}"#
+    }
+    fn screenshot(_width: u64) -> str {
+        r#"{"error":"unexpected screenshot call"}"#
+    }
+    fn macro_load(_name: str) -> Option<str> { .None }
+    fn macro_save(_name: str, _code: str) -> bool { false }
+    fn macro_list() -> Vec<str> { [] }
+    fn device_list() -> Vec<str> { [] }
+}
+
+priv layer ServerTestBackend: TvBackend, ServerTestSpy needs { EvalGate } {
+    let store: std.sync.Mutex<ServerTestBackendState> = std.sync.Mutex.new<ServerTestBackendState>(
+        ServerTestBackendState {},
+    )
+
+    fn eval(code: str, _args_json: str, timeout_ms: u64, _include_diff: bool) -> str {
+        let do_nested: bool = false
+        let reply: str = ""
+        std.sync.Mutex.with<ServerTestBackendState, ()>(store) { mut st =>
+            st.eval_calls += 1u64
+            st.last_eval_code = code.clone()
+            st.last_eval_timeout = timeout_ms
+            do_nested = st.trigger_reentrant_eval
+            reply = st.eval_reply.clone()
+        }
+        if do_nested {
+            // Re-enter handle_tv_eval while the outer EvalGate lock is still held.
+            let nested = provide { ServerTestUnreachableTv } {
+                handle_tv_eval(r#"{"code":"return 2"}"#)
+            }
+            std.sync.Mutex.with<ServerTestBackendState, ()>(store) { mut st =>
+                st.nested_eval_reply_error = nested.is_error()
+            }
+        }
+        reply
+    }
+
+    fn state() -> str {
+        std.sync.Mutex.with<ServerTestBackendState, str>(store) { mut st =>
+            st.state_calls += 1u64
+            st.state_reply.clone()
+        }
+    }
+
+    fn macro_load(_name: str) -> Option<str> { .None }
+    fn macro_save(_name: str, _code: str) -> bool { true }
+    fn macro_list() -> Vec<str> { [] }
+    fn device_list() -> Vec<str> {
+        std.sync.Mutex.with<ServerTestBackendState, Vec<str>>(store) { st =>
+            st.devices.clone()
+        }
+    }
+
+    fn screenshot(width: u64) -> str {
+        std.sync.Mutex.with<ServerTestBackendState, str>(store) { mut st =>
+            st.screenshot_calls += 1u64
+            st.last_screenshot_width = width
+            st.screenshot_reply.clone()
+        }
+    }
+
+    fn snapshot() -> ServerTestBackendState {
+        std.sync.Mutex.with<ServerTestBackendState, ServerTestBackendState>(store) { st =>
+            ServerTestBackendState {
+                eval_calls: st.eval_calls,
+                last_eval_code: st.last_eval_code.clone(),
+                last_eval_timeout: st.last_eval_timeout,
+                eval_reply: st.eval_reply.clone(),
+                state_calls: st.state_calls,
+                state_reply: st.state_reply.clone(),
+                screenshot_calls: st.screenshot_calls,
+                last_screenshot_width: st.last_screenshot_width,
+                screenshot_reply: st.screenshot_reply.clone(),
+                nested_eval_reply_error: st.nested_eval_reply_error,
+                trigger_reentrant_eval: st.trigger_reentrant_eval,
+                devices: st.devices.clone(),
+            }
+        }
+    }
+
+    fn set_eval_reply(reply: str) {
+        std.sync.Mutex.with<ServerTestBackendState, ()>(store) { mut st =>
+            st.eval_reply = reply.clone()
+        }
+    }
+
+    fn set_state_reply(reply: str) {
+        std.sync.Mutex.with<ServerTestBackendState, ()>(store) { mut st =>
+            st.state_reply = reply.clone()
+        }
+    }
+
+    fn set_screenshot_reply(reply: str) {
+        std.sync.Mutex.with<ServerTestBackendState, ()>(store) { mut st =>
+            st.screenshot_reply = reply.clone()
+        }
+    }
+
+    fn set_reentrant(enable: bool) {
+        std.sync.Mutex.with<ServerTestBackendState, ()>(store) { mut st =>
+            st.trigger_reentrant_eval = enable
+        }
+    }
+
+    fn set_devices(devs: Vec<str>) {
+        std.sync.Mutex.with<ServerTestBackendState, ()>(store) { mut st =>
+            st.devices = devs.clone()
+        }
+    }
+}
+
+priv layer ServerTestEnv(entries: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for i in 0u64..entries.len() {
+            if entries[i].0 == name {
+                return .Some(entries[i].1.clone())
+            }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for i in 0u64..entries.len() {
+            if entries[i].0 == name {
+                let b = std.bytes.Bytes.new()
+                b.push_str(entries[i].1)
+                return .Some(b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "cathode-test" }
+}
+
+priv fn server_test_config(
+    bind: str = "127.0.0.1",
+    token: str = "secret-token-123",
+    max_body_bytes: u64 = GATEWAY_MAX_BODY_BYTES,
+) -> GatewayConfig {
+    let ip: std.sys.Ipv4Addr = (try std.sys.Ipv4Addr.parse(bind)).ok() ?? std.sys.Ipv4Addr.LOCALHOST
+    GatewayConfig {
+        bind_addr: ip,
+        bind_text: ip.text(),
+        port: GATEWAY_DEFAULT_PORT,
+        token: token.clone(),
+        max_body_bytes,
+    }
+}
+
+priv fn server_test_post(token: str, json_body: str) -> http.TestReq {
+    http.TestReq.post("/mcp").bearer(token).body_json(json_body)
+}
+
+test "config: requires CATHODE_TOKEN and defaults to loopback:8787" {
+    provide { ServerTestEnv([]) } {
+        assert (try load_gateway_config()) is .Err(_)
+    }
+    provide { ServerTestEnv([("CATHODE_TOKEN", "")]) } {
+        assert (try load_gateway_config()) is .Err(_)
+    }
+    provide { ServerTestEnv([("CATHODE_TOKEN", "bad token with space")]) } {
+        assert (try load_gateway_config()) is .Err(_)
+    }
+    provide { ServerTestEnv([("CATHODE_TOKEN", "tok_abc123")]) } {
+        let cfg = load_gateway_config()?
+        assert cfg.bind_addr == std.sys.Ipv4Addr.LOCALHOST
+        assert cfg.bind_text == "127.0.0.1"
+        assert cfg.port == 8787u16
+        assert cfg.token == "tok_abc123"
+    }
+}
+
+test "config: CATHODE_BIND allows loopback, RFC 1918, and Tailscale IPv4 only" {
+    let allowed: [str; 9] = [
+        "127.0.0.1",
+        "127.0.1.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.50",
+        "100.64.0.1",
+        "100.100.50.25",
+        "100.127.255.254",
+    ]
+    for i in 0u64..allowed.len() {
+        let ip_str: str = allowed[i]
+        provide { ServerTestEnv([("CATHODE_TOKEN", "t"), ("CATHODE_BIND", ip_str.clone())]) } {
+            let cfg = load_gateway_config()?
+            assert cfg.bind_text == ip_str
+        }
+    }
+
+    let rejected: [str; 13] = [
+        "0.0.0.0",
+        "8.8.8.8",
+        "1.1.1.1",
+        "172.15.255.255",
+        "172.32.0.1",
+        "100.63.255.255",
+        "100.128.0.0",
+        "169.254.169.254",
+        "224.0.0.1",
+        "255.255.255.255",
+        "localhost",
+        "::1",
+        "not-an-ip",
+    ]
+    for i in 0u64..rejected.len() {
+        let bad: str = rejected[i].clone()
+        provide { ServerTestEnv([("CATHODE_TOKEN", "t"), ("CATHODE_BIND", bad)]) } {
+            assert (try load_gateway_config()) is .Err(_)
+        }
+    }
+}
+
+test "config: CATHODE_PORT validates strict range 1..=65535" {
+    provide { ServerTestEnv([("CATHODE_TOKEN", "t"), ("CATHODE_PORT", "1")]) } {
+        assert load_gateway_config()?.port == 1u16
+    }
+    provide { ServerTestEnv([("CATHODE_TOKEN", "t"), ("CATHODE_PORT", "65535")]) } {
+        assert load_gateway_config()?.port == 65535u16
+    }
+    let bad_ports: [str; 6] = ["0", "65536", "-1", "08787", "abc", "8787 "]
+    for i in 0u64..bad_ports.len() {
+        let bad_port: str = bad_ports[i].clone()
+        provide { ServerTestEnv([("CATHODE_TOKEN", "t"), ("CATHODE_PORT", bad_port)]) } {
+            assert (try load_gateway_config()) is .Err(_)
+        }
+    }
+}
+
+test "http security: Origin, Bearer auth, Content-Type, Accept, routing, and body limit" {
+    let cfg = server_test_config("100.100.10.5", "my-secret", 256u64)
+    let http_cfg = gateway_http_config(256u64)
+    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+        let srv = http.TestServer.new(http_cfg)?
+
+        // Missing auth -> 401 with WWW-Authenticate and security headers.
+        let no_auth = srv.call(http.TestReq.post("/mcp").body_json(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+        assert no_auth.status == 401u16
+        assert no_auth.header("WWW-Authenticate") == .Some("Bearer realm=\"cathode\"")
+        assert no_auth.header("X-Content-Type-Options") == .Some("nosniff")
+        assert no_auth.header("Cache-Control") == .Some("no-store")
+
+        // Wrong bearer token and Basic auth -> 401.
+        assert srv.call(server_test_post("wrong-secret", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)).status == 401u16
+        let basic = srv.call(
+            http.TestReq.post("/mcp")
+                .header("Authorization", "Basic dXNlcjpwYXNz")
+                .body_json(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+        )
+        assert basic.status == 401u16
+
+        // Untrusted Origins -> 403 Forbidden (before auth/body).
+        let bad_origins: [str; 7] = [
+            "null",
+            "http://evil.com",
+            "https://localhost.evil.com",
+            "http://127.0.0.1@evil.com",
+            "http://127.0.0.1:8787/extra",
+            "http://192.168.1.99:8787",
+            "javascript:alert(1)",
+        ]
+        for i in 0u64..bad_origins.len() {
+            let res = srv.call(
+                server_test_post("my-secret", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+                    .header("Origin", bad_origins[i]),
+            )
+            assert res.status == 403u16
+        }
+
+        // Duplicate Origin headers -> 403 Forbidden.
+        let dup_origin = srv.call(
+            server_test_post("my-secret", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+                .header("Origin", "http://localhost")
+                .header("Origin", "http://evil.com"),
+        )
+        assert dup_origin.status == 403u16
+
+        // Trusted Origins -> 200 OK.
+        let good_origins: [str; 5] = [
+            "http://localhost",
+            "http://localhost:3000",
+            "https://127.0.0.1:8787",
+            "http://[::1]:5173",
+            "http://100.100.10.5:8787",
+        ]
+        for i in 0u64..good_origins.len() {
+            let res = srv.call(
+                server_test_post("my-secret", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+                    .header("Origin", good_origins[i]),
+            )
+            assert res.status == 200u16
+        }
+
+        // Wrong method on /mcp -> 405 with Allow: POST; unknown path -> 404.
+        let wrong_method = srv.call(http.TestReq.get("/mcp").bearer("my-secret"))
+        assert wrong_method.status == 405u16
+        assert wrong_method.header("Allow") == .Some("POST")
+        let missing_path = srv.call(http.TestReq.post("/other").bearer("my-secret").body_json("{}"))
+        assert missing_path.status == 404u16
+
+        // Non-JSON Content-Type -> 415; JSON with charset -> 200.
+        let bad_ct = srv.call(
+            http.TestReq.post("/mcp")
+                .bearer("my-secret")
+                .header("Content-Type", "text/plain")
+                .body_text(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+        )
+        assert bad_ct.status == 415u16
+        let ct_charset = srv.call(
+            http.TestReq.post("/mcp")
+                .bearer("my-secret")
+                .header("Content-Type", "application/json; charset=utf-8")
+                .body_text(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+        )
+        assert ct_charset.status == 200u16
+
+        // Accept negotiation: text/html -> 406; Streamable HTTP Accept -> 200.
+        let bad_accept = srv.call(
+            server_test_post("my-secret", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+                .header("Accept", "text/html"),
+        )
+        assert bad_accept.status == 406u16
+        let streamable_accept = srv.call(
+            server_test_post("my-secret", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+                .header("Accept", "application/json, text/event-stream"),
+        )
+        assert streamable_accept.status == 200u16
+
+        // Unsupported MCP-Protocol-Version header -> 400.
+        let bad_proto = srv.call(
+            server_test_post("my-secret", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+                .header("MCP-Protocol-Version", "1999-01-01"),
+        )
+        assert bad_proto.status == 400u16
+
+        // Oversized body (>256 bytes) -> 413 Payload Too Large.
+        let big_code = std.bytes.Bytes.new()
+        big_code.push_str(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tv_eval","arguments":{"code":""#)
+        for _ in 0..300 { big_code.push_byte('a') }
+        big_code.push_str(r#""}}}"#)
+        let too_big = srv.call(server_test_post("my-secret", big_code.into_str_lossy()))
+        assert too_big.status == 413u16
+    }
+}
+
+test "mcp stateless protocol: initialize, notifications 202, tools/list, modern 2026-07-28, errors" {
+    let cfg = server_test_config()
+    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+        let srv = http.TestServer.new(gateway_http_config())?
+
+        // Stateless handshake: initialize works repeatedly for independent clients.
+        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0"}}}"#
+        let init1 = srv.call(server_test_post("secret-token-123", init_req))
+        assert init1.status == 200u16
+        let init1_doc = std.json.Doc.parse(init1.body_text()?)?
+        assert init1_doc.root().get("result").get()?.get("protocolVersion").get()?.as_str() == .Some("2025-11-25")
+        assert init1_doc.root().get("result").get()?.get("serverInfo").get()?.get("name").get()?.as_str() == .Some("cathode")
+        let init2 = srv.call(server_test_post("secret-token-123", init_req))
+        assert init2.status == 200u16
+
+        // Notifications return 202 Accepted with empty body.
+        let notif1 = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+        )
+        assert notif1.status == 202u16
+        assert notif1.body.is_empty()
+        let notif2 = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}"#),
+        )
+        assert notif2.status == 202u16
+        assert notif2.body.is_empty()
+
+        // Client JSON-RPC response returns 202 Accepted.
+        let client_resp = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":5,"result":{}}"#),
+        )
+        assert client_resp.status == 202u16
+        assert client_resp.body.is_empty()
+
+        // Stateless tools/list (no session header needed) exposes exactly 3 tools with tv.* docs.
+        let list_res = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+                .header("MCP-Protocol-Version", "2025-11-25"),
+        )
+        assert list_res.status == 200u16
+        let list_doc = std.json.Doc.parse(list_res.body_text()?)?
+        let tools = list_doc.root().get("result").get()?.get("tools").get()?
+        assert tools.len() == 3u64
+        assert tools.at(0u64).get()?.get("name").get()?.as_str() == .Some("tv_state")
+        assert tools.at(1u64).get()?.get("name").get()?.as_str() == .Some("tv_eval")
+        assert tools.at(2u64).get()?.get("name").get()?.as_str() == .Some("tv_screenshot")
+        let eval_desc = tools.at(1u64).get()?.get("description").get()?.as_str() ?? ""
+        assert eval_desc.contains("tv.state()")
+        assert eval_desc.contains("tv.keys(")
+        assert eval_desc.contains("tv.launch(")
+
+        // Modern 2026-07-28 stateless discovery and tools/call work natively.
+        let discover_req = r#"{"jsonrpc":"2.0","id":3,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+        let disc_res = srv.call(server_test_post("secret-token-123", discover_req))
+        assert disc_res.status == 200u16
+        let disc_doc = std.json.Doc.parse(disc_res.body_text()?)?
+        assert disc_doc.root().get("result").get()?.get("resultType").get()?.as_str() == .Some("complete")
+
+        let modern_call = r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"tv_state","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+        let modern_res = srv.call(server_test_post("secret-token-123", modern_call))
+        assert modern_res.status == 200u16
+        let modern_doc = std.json.Doc.parse(modern_res.body_text()?)?
+        assert modern_doc.root().get("result").get()?.get("resultType").get()?.as_str() == .Some("complete")
+        assert modern_doc.root().get("result").get()?.get("structuredContent").get()?.get("power").get()?.as_str() == .Some("on")
+
+        // Handshake-era 2025-06-18 header works statelessly.
+        let v0618_res = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":32,"method":"tools/list"}"#)
+                .header("MCP-Protocol-Version", "2025-06-18"),
+        )
+        assert v0618_res.status == 200u16
+        assert std.json.Doc.parse(v0618_res.body_text()?)?.root().get("result").get()?.get("tools").get()?.len() == 3u64
+
+        // Parse error (-32700), batch (-32600), unknown tool (-32602), unknown method (-32601).
+        let bad_json = srv.call(server_test_post("secret-token-123", "{not-json"))
+        assert bad_json.status == 200u16
+        assert std.json.Doc.parse(bad_json.body_text()?)?.root().get("error").get()?.get("code").get()?.as_i64() == .Some(-32700)
+
+        let batch = srv.call(server_test_post("secret-token-123", r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#))
+        assert batch.status == 200u16
+        assert std.json.Doc.parse(batch.body_text()?)?.root().get("error").get()?.get("code").get()?.as_i64() == .Some(-32600)
+
+        let unknown_tool = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tv_nope","arguments":{}}}"#),
+        )
+        assert std.json.Doc.parse(unknown_tool.body_text()?)?.root().get("error").get()?.get("code").get()?.as_i64() == .Some(-32602)
+
+        let unknown_method = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":5,"method":"nope/method"}"#),
+        )
+        assert std.json.Doc.parse(unknown_method.body_text()?)?.root().get("error").get()?.get("code").get()?.as_i64() == .Some(-32601)
+    }
+}
+
+test "tools: tv_state returns text + structuredContent, rejects extra args, propagates errors" {
+    let cfg = server_test_config()
+    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+        let srv = http.TestServer.new(gateway_http_config())?
+
+        // Success with empty arguments.
+        let ok = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tv_state","arguments":{}}}"#),
+        )
+        assert ok.status == 200u16
+        let doc = std.json.Doc.parse(ok.body_text()?)?
+        let res = doc.root().get("result").get()?
+        assert res.get("isError") is .None
+        assert res.get("content").get()?.at(0u64).get()?.get("type").get()?.as_str() == .Some("text")
+        let sc = res.get("structuredContent").get()?
+        assert sc.get("power").get()?.as_str() == .Some("on")
+        assert sc.get("active_app").get()?.as_str() == .Some("YouTube")
+        assert sc.get("volume").get()?.as_u64() == .Some(25u64)
+        assert sc.get("muted").get()?.as_bool() == .Some(false)
+        assert sc.get("connected").get()?.as_bool() == .Some(true)
+        assert ServerTestSpy.snapshot().state_calls == 1u64
+
+        // Extra argument rejected without calling backend.
+        let bad_arg = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tv_state","arguments":{"extra":1}}}"#),
+        )
+        let bad_res = std.json.Doc.parse(bad_arg.body_text()?)?.root().get("result").get()?
+        assert bad_res.get("isError").get()?.as_bool() == .Some(true)
+        assert bad_res.get("structuredContent") is .None
+        assert ServerTestSpy.snapshot().state_calls == 1u64
+
+        // Backend {error: ...} -> isError: true.
+        ServerTestSpy.set_state_reply(r#"{"error":"tv unreachable"}"#)
+        let err_call = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tv_state"}}"#),
+        )
+        let err_res = std.json.Doc.parse(err_call.body_text()?)?.root().get("result").get()?
+        assert err_res.get("isError").get()?.as_bool() == .Some(true)
+        assert err_res.get("structuredContent") is .None
+        assert err_res.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str() == .Some("tv unreachable")
+    }
+}
+
+test "tools: tv_eval validates args, enforces timeout defaults/caps, returns structuredContent, and blocks concurrent evals" {
+    let cfg = server_test_config()
+    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+        let srv = http.TestServer.new(gateway_http_config())?
+
+        // Default timeout_ms = 10000.
+        let ok1 = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tv_eval","arguments":{"code":"return tv.state()"}}}"#),
+        )
+        assert ok1.status == 200u16
+        let res1 = std.json.Doc.parse(ok1.body_text()?)?.root().get("result").get()?
+        assert res1.get("isError") is .None
+        assert res1.get("content").get()?.at(0u64).get()?.get("type").get()?.as_str() == .Some("text")
+        let sc1 = res1.get("structuredContent").get()?
+        assert sc1.get("result").get()?.as_i64() == .Some(42)
+        assert sc1.get("logs").get()?.at(0u64).get()?.as_str() == .Some("ok")
+        assert sc1.get("elapsed_ms").get()?.as_u64() == .Some(7u64)
+        let snap1 = ServerTestSpy.snapshot()
+        assert snap1.eval_calls == 1u64
+        assert snap1.last_eval_code == "return tv.state()"
+        assert snap1.last_eval_timeout == 10_000u64
+
+        // Explicit max timeout_ms = 20000.
+        let ok2 = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tv_eval","arguments":{"code":"tv.keys({'HOME'})","timeout_ms":20000}}}"#),
+        )
+        assert std.json.Doc.parse(ok2.body_text()?)?.root().get("result").get()?.get("isError") is .None
+        assert ServerTestSpy.snapshot().last_eval_timeout == 20_000u64
+
+        // Invalid arguments rejected without invoking backend.
+        let invalid_args: [str; 8] = [
+            r#"{}"#,
+            r#"{"code":""}"#,
+            r#"{"code":"   "}"#,
+            r#"{"code":123}"#,
+            r#"{"code":"return 1","timeout_ms":0}"#,
+            r#"{"code":"return 1","timeout_ms":-5}"#,
+            r#"{"code":"return 1","timeout_ms":20001}"#,
+            r#"{"code":"return 1","timeout_ms":10.5}"#,
+        ]
+        for i in 0u64..invalid_args.len() {
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"tv_eval\",\"arguments\":${invalid_args[i]}}}"
+            let r = srv.call(server_test_post("secret-token-123", body))
+            let rr = std.json.Doc.parse(r.body_text()?)?.root().get("result").get()?
+            assert rr.get("isError").get()?.as_bool() == .Some(true)
+        }
+        // Unknown argument also rejected.
+        let extra = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"tv_eval","arguments":{"code":"return 1","foo":"bar"}}}"#),
+        )
+        assert std.json.Doc.parse(extra.body_text()?)?.root().get("result").get()?.get("isError").get()?.as_bool() == .Some(true)
+        assert ServerTestSpy.snapshot().eval_calls == 2u64
+
+        // Single-flight evaluation lock: re-entrant eval is rejected while outer eval is active,
+        // and once outer eval finishes the gate is released for the next eval.
+        ServerTestSpy.set_reentrant(true)
+        let outer = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"tv_eval","arguments":{"code":"return 1"}}}"#),
+        )
+        assert std.json.Doc.parse(outer.body_text()?)?.root().get("result").get()?.get("isError") is .None
+        let snap_reentrant = ServerTestSpy.snapshot()
+        assert snap_reentrant.nested_eval_reply_error
+        assert snap_reentrant.eval_calls == 3u64
+
+        ServerTestSpy.set_reentrant(false)
+        let after = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"tv_eval","arguments":{"code":"return 3"}}}"#),
+        )
+        assert std.json.Doc.parse(after.body_text()?)?.root().get("result").get()?.get("isError") is .None
+        assert ServerTestSpy.snapshot().eval_calls == 4u64
+
+        // Backend returning null result succeeds with structuredContent.
+        ServerTestSpy.set_eval_reply(r#"{"result":null,"logs":[],"elapsed_ms":2}"#)
+        let null_eval = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":131,"method":"tools/call","params":{"name":"tv_eval","arguments":{"code":"tv.keys({'BACK'})"}}}"#),
+        )
+        let null_res = std.json.Doc.parse(null_eval.body_text()?)?.root().get("result").get()?
+        assert null_res.get("isError") is .None
+        assert null_res.get("structuredContent").get()?.get("result").get()?.is_null()
+
+        // Backend {error: ...} -> isError: true.
+        ServerTestSpy.set_eval_reply(r#"{"error":"lua timeout"}"#)
+        let eval_err = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"tv_eval","arguments":{"code":"while true do end"}}}"#),
+        )
+        let err_res = std.json.Doc.parse(eval_err.body_text()?)?.root().get("result").get()?
+        assert err_res.get("isError").get()?.as_bool() == .Some(true)
+        assert err_res.get("structuredContent") is .None
+        assert err_res.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str() == .Some("lua timeout")
+    }
+}
+
+test "tools: tv_screenshot defaults to 1280, returns image content, validates args, propagates errors" {
+    let cfg = server_test_config()
+    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+        let srv = http.TestServer.new(gateway_http_config())?
+
+        // Default max_width = 1280, image content only (no structuredContent).
+        let ok1 = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tv_screenshot","arguments":{}}}"#),
+        )
+        assert ok1.status == 200u16
+        let res1 = std.json.Doc.parse(ok1.body_text()?)?.root().get("result").get()?
+        assert res1.get("isError") is .None
+        assert res1.get("structuredContent") is .None
+        let img = res1.get("content").get()?.at(0u64).get()?
+        assert img.get("type").get()?.as_str() == .Some("image")
+        assert img.get("data").get()?.as_str() == .Some("iVBORw0KGgo=")
+        assert img.get("mimeType").get()?.as_str() == .Some("image/png")
+        assert ServerTestSpy.snapshot().last_screenshot_width == 1280u64
+
+        // Explicit max_width = 640.
+        let ok2 = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tv_screenshot","arguments":{"max_width":640}}}"#),
+        )
+        assert std.json.Doc.parse(ok2.body_text()?)?.root().get("result").get()?.get("isError") is .None
+        assert ServerTestSpy.snapshot().last_screenshot_width == 640u64
+
+        // Invalid max_width / extra arg rejected without calling backend.
+        let invalid: [str; 6] = [
+            r#"{"max_width":0}"#,
+            r#"{"max_width":-1}"#,
+            r#"{"max_width":4097}"#,
+            r#"{"max_width":640.5}"#,
+            r#"{"max_width":"640"}"#,
+            r#"{"unknown":true}"#,
+        ]
+        for i in 0u64..invalid.len() {
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"tv_screenshot\",\"arguments\":${invalid[i]}}}"
+            let r = srv.call(server_test_post("secret-token-123", body))
+            assert std.json.Doc.parse(r.body_text()?)?.root().get("result").get()?.get("isError").get()?.as_bool() == .Some(true)
+        }
+        assert ServerTestSpy.snapshot().screenshot_calls == 2u64
+
+        // Backend {error: ...} -> isError: true.
+        ServerTestSpy.set_screenshot_reply(r#"{"error":"capture failed"}"#)
+        let err_shot = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"tv_screenshot"}}"#),
+        )
+        let err_res = std.json.Doc.parse(err_shot.body_text()?)?.root().get("result").get()?
+        assert err_res.get("isError").get()?.as_bool() == .Some(true)
+        assert err_res.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str() == .Some("capture failed")
+
+        // Missing data/mimeType -> isError: true.
+        ServerTestSpy.set_screenshot_reply(r#"{"data":"abc"}"#)
+        let bad_shot = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"tv_screenshot"}}"#),
+        )
+        assert std.json.Doc.parse(bad_shot.body_text()?)?.root().get("result").get()?.get("isError").get()?.as_bool() == .Some(true)
+    }
+}
+
+test "multi-tv: device argument validation and conditional devices list in tv_state" {
+    let cfg = server_test_config()
+    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+        let srv = http.TestServer.new(gateway_http_config())?
+
+        // Single-TV mode (empty device_list): no "devices" field in tv_state, "default" accepted, unknown rejected.
+        let single_ok = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tv_state","arguments":{"device":"default"}}}"#),
+        )
+        let single_res = std.json.Doc.parse(single_ok.body_text()?)?.root().get("result").get()?
+        assert single_res.get("isError") is .None
+        assert single_res.get("structuredContent").get()?.get("devices") is .None
+
+        let single_unknown_state = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tv_state","arguments":{"device":"bedroom"}}}"#),
+        )
+        let single_unk_res = std.json.Doc.parse(single_unknown_state.body_text()?)?.root().get("result").get()?
+        assert single_unk_res.get("isError").get()?.as_bool() == .Some(true)
+        assert single_unk_res.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str() == .Some("unknown_device")
+
+        let single_unknown_eval = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tv_eval","arguments":{"device":"bedroom","code":"return 1"}}}"#),
+        )
+        assert std.json.Doc.parse(single_unknown_eval.body_text()?)?.root().get("result").get()?.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str() == .Some("unknown_device")
+
+        let single_unknown_shot = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tv_screenshot","arguments":{"device":"bedroom"}}}"#),
+        )
+        assert std.json.Doc.parse(single_unknown_shot.body_text()?)?.root().get("result").get()?.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str() == .Some("unknown_device")
+
+        // Multi-TV mode (2 devices): tv_state includes "devices": [...], known devices succeed, unknown rejected.
+        ServerTestSpy.set_devices(["bedroom", "living_room"])
+        let multi_ok = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"tv_state","arguments":{"device":"living_room"}}}"#),
+        )
+        let multi_res = std.json.Doc.parse(multi_ok.body_text()?)?.root().get("result").get()?
+        assert multi_res.get("isError") is .None
+        let devs = multi_res.get("structuredContent").get()?.get("devices").get()?
+        assert devs.len() == 2u64
+        assert devs.at(0u64).get()?.as_str() == .Some("bedroom")
+        assert devs.at(1u64).get()?.as_str() == .Some("living_room")
+
+        let multi_eval_ok = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"tv_eval","arguments":{"device":"bedroom","code":"return 1"}}}"#),
+        )
+        assert std.json.Doc.parse(multi_eval_ok.body_text()?)?.root().get("result").get()?.get("isError") is .None
+
+        let multi_shot_ok = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"tv_screenshot","arguments":{"device":"bedroom"}}}"#),
+        )
+        assert std.json.Doc.parse(multi_shot_ok.body_text()?)?.root().get("result").get()?.get("isError") is .None
+
+        let multi_unknown = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"tv_state","arguments":{"device":"kitchen"}}}"#),
+        )
+        assert std.json.Doc.parse(multi_unknown.body_text()?)?.root().get("result").get()?.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str() == .Some("unknown_device")
+    }
+}

@@ -1,0 +1,86 @@
+namespace atv
+
+pub struct Config {
+    pub host: str
+    pub dir: str
+    pub port: u16
+    pub pin: Vec<u8> = []
+}
+
+priv fn exchange_pair(handle: u64, mut decoder: Decoder, payload: Vec<u8>, ack: u64) -> bool
+    needs { Tls, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    if !send_frame(handle, payload, 5000) { return false }
+    loop {
+        let packet = take_frame(mut decoder) ?? return false
+        if packet is .Some(bytes) { return pair_check(bytes.view_of(), ack) }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        let ms = (deadline - now) / 1_000_000
+        if ms == 0 || !(read_tls(mut decoder, handle, ms) ?? false) { return false }
+    }
+}
+
+priv fn prompt_pin() -> Vec<u8> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Enter the six hexadecimal digits displayed on the TV:")
+    let input = std.bytes.Bytes.new()
+    while input.len() < 9 {
+        let n = std.sys.Stdio.read_in_max(mut input, 1) ?? return []
+        if n == 0 || input.byte(input.len() - 1) == '\n' { break }
+    }
+    let line = input.to_str() ?? return []
+    let value = line.trim()
+    if value.len() != 6 { return [] }
+    std.text.from_hex(value) ?? []
+}
+
+// Trust is established by the TV's on-screen challenge. Only persist the
+// peer certificate digest after the TV accepts the bound pairing secret.
+pub fn pair(cfg: Config) -> u8 needs { Tls, std.sys.Stdio, std.sys.Clock } {
+    if Tls.prepare(cfg.dir) != 1 {
+        std.sys.Stdio.eprintln("Cannot create or load the private client certificate and key.")
+        return 1
+    }
+    let no_pin: Vec<u8> = []
+    let handle = Tls.connect(cfg.host, cfg.port, cfg.dir, no_pin.view_of(), 5000)
+    if handle == 0 {
+        std.sys.Stdio.eprintln("Unable to establish the Android TV pairing connection.")
+        return 1
+    }
+    defer Tls.close(handle)
+    let decoder = Decoder {}
+    if !exchange_pair(handle, mut decoder, pair_request("Cathode"), 11)
+        || !exchange_pair(handle, mut decoder, pair_options(), 20)
+        || !exchange_pair(handle, mut decoder, pair_config(), 31) {
+        std.sys.Stdio.eprintln("TV did not complete pairing negotiation.")
+        return 1
+    }
+    let material: [u8; 4096] = [0; 4096]
+    let n = Tls.pairing_material(handle, mut material)
+    let der = Vec.filled<u8>(65_536, 0)
+    let size = Tls.peer_der(handle, mut der.slice_mut(0, 65_536))
+    if n <= 0 || n > 4094 || size <= 0 || size > 65_536 {
+        std.sys.Stdio.eprintln("Unable to read the pairing certificates.")
+        return 1
+    }
+    let pin = prompt_pin()
+    if pin.len() != 3 {
+        std.sys.Stdio.eprintln("Invalid PIN format.")
+        return 1
+    }
+    let len = n.to_u64()
+    material[len] = pin[1]
+    material[len + 1] = pin[2]
+    let secret = std.crypto.sha256(material[0..len + 2])
+    if secret[0] != pin[0] || !exchange_pair(handle, mut decoder, pair_secret(secret), 41) {
+        std.sys.Stdio.eprintln("Pairing failed. Verify the PIN displayed on the TV.")
+        return 1
+    }
+    let digest = std.crypto.sha256(der.view_of()[0..size.to_u64()])
+    if Tls.save_pin(cfg.dir, digest) != 1 {
+        std.sys.Stdio.eprintln("Pairing accepted but unable to save peer.sha256.")
+        return 1
+    }
+    std.sys.Stdio.eprintln("Paired with Android TV. Saved the pinned peer identity.")
+    0
+}

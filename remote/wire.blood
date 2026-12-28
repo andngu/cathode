@@ -1,0 +1,668 @@
+/// Pure Blood Android TV Remote v2 (`remotemessage.proto`, proto3) and
+/// Polo pairing (`polo.proto`, proto2) unframed protobuf wire codecs.
+namespace atv
+
+priv const FEATURE_PING: i32 = 1
+priv const FEATURE_KEY: i32 = 2
+priv const FEATURE_IME: i32 = 4
+priv const FEATURE_POWER: i32 = 32
+priv const FEATURE_VOLUME: i32 = 64
+priv const FEATURE_APP_LINK: i32 = 512
+
+// Default client features matching androidtvremote2 (enable_ime=True, enable_voice=False).
+priv const DEFAULT_FEATURES: i32 = FEATURE_PING | FEATURE_KEY | FEATURE_IME | FEATURE_POWER | FEATURE_VOLUME | FEATURE_APP_LINK
+
+priv const DIRECTION_SHORT: i32 = 3
+
+priv const POLO_PROTOCOL_VERSION: u32 = 2
+priv const POLO_STATUS_OK: i32 = 200
+priv const POLO_ROLE_INPUT: i32 = 1
+priv const POLO_ENCODING_HEX: i32 = 3
+priv const POLO_SYMBOL_LENGTH: u32 = 6
+priv const POLO_SERVICE_NAME: str = "atvremote"
+
+priv const CLIENT_PACKAGE_NAME: str = "atvremote"
+priv const CLIENT_APP_VERSION: str = "1.0.0"
+
+/// Live protocol state for an Android TV Remote v2 session.
+@derive(Eq, Show)
+pub struct State {
+    pub connected: bool = false
+    pub power: Option<bool> = .None
+    pub active_app: Option<str> = .None
+    pub volume: Option<u64> = .None
+    pub muted: Option<bool> = .None
+    pub volume_max: Option<u64> = .None
+    pub active_features: i32 = DEFAULT_FEATURES
+    pub ime_counter: i32 = 0
+    pub ime_field_counter: i32 = 0
+    pub has_ime_counter: bool = false
+    pub has_ime_field_counter: bool = false
+}
+
+/// Wire decode failure for malformed Android TV Remote v2 payloads.
+@derive(Copy, Eq, Show)
+pub struct WireError {}
+
+priv struct DecodedRemote {
+    has_configure: bool = false
+    cfg_code1: i32 = 0
+
+    has_set_active: bool = false
+
+    has_ping_request: bool = false
+    ping_val1: i32 = 0
+
+    has_ime_key_inject: bool = false
+    ime_inject_app_package: str = ""
+    ime_inject_counter: i32 = 0
+    ime_inject_field_counter: i32 = 0
+
+    has_ime_show_request: bool = false
+    has_ime_show_status: bool = false
+    show_field_counter: i32 = 0
+
+    has_ime_batch_edit: bool = false
+    batch_ime_counter: i32 = 0
+    batch_field_counter: i32 = 0
+
+    has_volume: bool = false
+    vol_max: u32 = 0
+    vol_level: u32 = 0
+    vol_muted: bool = false
+
+    has_start: bool = false
+    start_started: bool = false
+}
+
+priv fn validate_submessage(mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    while r.next(data)? is .Some(_) {}
+}
+
+priv fn decode_device_info(mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 | 2 | 4 | 5 | 6 if f.wire() is .LengthDelimited => {
+                let _ = r.string(data, f)?
+            },
+            3 if f.wire() is .Varint => {
+                let _ = r.int32(data, f)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_configure(mut d: DecodedRemote, mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    d.has_configure = true
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => d.cfg_code1 = r.int32(data, f)?,
+            2 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_device_info(mut sub, data)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_set_active(mut d: DecodedRemote, mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    d.has_set_active = true
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => {
+                let _ = r.int32(data, f)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_ping_request(mut d: DecodedRemote, mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    d.has_ping_request = true
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => d.ping_val1 = r.int32(data, f)?,
+            2 if f.wire() is .Varint => {
+                let _ = r.int32(data, f)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_app_info(mut d: DecodedRemote, mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => d.ime_inject_counter = r.int32(data, f)?,
+            2 | 3 | 7 | 8 | 13 if f.wire() is .Varint => {
+                let _ = r.int32(data, f)?
+            },
+            4 | 10 if f.wire() is .LengthDelimited => {
+                let _ = r.string(data, f)?
+            },
+            12 if f.wire() is .LengthDelimited => d.ime_inject_app_package = r.string(data, f)?,
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_text_field_status(mut r: proto.Reader, data: [u8], mut counter: i32) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => counter = r.int32(data, f)?,
+            2 | 6 if f.wire() is .LengthDelimited => {
+                let _ = r.string(data, f)?
+            },
+            3 | 4 | 5 if f.wire() is .Varint => {
+                let _ = r.int32(data, f)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_ime_key_inject(mut d: DecodedRemote, mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    d.has_ime_key_inject = true
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_app_info(mut d, mut sub, data)?
+            },
+            2 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let counter = d.ime_inject_field_counter
+                decode_text_field_status(mut sub, data, mut counter)?
+                d.ime_inject_field_counter = counter
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_ime_show_request(mut d: DecodedRemote, mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    d.has_ime_show_request = true
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 if f.wire() is .LengthDelimited => {
+                d.has_ime_show_status = true
+                let sub = r.child(data, f)?
+                let counter = d.show_field_counter
+                decode_text_field_status(mut sub, data, mut counter)?
+                d.show_field_counter = counter
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_ime_object(mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 | 2 if f.wire() is .Varint => {
+                let _ = r.int32(data, f)?
+            },
+            3 if f.wire() is .LengthDelimited => {
+                let _ = r.string(data, f)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_edit_info(mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => {
+                let _ = r.int32(data, f)?
+            },
+            2 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_ime_object(mut sub, data)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_ime_batch_edit(mut d: DecodedRemote, mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    d.has_ime_batch_edit = true
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => d.batch_ime_counter = r.int32(data, f)?,
+            2 if f.wire() is .Varint => d.batch_field_counter = r.int32(data, f)?,
+            3 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_edit_info(mut sub, data)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_volume(mut d: DecodedRemote, mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    d.has_volume = true
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 | 2 | 4 | 5 if f.wire() is .Varint => {
+                let _ = r.uint32(data, f)?
+            },
+            3 if f.wire() is .LengthDelimited => {
+                let _ = r.string(data, f)?
+            },
+            6 if f.wire() is .Varint => d.vol_max = r.uint32(data, f)?,
+            7 if f.wire() is .Varint => d.vol_level = r.uint32(data, f)?,
+            8 if f.wire() is .Varint => d.vol_muted = r.bool(data, f)?,
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_start(mut d: DecodedRemote, mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    d.has_start = true
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => d.start_started = r.bool(data, f)?,
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_remote_error(mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => {
+                let _ = r.bool(data, f)?
+            },
+            2 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                let _ = decode_remote_reader(mut sub, data)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_voice_begin(mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => {
+                let _ = r.int32(data, f)?
+            },
+            2 if f.wire() is .LengthDelimited => {
+                let _ = r.string(data, f)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_app_link_launch(mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => {
+                let _ = r.string(data, f)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_remote_reader(mut r: proto.Reader, data: [u8]) -> DecodedRemote fails { proto.Error } {
+    let d = DecodedRemote {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_configure(mut d, mut sub, data)?
+            },
+            2 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_set_active(mut d, mut sub, data)?
+            },
+            3 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_remote_error(mut sub, data)?
+            },
+            8 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_ping_request(mut d, mut sub, data)?
+            },
+            20 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_ime_key_inject(mut d, mut sub, data)?
+            },
+            21 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_ime_batch_edit(mut d, mut sub, data)?
+            },
+            22 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_ime_show_request(mut d, mut sub, data)?
+            },
+            30 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_voice_begin(mut sub, data)?
+            },
+            40 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_start(mut d, mut sub, data)?
+            },
+            50 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_volume(mut d, mut sub, data)?
+            },
+            90 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                decode_app_link_launch(mut sub, data)?
+            },
+            9 | 10 | 31 | 32 | 51 | 60 | 61 if f.wire() is .LengthDelimited => {
+                let sub = r.child(data, f)?
+                validate_submessage(mut sub, data)?
+            },
+            _ => {},
+        }
+    }
+    d
+}
+
+priv fn encode_configure_response(features: i32) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let cfg_pos = w.begin_message(1)
+    w.int32(1, features)
+    let info_pos = w.begin_message(2)
+    w.int32(3, 1)
+    w.string(4, "1")
+    w.string(5, CLIENT_PACKAGE_NAME)
+    w.string(6, CLIENT_APP_VERSION)
+    w.end_message(2, info_pos)
+    w.end_message(1, cfg_pos)
+    w.finish()
+}
+
+priv fn encode_set_active_response(features: i32) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let pos = w.begin_message(2)
+    w.int32(1, features)
+    w.end_message(2, pos)
+    w.finish()
+}
+
+priv fn encode_ping_response(val1: i32) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let pos = w.begin_message(9)
+    w.int32(1, val1)
+    w.end_message(9, pos)
+    w.finish()
+}
+
+/// Processes one unframed incoming `RemoteMessage`, updates `state`, and returns
+/// unframed response bytes (or an empty `Vec<u8>` when no reply is required).
+pub fn receive(mut state: State, payload: [u8]) -> Vec<u8> fails { WireError } {
+    let d: DecodedRemote = try {
+        let r = proto.Reader.new(payload, proto.Options.standard())?
+        decode_remote_reader(mut r, payload)?
+    } catch {
+        _ => fail WireError {},
+    }
+
+    if d.has_configure {
+        state.active_features = state.active_features & d.cfg_code1
+        return encode_configure_response(state.active_features)
+    }
+    if d.has_set_active {
+        return encode_set_active_response(state.active_features)
+    }
+    if d.has_ime_key_inject {
+        if d.ime_inject_app_package.is_empty() {
+            state.active_app = .None
+        } else {
+            state.active_app = .Some(d.ime_inject_app_package)
+        }
+        state.ime_counter = d.ime_inject_counter
+        state.ime_field_counter = d.ime_inject_field_counter
+        state.has_ime_counter = d.ime_inject_counter != 0
+        state.has_ime_field_counter = d.ime_inject_field_counter != 0
+        return []
+    }
+    if d.has_ime_show_request {
+        if d.has_ime_show_status {
+            state.ime_field_counter = d.show_field_counter
+            state.has_ime_field_counter = true
+        }
+        return []
+    }
+    if d.has_ime_batch_edit {
+        if !state.has_ime_counter {
+            state.ime_counter = d.batch_ime_counter
+        }
+        if !state.has_ime_field_counter {
+            state.ime_field_counter = d.batch_field_counter
+        }
+        return []
+    }
+    if d.has_volume {
+        state.volume = .Some(d.vol_level.to_u64())
+        state.volume_max = .Some(d.vol_max.to_u64())
+        state.muted = .Some(d.vol_muted)
+        return []
+    }
+    if d.has_start {
+        state.connected = true
+        state.power = .Some(d.start_started)
+        return []
+    }
+    if d.has_ping_request {
+        return encode_ping_response(d.ping_val1)
+    }
+    []
+}
+
+/// Encodes an unframed `RemoteMessage` containing a `SHORT` key press for `code`.
+pub fn key(code: i32) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let pos = w.begin_message(10)
+    w.enum_i32(1, code)
+    w.enum_i32(2, DIRECTION_SHORT)
+    w.end_message(10, pos)
+    w.finish()
+}
+
+priv fn has_uri_scheme(s: str) -> bool {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    if n < 2 || !std.text.is_ascii_alpha(bs[0]) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let b: u8 = bs[i]
+        if b == ':' {
+            return true
+        }
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+/// Encodes an unframed `RemoteMessage` launching an app package ID or deep-link URI.
+/// Bare package IDs (without a URI scheme) are prefixed with `market://launch?id=`.
+pub fn launch(target: str) -> Vec<u8> {
+    let link = if has_uri_scheme(target) {
+        target
+    } else {
+        std.text.concat("market://launch?id=", target)
+    }
+    let w = proto.Writer.new()
+    let pos = w.begin_message(90)
+    w.string(1, link)
+    w.end_message(90, pos)
+    w.finish()
+}
+
+/// Encodes an unframed `RemoteMessage` inserting `value` via `RemoteImeBatchEdit`
+/// using the session's current IME counters. Returns `[]` for an empty string.
+pub fn text(state: State, value: str) -> Vec<u8> {
+    if value.is_empty() {
+        return []
+    }
+    let len_chars: i32 = std.text.char_count(value).to_i32()
+    let w = proto.Writer.new()
+    let batch_pos = w.begin_message(21)
+    w.int32(1, state.ime_counter)
+    w.int32(2, state.ime_field_counter)
+    let edit_pos = w.begin_message(3)
+    w.int32(1, 1)
+    let obj_pos = w.begin_message(2)
+    w.int32(1, len_chars)
+    w.int32(2, len_chars)
+    w.string(3, value)
+    w.end_message(2, obj_pos)
+    w.end_message(3, edit_pos)
+    w.end_message(21, batch_pos)
+    w.finish()
+}
+
+priv fn write_polo_header(mut w: proto.Writer) {
+    w.present_uint32(1, POLO_PROTOCOL_VERSION)
+    w.present_enum_i32(2, POLO_STATUS_OK)
+}
+
+priv fn write_polo_hex_encoding(mut w: proto.Writer, field: proto.FieldNumber) {
+    let pos = w.begin_message(field)
+    w.present_enum_i32(1, POLO_ENCODING_HEX)
+    w.present_uint32(2, POLO_SYMBOL_LENGTH)
+    w.end_message(field, pos)
+}
+
+/// Encodes an unframed Polo `OuterMessage` with `PairingRequest` (`service_name = "atvremote"`).
+pub fn pair_request(name: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_polo_header(mut w)
+    let pos = w.begin_message(10)
+    w.present_string(1, POLO_SERVICE_NAME)
+    w.present_string(2, name)
+    w.end_message(10, pos)
+    w.finish()
+}
+
+/// Encodes an unframed Polo `OuterMessage` with `Options` (6-char hex input role).
+pub fn pair_options() -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_polo_header(mut w)
+    let pos = w.begin_message(20)
+    write_polo_hex_encoding(mut w, 1)
+    w.present_enum_i32(3, POLO_ROLE_INPUT)
+    w.end_message(20, pos)
+    w.finish()
+}
+
+/// Encodes an unframed Polo `OuterMessage` with `Configuration` (6-char hex input role).
+pub fn pair_config() -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_polo_header(mut w)
+    let pos = w.begin_message(30)
+    write_polo_hex_encoding(mut w, 1)
+    w.present_enum_i32(2, POLO_ROLE_INPUT)
+    w.end_message(30, pos)
+    w.finish()
+}
+
+/// Encodes an unframed Polo `OuterMessage` with `Secret` carrying the SHA-256 pairing digest.
+pub fn pair_secret(secret: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    write_polo_header(mut w)
+    let pos = w.begin_message(40)
+    w.present_bytes(1, secret)
+    w.end_message(40, pos)
+    w.finish()
+}
+
+priv fn validate_polo_encoding(mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => {
+                let _ = r.enum_i32(data, f)?
+            },
+            2 if f.wire() is .Varint => {
+                let _ = r.uint32(data, f)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn validate_polo_ack(field: u32, mut r: proto.Reader, data: [u8]) fails { proto.Error } {
+    match field {
+        11 => {
+            while r.next(data)? is .Some(f) {
+                match f.number() {
+                    1 if f.wire() is .LengthDelimited => {
+                        let _ = r.string(data, f)?
+                    },
+                    _ => {},
+                }
+            }
+        },
+        20 => {
+            while r.next(data)? is .Some(f) {
+                match f.number() {
+                    1 | 2 if f.wire() is .LengthDelimited => {
+                        let sub = r.child(data, f)?
+                        validate_polo_encoding(mut sub, data)?
+                    },
+                    3 if f.wire() is .Varint => {
+                        let _ = r.enum_i32(data, f)?
+                    },
+                    _ => {},
+                }
+            }
+        },
+        41 => {
+            while r.next(data)? is .Some(f) {
+                match f.number() {
+                    1 if f.wire() is .LengthDelimited => {
+                        let _ = r.bytes_view(data, f)?
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => validate_submessage(mut r, data)?,
+    }
+}
+
+priv fn pair_check_inner(payload: [u8], expected_field: u64) -> bool fails { proto.Error } {
+    if expected_field == 0 || expected_field > proto.MAX_FIELD_NUMBER.to_u64() {
+        return false
+    }
+    let want: u32 = expected_field.to_u32()
+    let r = proto.Reader.new(payload, proto.Options.standard())?
+    let has_status = false
+    let status: i32 = 0
+    let found_expected = false
+    while r.next(payload)? is .Some(f) {
+        let num = f.number()
+        if num == 2 && f.wire() is .Varint {
+            status = r.enum_i32(payload, f)?
+            has_status = true
+        } else if num == want && f.wire() is .LengthDelimited {
+            let sub = r.child(payload, f)?
+            validate_polo_ack(num, mut sub, payload)?
+            found_expected = true
+        }
+    }
+    has_status && status == POLO_STATUS_OK && found_expected
+}
+
+/// Validates an unframed Polo `OuterMessage`, returning `true` iff it parses cleanly,
+/// carries `status == STATUS_OK (200)`, and contains a valid submessage at `expected_field`
+/// (e.g. 11 `pairing_request_ack`, 20 `options`, 31 `configuration_ack`, 41 `secret_ack`).
+pub fn pair_check(payload: [u8], expected_field: u64) -> bool {
+    pair_check_inner(payload, expected_field) ?? false
+}

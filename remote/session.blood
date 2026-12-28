@@ -1,0 +1,139 @@
+namespace atv
+
+// Only the supervisor opens and closes handles. A single mutex serializes reads
+// and writes on an SSL object. Connection attempts and sleeps never hold it.
+pub struct Link {
+    priv handle: u64 = 0
+    priv generation: u64 = 0
+    priv state: State = State {}
+    priv stopped: bool = false
+    priv broken: bool = false
+    priv last_activity: u64 = 0
+}
+
+
+pub fn open_session() -> std.sync.Shared<std.sync.Mutex<Link>> {
+    std.sync.Shared.new_mutex(Link {})
+}
+
+pub fn shutdown(session: std.sync.Shared<std.sync.Mutex<Link>>) {
+    std.sync.Shared.with_mutex(session) { mut link => link.stopped = true }
+}
+
+priv fn stopped(session: std.sync.Shared<std.sync.Mutex<Link>>) -> bool {
+    std.sync.Shared.with_mutex(session) { link => link.stopped }
+}
+
+priv fn pause(session: std.sync.Shared<std.sync.Mutex<Link>>, ms: u64) needs { std.sys.Clock } {
+    let left = ms
+    while left > 0 && !stopped(session) {
+        let step = std.num.min(left, 50u64)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+}
+
+priv fn tick(mut link: Link, mut decoder: Decoder) -> bool
+    needs { std.sys.Clock, Tls } {
+    if link.stopped || link.broken { return false }
+    let now = std.sys.Clock.now()
+    if now - link.last_activity >= 16_000_000_000 { return false }
+    let received = read_tls(mut decoder, link.handle, 2) ?? return false
+    if !received { return true }
+    loop {
+        let packet = take_frame(mut decoder) ?? return false
+        let .Some(bytes) = packet else { return true }
+        let reply = receive(mut link.state, bytes.view_of()) ?? return false
+        link.last_activity = now
+        if !reply.is_empty() && !send_frame(link.handle, reply, 500) { return false }
+    }
+}
+
+pub fn supervise(session: std.sync.Shared<std.sync.Mutex<Link>>, cfg: Config) needs { Tls, std.sys.Clock } {
+    let delay: u64 = 500
+    while !stopped(session) {
+        let handle = Tls.connect(cfg.host, cfg.port, cfg.dir, cfg.pin.view_of(), 3000)
+        if handle != 0 {
+            std.sync.Shared.with_mutex(session) { mut link =>
+                link.handle = handle
+                link.generation += 1
+                link.broken = false
+                link.state = State {}
+                link.last_activity = std.sys.Clock.now()
+            }
+            let decoder = Decoder {}
+            while std.sync.Shared.with_mutex(session, { mut link =>
+                tick(mut link, mut decoder)
+            }) {
+                std.sys.Clock.sleep(std.time.millis(4))
+            }
+            let started = std.sync.Shared.with_mutex(session) { mut link =>
+                let ready = link.state.connected
+                link.state.connected = false
+                link.handle = 0
+                ready
+            }
+            Tls.close(handle)
+            if started { delay = 500 }
+        }
+        pause(session, delay)
+        delay = std.num.min(delay * 2, 30_000u64)
+    }
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    connected: bool
+    power: Option<bool>
+    active_app: Option<str>
+    volume: Option<u64>
+    muted: Option<bool>
+}
+
+pub fn state_json(session: std.sync.Shared<std.sync.Mutex<Link>>) -> str {
+    let snapshot = std.sync.Shared.with_mutex(session) { link =>
+        Snapshot {
+            connected: link.state.connected && !link.broken,
+            power: link.state.power,
+            active_app: link.state.active_app.clone(),
+            volume: link.state.volume,
+            muted: link.state.muted
+        }
+    }
+    std.json.encode(snapshot)
+}
+
+pub enum Command {
+    Key(i32)
+    Text(str)
+    Launch(str)
+}
+
+pub fn generation(session: std.sync.Shared<std.sync.Mutex<Link>>) -> u64 {
+    std.sync.Shared.with_mutex(session) { link =>
+        if link.state.connected && !link.broken { link.generation } else { 0u64 }
+    }
+}
+
+// Do not replay a command if its write failed, or continue a partially sent
+// macro on a different connection after the TV wakes up.
+pub fn send(session: std.sync.Shared<std.sync.Mutex<Link>>, epoch: u64, command: Command, deadline: u64) -> bool
+    needs { Tls, std.sys.Clock } {
+    std.sync.Shared.with_mutex(session) { mut link =>
+        let now = std.sys.Clock.now()
+        if epoch == 0 || epoch != link.generation || !link.state.connected ||
+            link.broken || link.stopped || deadline <= now + 1_000_000 {
+            false
+        } else {
+            let packet = match command {
+                .Key(code) => key(code),
+                .Text(value) => text(link.state, value),
+                .Launch(target) => launch(target),
+            }
+            let ms = std.num.min((deadline - now) / 1_000_000, 500u64)
+            let sent = send_frame(link.handle, packet, ms)
+            if sent { link.last_activity = now } else { link.broken = true }
+            sent
+        }
+    }
+}

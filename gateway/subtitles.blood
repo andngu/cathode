@@ -1,0 +1,1090 @@
+/// Player-agnostic exact quote / scene jumping via SRT subtitles (`tv.find_quote`).
+///
+/// Parses local `.srt` files from the subtitle cache directory (`CATHODE_SUBTITLES_DIR`,
+/// `$XDG_CACHE_HOME/cathode/subtitles`, or `$HOME/.cache/cathode/subtitles`), with optional
+/// OpenSubtitles.com REST API lookup when `CATHODE_OPENSUBTITLES_KEY` is configured.
+namespace cathode
+
+priv const MAX_SRT_BYTES: u64 = 2_097_152u64
+priv const DEFAULT_MAX_QUOTE_MATCHES: u64 = 5u64
+priv const MAX_QUOTE_MATCHES: u64 = 20u64
+priv const OPENSUBTITLES_BASE_URL: str = "https://api.opensubtitles.com/api/v1"
+priv const OPENSUBTITLES_USER_AGENT: str = "Cathode v0.1"
+
+@derive(Eq)
+priv struct SrtCue {
+    start_ms: u64
+    end_ms: u64
+    text: str
+}
+
+@derive(Eq, std.Json)
+priv struct QuoteMatch {
+    start_ms: u64
+    end_ms: u64
+    text: str
+    score: u64
+}
+
+@derive(std.Json)
+priv struct QuoteResult {
+    title: str
+    matches: Vec<QuoteMatch>
+}
+
+priv shareable service SubtitleLookup {
+    fn find_quote(query: str, title: str, year: u64, ms: u64) -> str
+}
+
+priv layer SubtitleLookupLive(dir: str, api_key: str): SubtitleLookup
+    needs { InspectionClient, http.Client, std.sys.Fs } {
+    fn find_quote(query: str, title: str, year: u64, ms: u64) -> str {
+        find_quote_with_config(query, title, year, ms, dir, api_key)
+    }
+}
+
+priv layer SubtitleLookupNull: SubtitleLookup {
+    fn find_quote(_query: str, _title: str, _year: u64, _ms: u64) -> str {
+        failure("subtitles_unconfigured")
+    }
+}
+
+// ============================================================================
+// ASCII / Text Normalization Helpers
+// ============================================================================
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        out.push(ascii_lower_byte(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_ascii_digit(b)
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn collapse_spaces(s: str) -> str {
+    let out: Vec<u8> = []
+    let prev_space = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_ascii_space(b) {
+            if !prev_space {
+                out.push(' ')
+                prev_space = true
+            }
+        } else {
+            out.push(b)
+            prev_space = false
+        }
+    }
+    if !out.is_empty() && out[out.len() - 1u64] == ' ' {
+        let _ = out.pop() ?? 0u8
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Strips simple HTML/subtitle markup tags like `<i>`, `</i>`, `<b>`, `<font ...>`
+/// while preserving unclosed `<` characters (e.g. `"x < 5"`).
+priv fn strip_html_tags(s: str) -> str {
+    let out: Vec<u8> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == '<' {
+            let close = std.text.find_byte_in(s, i + 1u64, n, '>')
+            if close < n && close > i + 1u64 {
+                let first = s.byte(i + 1u64)
+                let looks_like_tag = (first >= 'a' && first <= 'z')
+                    || (first >= 'A' && first <= 'Z')
+                    || first == '/'
+                if looks_like_tag {
+                    i = close + 1u64
+                    continue
+                }
+            }
+        }
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    collapse_spaces(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0u64
+    // Strip UTF-8 BOM if present.
+    if n >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
+        start = 3u64
+    }
+    let pos = start
+    while pos <= n {
+        let nl = std.text.find_byte_in(text, pos, n, '\n')
+        let end = nl
+        if end > pos && text.byte(end - 1u64) == '\r' {
+            end -= 1u64
+        }
+        lines.push(text[pos..end].clone())
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    lines
+}
+
+priv fn parse_ascii_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 18u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+// ============================================================================
+// SRT Parser
+// ============================================================================
+
+priv fn parse_srt_timestamp_ms(raw: str) -> Option<u64> {
+    let s = raw.trim().clone()
+    let n = s.len()
+    let c1 = std.text.find_byte_in(s, 0u64, n, ':')
+    if c1 == 0u64 || c1 >= n { return .None }
+    let c2 = std.text.find_byte_in(s, c1 + 1u64, n, ':')
+    if c2 <= c1 + 1u64 || c2 >= n { return .None }
+
+    let hh_str = s[0u64..c1].clone()
+    let mm_str = s[c1 + 1u64..c2].clone()
+    let rest = s[c2 + 1u64..n].clone()
+    let rn = rest.len()
+
+    let sep = std.text.find_byte_in(rest, 0u64, rn, ',')
+    if sep >= rn {
+        sep = std.text.find_byte_in(rest, 0u64, rn, '.')
+    }
+    if sep == 0u64 || sep >= rn { return .None }
+
+    let ss_str = rest[0u64..sep].clone()
+    let ms_str = rest[sep + 1u64..rn].clone()
+    if ms_str.is_empty() || ms_str.len() > 3u64 { return .None }
+
+    let .Some(hh) = parse_ascii_u64(hh_str) else { return .None }
+    let .Some(mm) = parse_ascii_u64(mm_str) else { return .None }
+    let .Some(ss) = parse_ascii_u64(ss_str) else { return .None }
+    let .Some(ms_raw) = parse_ascii_u64(ms_str) else { return .None }
+    if mm >= 60u64 || ss >= 60u64 { return .None }
+
+    let ms: u64 = if ms_str.len() == 1u64 {
+        ms_raw * 100u64
+    } else if ms_str.len() == 2u64 {
+        ms_raw * 10u64
+    } else {
+        ms_raw
+    }
+    .Some(((hh * 3600u64) + (mm * 60u64) + ss) * 1000u64 + ms)
+}
+
+priv fn find_arrow(line: str) -> Option<u64> {
+    let n = line.len()
+    if n < 3u64 { return .None }
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if line.byte(i) == '-' && line.byte(i + 1u64) == '-' && line.byte(i + 2u64) == '>' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn first_token(s: str) -> str {
+    let trimmed = s.trim().clone()
+    let n = trimmed.len()
+    for i in 0u64..n {
+        if is_ascii_space(trimmed.byte(i)) {
+            return trimmed[0u64..i].clone()
+        }
+    }
+    trimmed
+}
+
+priv fn parse_srt_arrow_line(line: str) -> Option<(u64, u64)> {
+    let .Some(arrow) = find_arrow(line) else { return .None }
+    let left = line[0u64..arrow].trim().clone()
+    let right = first_token(line[arrow + 3u64..line.len()].clone())
+    let .Some(start_ms) = parse_srt_timestamp_ms(left) else { return .None }
+    let .Some(end_ms_raw) = parse_srt_timestamp_ms(right) else { return .None }
+    let end_ms = if end_ms_raw >= start_ms { end_ms_raw } else { start_ms }
+    .Some((start_ms, end_ms))
+}
+
+/// Parses standard SRT subtitle text into timestamped cues.
+priv fn parse_srt(text: str) -> Vec<SrtCue> {
+    let lines = split_lines(text)
+    let cues: Vec<SrtCue> = []
+    let i: u64 = 0u64
+    let n = lines.len()
+    while i < n {
+        match parse_srt_arrow_line(lines[i]) {
+            .Some((start_ms, end_ms)) => {
+                i += 1u64
+                let joined = ""
+                while i < n {
+                    let cur = lines[i].trim().clone()
+                    if cur.is_empty() {
+                        i += 1u64
+                        break
+                    }
+                    if joined.is_empty() {
+                        joined = cur
+                    } else {
+                        joined = "$joined $cur"
+                    }
+                    i += 1u64
+                }
+                let cleaned = strip_html_tags(joined)
+                if !cleaned.is_empty() {
+                    cues.push(SrtCue { start_ms, end_ms, text: cleaned })
+                }
+            },
+            .None => {
+                i += 1u64
+            },
+        }
+    }
+    cues
+}
+
+// ============================================================================
+// Media Title Cleaner
+// ============================================================================
+
+priv fn strip_media_extension(s: str) -> str {
+    let lower = ascii_lower(s)
+    let exts: [str; 8] = [".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".ts", ".srt"]
+    for i in 0u64..exts.len() {
+        let ext = exts[i]
+        if lower.ends_with(ext) && s.len() > ext.len() {
+            return s[0u64..s.len() - ext.len()].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn strip_token_wrappers(token: str) -> str {
+    let n = token.len()
+    let start: u64 = 0u64
+    let end: u64 = n
+    while start < end {
+        let b = token.byte(start)
+        if b == '(' || b == '[' || b == '{' || b == ',' || b == '-' {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = token.byte(end - 1u64)
+        if b == ')' || b == ']' || b == '}' || b == ',' || b == '-' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    token[start..end].clone()
+}
+
+priv fn is_year_token(norm: str) -> bool {
+    if norm.len() != 4u64 { return false }
+    for i in 0u64..4u64 {
+        if !is_ascii_digit(norm.byte(i)) { return false }
+    }
+    norm.starts_with("19") || norm.starts_with("20")
+}
+
+priv fn is_release_tag(norm: str) -> bool {
+    let tags: [str; 25] = [
+        "2160p", "1080p", "720p", "480p", "4k", "uhd",
+        "bluray", "blu-ray", "bdrip", "brrip",
+        "web-dl", "webdl", "webrip",
+        "hdr", "hdr10", "hdr10+", "dv", "dovi",
+        "remux", "x265", "h265", "x264", "h264", "hevc", "avc",
+    ]
+    for i in 0u64..tags.len() {
+        if norm == tags[i] { return true }
+    }
+    false
+}
+
+/// Cleans a raw media filename or playback title into a searchable media title.
+priv fn clean_media_title(raw: str) -> str {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() { return "" }
+    let no_ext = strip_media_extension(trimmed)
+
+    // Replace '.' and '_' with spaces.
+    let buf: Vec<u8> = []
+    for i in 0u64..no_ext.len() {
+        let b = no_ext.byte(i)
+        if b == '.' || b == '_' {
+            buf.push(' ')
+        } else {
+            buf.push(b)
+        }
+    }
+    let spaced = collapse_spaces(std.text.from_utf8_lossy(buf.view_of()))
+    if spaced.is_empty() { return "" }
+
+    // Split on spaces and truncate at release tags or 4-digit year (when preceded by title words).
+    let kept: Vec<str> = []
+    let n = spaced.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let sp = std.text.find_byte_in(spaced, pos, n, ' ')
+        let tok = spaced[pos..sp].clone()
+        let norm = ascii_lower(strip_token_wrappers(tok))
+        if is_release_tag(norm) {
+            break
+        }
+        if !kept.is_empty() && is_year_token(norm) {
+            break
+        }
+        kept.push(tok)
+        if sp >= n { break }
+        pos = sp + 1u64
+    }
+
+    // Trim trailing separator tokens like "-" or "(".
+    while !kept.is_empty() {
+        let last = kept[kept.len() - 1u64]
+        if last == "-" || last == "(" || last == "[" || last == ":" {
+            let _ = kept.pop() ?? ""
+        } else {
+            break
+        }
+    }
+
+    let out = ""
+    for i in 0u64..kept.len() {
+        if i > 0u64 { out = "$out " }
+        out = "$out${kept[i]}"
+    }
+    out.trim().clone()
+}
+
+// ============================================================================
+// Cue Searcher
+// ============================================================================
+
+priv fn normalize_for_search(s: str) -> str {
+    let out: Vec<u8> = []
+    let prev_space = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_ascii_alnum(b) {
+            out.push(ascii_lower_byte(b))
+            prev_space = false
+        } else if b >= 128u8 {
+            out.push(b)
+            prev_space = false
+        } else if !prev_space {
+            out.push(' ')
+            prev_space = true
+        }
+    }
+    if !out.is_empty() && out[out.len() - 1u64] == ' ' {
+        let _ = out.pop() ?? 0u8
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn split_words(norm: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let n = norm.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let sp = std.text.find_byte_in(norm, pos, n, ' ')
+        if sp > pos {
+            words.push(norm[pos..sp].clone())
+        }
+        if sp >= n { break }
+        pos = sp + 1u64
+    }
+    words
+}
+
+priv fn extract_query_words(norm_query: str) -> Vec<str> {
+    let all = split_words(norm_query)
+    let filtered: Vec<str> = []
+    for i in 0u64..all.len() {
+        let w = all[i]
+        if w.len() < 2u64 { continue }
+        let dup = for j in 0u64..filtered.len() {
+            if filtered[j] == w {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            filtered.push(w.clone())
+        }
+    }
+    if !filtered.is_empty() { return filtered }
+    all
+}
+
+priv fn word_present(text_words: Vec<str>, qw: str) -> bool {
+    for i in 0u64..text_words.len() {
+        let tw = text_words[i]
+        if tw == qw { return true }
+        if qw.len() >= 3u64 && tw.starts_with(qw) { return true }
+    }
+    false
+}
+
+priv fn score_normalized_text(
+    norm_text: str,
+    norm_query: str,
+    query_words: Vec<str>,
+) -> u64 {
+    if norm_query.is_empty() || norm_text.is_empty() { return 0u64 }
+    if norm_text.contains(norm_query) {
+        return 1000u64
+    }
+    if query_words.is_empty() { return 0u64 }
+    let text_words = split_words(norm_text)
+    let matched: u64 = 0u64
+    for i in 0u64..query_words.len() {
+        if word_present(text_words, query_words[i]) {
+            matched += 1u64
+        }
+    }
+    if matched == 0u64 { return 0u64 }
+    (matched * 900u64) / query_words.len()
+}
+
+priv fn quote_match_before(a: QuoteMatch, b: QuoteMatch) -> bool {
+    if a.score != b.score {
+        return a.score > b.score
+    }
+    a.start_ms < b.start_ms
+}
+
+/// Searches parsed SRT cues (and adjacent 2-cue windows) for `query`, returning
+/// up to `max_results` (default 5) sorted by score descending, then `start_ms` ascending.
+priv fn search_srt_cues(cues: Vec<SrtCue>, query: str, max_results: u64) -> Vec<QuoteMatch> {
+    let norm_query = normalize_for_search(query)
+    if norm_query.is_empty() || cues.is_empty() { return [] }
+    let query_words = extract_query_words(norm_query)
+
+    let norm_cues: Vec<str> = []
+    let single_scores: Vec<u64> = []
+    for i in 0u64..cues.len() {
+        let nc = normalize_for_search(cues[i].text)
+        let sc = score_normalized_text(nc, norm_query, query_words)
+        norm_cues.push(nc)
+        single_scores.push(sc)
+    }
+
+    let matches: Vec<QuoteMatch> = []
+    for i in 0u64..cues.len() {
+        if single_scores[i] > 0u64 {
+            matches.push(QuoteMatch {
+                start_ms: cues[i].start_ms,
+                end_ms: cues[i].end_ms,
+                text: cues[i].text.clone(),
+                score: single_scores[i],
+            })
+        }
+    }
+
+    // Also search adjacent 2-cue windows so quotes split across two subtitle lines match.
+    if cues.len() >= 2u64 {
+        for i in 0u64..(cues.len() - 1u64) {
+            let combined_norm = if norm_cues[i].is_empty() {
+                norm_cues[i + 1u64].clone()
+            } else if norm_cues[i + 1u64].is_empty() {
+                norm_cues[i].clone()
+            } else {
+                "${norm_cues[i]} ${norm_cues[i + 1u64]}"
+            }
+            let pair_score = score_normalized_text(combined_norm, norm_query, query_words)
+            if pair_score > single_scores[i] && pair_score > single_scores[i + 1u64] {
+                matches.push(QuoteMatch {
+                    start_ms: cues[i].start_ms,
+                    end_ms: cues[i + 1u64].end_ms,
+                    text: "${cues[i].text} ${cues[i + 1u64].text}",
+                    score: pair_score,
+                })
+            }
+        }
+    }
+
+    // Sort descending by score, then ascending by start_ms.
+    let n = matches.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = matches[i].clone()
+        let j = i
+        while j > 0u64 && quote_match_before(cur, matches[j - 1u64]) {
+            matches[j] = matches[j - 1u64].clone()
+            j -= 1u64
+        }
+        matches[j] = cur
+        i += 1u64
+    }
+
+    let limit = if max_results == 0u64 {
+        DEFAULT_MAX_QUOTE_MATCHES
+    } else {
+        std.num.min(max_results, MAX_QUOTE_MATCHES)
+    }
+    let out: Vec<QuoteMatch> = []
+    let take = std.num.min(limit, matches.len())
+    for k in 0u64..take {
+        out.push(matches[k].clone())
+    }
+    out
+}
+
+// ============================================================================
+// Local Subtitle Cache & Directory Lookup
+// ============================================================================
+
+priv fn resolve_subtitles_dir() -> str needs { std.sys.Env } {
+    let explicit = std.sys.Env.var("CATHODE_SUBTITLES_DIR") ?? ""
+    if !explicit.is_empty() { return explicit }
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !xdg.is_empty() { return "$xdg/cathode/subtitles" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return "" }
+    "$home/.cache/cathode/subtitles"
+}
+
+priv fn title_slug(title: str) -> str {
+    let out: Vec<u8> = []
+    let prev_dash = true
+    for i in 0u64..title.len() {
+        if out.len() >= 96u64 { break }
+        let b = title.byte(i)
+        if is_ascii_alnum(b) {
+            out.push(ascii_lower_byte(b))
+            prev_dash = false
+        } else if !prev_dash {
+            out.push('-')
+            prev_dash = true
+        }
+    }
+    if !out.is_empty() && out[out.len() - 1u64] == '-' {
+        let _ = out.pop() ?? 0u8
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn read_srt_file_capped(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if text.is_empty() || text.len() > MAX_SRT_BYTES { return .None }
+    .Some(text)
+}
+
+/// Searches `dir` for a local `.srt` file matching `title` (by `<slug>.srt` or normalized substring).
+priv fn find_local_srt(dir: str, title: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() || title.trim().is_empty() { return .None }
+    let slug = title_slug(title)
+    let norm_title = normalize_for_search(title)
+    if slug.is_empty() && norm_title.is_empty() { return .None }
+
+    if !slug.is_empty() {
+        let exact_path = "$dir/$slug.srt"
+        if read_srt_file_capped(exact_path) is .Some(text) {
+            return .Some(text)
+        }
+    }
+
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        let name = entry.name.clone()
+        if name.len() > 4u64 && ascii_lower(name).ends_with(".srt") {
+            names.push(move name)
+        }
+    }
+    names.sort()
+
+    for i in 0u64..names.len() {
+        let fname = names[i]
+        let stem = fname[0u64..fname.len() - 4u64].clone()
+        let lower_fname = ascii_lower(fname)
+        let norm_stem = normalize_for_search(stem)
+        let matches_slug = !slug.is_empty() && lower_fname.contains(slug)
+        let matches_title = !norm_title.is_empty() && norm_stem.contains(norm_title)
+        if matches_slug || matches_title {
+            if read_srt_file_capped("$dir/$fname") is .Some(text) {
+                return .Some(text)
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Optional OpenSubtitles.com REST API Fetch
+// ============================================================================
+
+priv fn hex_upper_nibble(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'A' + (v - 10u8) }
+}
+
+priv fn url_encode_query_component(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let unreserved = is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push(b)
+        } else {
+            out.push('%')
+            out.push(hex_upper_nibble((b >> 4u8) & 0x0Fu8))
+            out.push(hex_upper_nibble(b & 0x0Fu8))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn json_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    match v {
+        .List { items } => if i < items.len() { .Some(items[i].clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn extract_first_file_id(value: std.json.Value) -> Option<u64> {
+    let data = value.get("data") ?? return .None
+    let first = json_at(data, 0u64) ?? return .None
+    let attrs = first.get("attributes") ?? return .None
+    let files = attrs.get("files") ?? return .None
+    let f0 = json_at(files, 0u64) ?? return .None
+    let fid = f0.get("file_id") ?? return .None
+    match fid.as_u64() {
+        .Some(id) if id > 0u64 => .Some(id),
+        _ => .None,
+    }
+}
+
+priv fn cache_srt_text(dir: str, title: str, srt_text: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || srt_text.is_empty() || srt_text.len() > MAX_SRT_BYTES { return false }
+    let slug = title_slug(title)
+    if slug.is_empty() { return false }
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let bytes = std.bytes.of_str(srt_text)
+    try {
+        std.sys.Fs.write_atomic("$dir/$slug.srt", bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Fetches an English SRT subtitle from OpenSubtitles.com REST API v1 and caches it locally.
+priv fn fetch_opensubtitles_srt(
+    title: str,
+    year: u64,
+    api_key: str,
+    dir: str,
+    ms: u64,
+) -> Option<str> needs { http.Client, std.sys.Fs } {
+    if title.trim().is_empty() || api_key.trim().is_empty() || ms == 0u64 { return .None }
+    let timeout = http.ClientTimeout {
+        connect_ms: std.num.min(ms, 5_000u64),
+        headers_ms: ms,
+        total_ms: ms,
+        idle_ms: ms,
+    }
+
+    // 1. Search subtitles.
+    let encoded = url_encode_query_component(title.trim().clone())
+    let year_part = if year > 0u64 { "&year=$year" } else { "" }
+    let search_url = "$OPENSUBTITLES_BASE_URL/subtitles?query=$encoded&languages=en$year_part"
+    let search_req = http.ClientRequest.get(search_url)
+        .with_timeout(timeout)
+        .with_header("Api-Key", api_key) ?? return .None
+    let search_req2 = search_req
+        .with_header("User-Agent", OPENSUBTITLES_USER_AGENT) ?? return .None
+    let search_req3 = search_req2
+        .with_header("Accept", "application/json") ?? return .None
+    let search_resp = http.Client.execute(search_req3) ?? return .None
+    if !search_resp.is_ok() { return .None }
+    let search_json = search_resp.json<std.json.Value>() ?? return .None
+    let .Some(file_id) = extract_first_file_id(search_json) else { return .None }
+
+    // 2. Request download link.
+    let dl_body = "{\"file_id\":$file_id}"
+    let dl_req = http.ClientRequest.post("$OPENSUBTITLES_BASE_URL/download")
+        .with_json_body(dl_body)
+        .with_timeout(timeout)
+        .with_header("Api-Key", api_key) ?? return .None
+    let dl_req2 = dl_req
+        .with_header("User-Agent", OPENSUBTITLES_USER_AGENT) ?? return .None
+    let dl_req3 = dl_req2
+        .with_header("Accept", "application/json") ?? return .None
+    let dl_resp = http.Client.execute(dl_req3) ?? return .None
+    if !dl_resp.is_ok() { return .None }
+    let dl_json = dl_resp.json<std.json.Value>() ?? return .None
+    let link = (dl_json.get("link") ?? .Null).as_str() ?? ""
+    if link.is_empty() || (!link.starts_with("https://") && !link.starts_with("http://")) {
+        return .None
+    }
+
+    // 3. Download SRT content and cache locally.
+    let srt_req = http.ClientRequest.get(link)
+        .with_timeout(timeout)
+        .with_header("User-Agent", OPENSUBTITLES_USER_AGENT) ?? return .None
+    let srt_resp = http.Client.execute(srt_req) ?? return .None
+    if !srt_resp.is_ok() { return .None }
+    if srt_resp.body.is_empty() || srt_resp.body.len() > MAX_SRT_BYTES { return .None }
+    let srt_text = std.text.from_utf8_lossy(srt_resp.body.view_of())
+    let _ = cache_srt_text(dir, title, srt_text)
+    .Some(srt_text)
+}
+
+// ============================================================================
+// Top-Level Quote Lookup & Navigation Dispatch Helper
+// ============================================================================
+
+priv fn resolve_opensubtitles_key() -> str needs { std.sys.Env } {
+    (std.sys.Env.var("CATHODE_OPENSUBTITLES_KEY") ?? "").trim().clone()
+}
+
+priv fn find_quote_with_config(
+    query: str,
+    title_opt: str,
+    year: u64,
+    ms: u64,
+    dir: str,
+    api_key: str,
+) -> str needs { InspectionClient, http.Client, std.sys.Fs } {
+    if query.trim().is_empty() { return failure("invalid_arguments") }
+    if ms == 0u64 { return failure("timeout") }
+
+    let title = if !title_opt.trim().is_empty() {
+        clean_media_title(title_opt)
+    } else {
+        let pb = InspectionClient.playback(std.num.min(ms, 2_000u64))
+        let raw_title = field(pb, "title").as_str() ?? ""
+        clean_media_title(raw_title)
+    }
+    if title.is_empty() { return failure("missing_title") }
+
+    let srt_text = match find_local_srt(dir, title) {
+        .Some(text) => text,
+        .None => {
+            let trimmed_key = api_key.trim().clone()
+            if trimmed_key.is_empty() {
+                return failure("subtitles_unconfigured")
+            }
+            match fetch_opensubtitles_srt(title, year, trimmed_key, dir, ms) {
+                .Some(text) => text,
+                .None => return failure("subtitles_not_found"),
+            }
+        },
+    }
+
+    let cues = parse_srt(srt_text)
+    let matches = search_srt_cues(cues, query, DEFAULT_MAX_QUOTE_MATCHES)
+    std.json.encode(QuoteResult { title, matches })
+}
+
+priv fn find_quote(query: str, title_opt: str, year: u64, ms: u64) -> str
+    needs { InspectionClient, http.Client, std.sys.Env, std.sys.Fs } {
+    find_quote_with_config(
+        query,
+        title_opt,
+        year,
+        ms,
+        resolve_subtitles_dir(),
+        resolve_opensubtitles_key(),
+    )
+}
+
+/// Validates and dispatches `tv.find_quote(query, opts?)` arguments to `SubtitleLookup`.
+priv fn dispatch_find_quote(args: Vec<std.json.Value>, ms: u64) -> str needs { SubtitleLookup } {
+    if ms == 0u64 { return failure("timeout") }
+    let bad = failure("invalid_arguments")
+    if args.is_empty() || args.len() > 2u64 { return bad }
+    let query = args[0].as_str() ?? return bad
+    if query.trim().is_empty() { return bad }
+
+    let title = ""
+    let year: u64 = 0u64
+    if args.len() == 2u64 {
+        if args[1].is_object() {
+            let t_val = args[1].get("title") ?? .Null
+            if !t_val.is_null() {
+                title = t_val.as_str() ?? return bad
+            }
+            let y_val = args[1].get("year") ?? .Null
+            if !y_val.is_null() {
+                year = y_val.as_u64() ?? return bad
+            }
+        } else if !args[1].is_null() {
+            return bad
+        }
+    }
+    SubtitleLookup.find_quote(query, title, year, ms)
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+priv const SAMPLE_SRT: str = "\u{FEFF}1\r\n00:00:01,500 --> 00:00:04,250\r\n<i>Hello</i>, Dave.\r\n\r\n2\r\n00:01:02.000 --> 00:01:05.500 X1:000\r\n<b>I'm sorry</b>, Dave.\r\nI'm afraid I can't do that.\r\n\r\n3\r\n00:02:10,000 --> 00:02:12,000\r\nOpen the pod\r\n\r\n4\r\n00:02:12,100 --> 00:02:15,000\r\nbay doors, HAL.\r\n"
+
+test "parse_srt parses commas, dots, crlf, bom, multiline, and strips html tags" {
+    let cues = parse_srt(SAMPLE_SRT)
+    assert cues.len() == 4u64
+    assert cues[0].start_ms == 1_500u64
+    assert cues[0].end_ms == 4_250u64
+    assert cues[0].text == "Hello, Dave."
+    assert cues[1].start_ms == 62_000u64
+    assert cues[1].end_ms == 65_500u64
+    assert cues[1].text == "I'm sorry, Dave. I'm afraid I can't do that."
+    assert cues[2].start_ms == 130_000u64
+    assert cues[2].end_ms == 132_000u64
+    assert cues[2].text == "Open the pod"
+    assert cues[3].start_ms == 132_100u64
+    assert cues[3].end_ms == 135_000u64
+    assert cues[3].text == "bay doors, HAL."
+}
+
+test "clean_media_title strips extensions, replaces separators, and truncates tags and years" {
+    assert clean_media_title("Severance.2022.2160p.WEB-DL.HDR.x265.mkv") == "Severance"
+    assert clean_media_title("The_Matrix_1999_1080p_BluRay_REMUX.mp4") == "The Matrix"
+    assert clean_media_title("Dune Part Two (2024) 4K H265.mkv") == "Dune Part Two"
+    assert clean_media_title("2001.A.Space.Odyssey.1968.1080p.BluRay.mkv") == "2001 A Space Odyssey"
+    assert clean_media_title("  Blade.Runner.720p.mkv  ") == "Blade Runner"
+    assert clean_media_title("") == ""
+}
+
+test "search_srt_cues ranks exact matches highest and matches quotes split across adjacent cues" {
+    let cues = parse_srt(SAMPLE_SRT)
+
+    // Exact phrase match gets score 1000.
+    let exact = search_srt_cues(cues, "I'm afraid I can't do that", 5u64)
+    assert !exact.is_empty()
+    assert exact[0].score == 1000u64
+    assert exact[0].start_ms == 62_000u64
+
+    // Case-insensitive split across cues 3 and 4 ("Open the pod" + "bay doors, HAL.").
+    let split = search_srt_cues(cues, "open the pod bay doors", 5u64)
+    assert !split.is_empty()
+    assert split[0].score == 1000u64
+    assert split[0].start_ms == 130_000u64
+    assert split[0].end_ms == 135_000u64
+    assert split[0].text == "Open the pod bay doors, HAL."
+
+    // Partial word match ranks below exact and respects max_results & start_ms tie-break.
+    let dave = search_srt_cues(cues, "dave", 1u64)
+    assert dave.len() == 1u64
+    assert dave[0].start_ms == 1_500u64
+    assert dave[0].score == 1000u64
+}
+
+priv layer SubtitlesTestEnv(pairs: Vec<(str, str)>): std.sys.Env {
+    fn var(key: str) -> Option<str> {
+        for i in 0..pairs.len() {
+            let (k, v) = pairs[i]
+            if k == key { return .Some(v.clone()) }
+        }
+        .None
+    }
+    fn var_bytes(key: str) -> Option<std.bytes.Bytes> {
+        for i in 0..pairs.len() {
+            let (k, v) = pairs[i]
+            if k == key {
+                let b = std.bytes.Bytes.new()
+                b.push_str(v)
+                return .Some(b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "cathode-subtitles-test" }
+}
+
+test "resolve_subtitles_dir follows CATHODE_SUBTITLES_DIR, XDG_CACHE_HOME, and HOME precedence" {
+    provide { SubtitlesTestEnv([("CATHODE_SUBTITLES_DIR", "/custom/subs"), ("XDG_CACHE_HOME", "/xdg"), ("HOME", "/home/u")]) } {
+        assert resolve_subtitles_dir() == "/custom/subs"
+    }
+    provide { SubtitlesTestEnv([("XDG_CACHE_HOME", "/xdg"), ("HOME", "/home/u")]) } {
+        assert resolve_subtitles_dir() == "/xdg/cathode/subtitles"
+    }
+    provide { SubtitlesTestEnv([("HOME", "/home/u")]) } {
+        assert resolve_subtitles_dir() == "/home/u/.cache/cathode/subtitles"
+    }
+    provide { SubtitlesTestEnv([]) } {
+        assert resolve_subtitles_dir() == ""
+    }
+}
+
+priv layer SubtitleMockInspection(playback_json: str): InspectionClient {
+    fn get_tree(_ms: u64) -> str { "[]" }
+    fn perform_action(_id: str, _action: str, _ms: u64) -> str { failure("action_unsupported") }
+    fn set_progress(_id: str, _value: f64, _ms: u64) -> str { failure("action_unsupported") }
+    fn launch_app(_target: str, _ms: u64) -> str { failure("action_unsupported") }
+    fn playback(_ms: u64) -> str { playback_json.clone() }
+    fn seek(_position_ms: u64, _ms: u64) -> str { failure("action_unsupported") }
+    fn screenshot(_width: u64) -> str { failure("action_unsupported") }
+    fn subscribe_events(_ms: u64) -> bool { false }
+    fn wait_for_change(_ms: u64, _settle_ms: u64) -> bool { false }
+}
+
+priv fn remove_test_dir(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "find_local_srt and find_quote resolve playback title and local cache" {
+    let dir = "/tmp/cathode-subtitles-local-test"
+    provide { std.sys.SystemFs } {
+        let _ = remove_test_dir(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let bytes = std.bytes.of_str(SAMPLE_SRT)
+        std.sys.Fs.write_atomic("$dir/2001-a-space-odyssey.srt", bytes.view_of())?
+
+        let found = find_local_srt(dir, "2001 A Space Odyssey")
+        assert found is .Some(_)
+
+        provide {
+            SubtitlesTestEnv([("CATHODE_SUBTITLES_DIR", dir.clone())]),
+            http.Client.Stub(.empty()),
+            SubtitleMockInspection(r#"{"playing":true,"title":"2001.A.Space.Odyssey.1968.1080p.BluRay.mkv"}"#),
+            SubtitleLookupLive(dir.clone(), ""),
+        } {
+            let res = dispatch_find_quote(
+                std.json.decode<Vec<std.json.Value>>(r#"["pod bay doors"]"#) ?? [],
+                5_000u64,
+            )
+            assert field(res, "title").as_str() == .Some("2001 A Space Odyssey")
+            let matches = field(res, "matches")
+            let first = json_at(matches, 0u64) ?? .Null
+            assert (first.get("start_ms") ?? .Null).as_u64() == .Some(130_000u64)
+            assert (first.get("score") ?? .Null).as_u64() == .Some(1000u64)
+        }
+
+        // Missing playback title returns missing_title.
+        provide {
+            SubtitlesTestEnv([("CATHODE_SUBTITLES_DIR", dir.clone())]),
+            http.Client.Stub(.empty()),
+            SubtitleMockInspection(r#"{"playing":false}"#),
+        } {
+            assert find_quote("pod bay doors", "", 0u64, 5_000u64) == failure("missing_title")
+        }
+
+        // Local miss without API key returns subtitles_unconfigured.
+        provide {
+            SubtitlesTestEnv([("CATHODE_SUBTITLES_DIR", dir.clone())]),
+            http.Client.Stub(.empty()),
+            SubtitleMockInspection(r#"{"playing":true,"title":"Unknown Movie"}"#),
+        } {
+            assert find_quote("hello", "", 0u64, 5_000u64) == failure("subtitles_unconfigured")
+        }
+
+        let _ = remove_test_dir(dir)
+    }
+}
+
+test "fetch_opensubtitles_srt fetches, caches locally, and handles api failures gracefully" {
+    let dir = "/tmp/cathode-subtitles-os-test"
+    provide { std.sys.SystemFs } {
+        let _ = remove_test_dir(dir)
+        provide {
+            SubtitlesTestEnv([
+                ("CATHODE_SUBTITLES_DIR", dir.clone()),
+                ("CATHODE_OPENSUBTITLES_KEY", "test-os-key-123"),
+            ]),
+            http.Client.Stub(.empty()),
+            SubtitleMockInspection(r#"{"playing":true}"#),
+            SubtitleLookupLive(dir.clone(), "test-os-key-123"),
+        } {
+            http.ClientStubCtrl.on_get(
+                "/api/v1/subtitles",
+                200u16,
+                r#"{"data":[{"attributes":{"files":[{"file_id":4242}]}}]}"#,
+            )
+            http.ClientStubCtrl.on_post(
+                "/api/v1/download",
+                200u16,
+                r#"{"link":"https://dl.opensubtitles.test/4242.srt"}"#,
+            )
+            http.ClientStubCtrl.on_get("/4242.srt", 200u16, SAMPLE_SRT)
+
+            let res = dispatch_find_quote(
+                std.json.decode<Vec<std.json.Value>>(r#"["afraid I can't do that", {"title": "2001 A Space Odyssey", "year": 1968}]"#) ?? [],
+                5_000u64,
+            )
+            assert field(res, "title").as_str() == .Some("2001 A Space Odyssey")
+            let first = json_at(field(res, "matches"), 0u64) ?? .Null
+            assert (first.get("start_ms") ?? .Null).as_u64() == .Some(62_000u64)
+            assert (first.get("score") ?? .Null).as_u64() == .Some(1000u64)
+
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 3u64
+            assert reqs[0].url.contains("query=2001%20A%20Space%20Odyssey")
+            assert reqs[0].url.contains("&year=1968")
+            assert reqs[1].url == "https://api.opensubtitles.com/api/v1/download"
+            assert reqs[2].url == "https://dl.opensubtitles.test/4242.srt"
+
+            // Cached file now satisfies find_local_srt without hitting HTTP.
+            assert find_local_srt(dir, "2001 A Space Odyssey") is .Some(_)
+
+            // Graceful failure when OpenSubtitles returns 404.
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/api/v1/subtitles", 404u16, r#"{"error":"not_found"}"#)
+            assert find_quote("hello", "Nonexistent Film", 0u64, 5_000u64) == failure("subtitles_not_found")
+        }
+        let _ = remove_test_dir(dir)
+    }
+}
+
+test "dispatch_find_quote validates arguments and supports SubtitleLookupNull" {
+    provide { SubtitleLookupNull } {
+        assert dispatch_find_quote([], 5_000u64) == failure("invalid_arguments")
+        assert dispatch_find_quote(std.json.decode<Vec<std.json.Value>>(r#"[""]"#) ?? [], 5_000u64) == failure("invalid_arguments")
+        assert dispatch_find_quote(std.json.decode<Vec<std.json.Value>>("[123]") ?? [], 5_000u64) == failure("invalid_arguments")
+        assert dispatch_find_quote(std.json.decode<Vec<std.json.Value>>(r#"["hi", 42]"#) ?? [], 5_000u64) == failure("invalid_arguments")
+        assert dispatch_find_quote(std.json.decode<Vec<std.json.Value>>(r#"["hi", {"year":"bad"}]"#) ?? [], 5_000u64) == failure("invalid_arguments")
+        assert dispatch_find_quote(std.json.decode<Vec<std.json.Value>>(r#"["hi"]"#) ?? [], 0u64) == failure("timeout")
+        assert dispatch_find_quote(std.json.decode<Vec<std.json.Value>>(r#"["hi"]"#) ?? [], 5_000u64) == failure("subtitles_unconfigured")
+    }
+}

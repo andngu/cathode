@@ -1,0 +1,89 @@
+namespace cathode
+
+priv fn valid_input(s: str, limit: u64, spaces: bool) -> bool {
+    if s.is_empty() { return false }
+    if std.text.char_count(s) > limit { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == 127 || (!spaces && c == ' ') { return false }
+    }
+    true
+}
+
+priv fn valid_target(s: str) -> bool {
+    if !valid_input(s, 2048, false) { return false }
+    let scheme = true
+    let package_id = true
+    let start = true
+    let dot = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ':' {
+            if !scheme || i == 0 || i + 1 == s.len() { return false }
+            let name = s[0..i]
+            return !name.eq_ignore_ascii_case("javascript") && !name.eq_ignore_ascii_case("data") &&
+                !name.eq_ignore_ascii_case("vbscript")
+        }
+        let alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let digit = c >= '0' && c <= '9'
+        if !alpha && (i == 0 || (!digit && c != '.' && c != '+' && c != '-')) { scheme = false }
+        if !alpha && (start || (!digit && c != '.' && c != '_')) { package_id = false }
+        start = c == '.'
+        if start { dot = true }
+    }
+    package_id && dot && !start
+}
+
+priv fn issue(session: std.sync.Shared<std.sync.Mutex<atv.Link>>, commands: Vec<atv.Command>, delay: u64, ms: u64) -> str
+    needs { atv.Tls, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    if commands.is_empty() || (commands.len() - 1) * delay >= ms { return failure("timeout") }
+    let epoch = atv.generation(session)
+    for i in 0..commands.len() {
+        if i > 0 && delay > 0 {
+            if remaining(deadline) <= delay { return failure("timeout") }
+            std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+        }
+        if !atv.send(session, epoch, commands[i], deadline) {
+            return failure(if remaining(deadline) <= 1 { "timeout" } else { "remote_unavailable" })
+        }
+    }
+    r#"{"ok":true}"#
+}
+
+priv layer NativeRemote(session: std.sync.Shared<std.sync.Mutex<atv.Link>>): RemoteClient needs { atv.Tls, std.sys.Clock } {
+    fn get_state(_ms: u64) -> str {
+        atv.state_json(session)
+    }
+
+    fn launch(target: str, ms: u64) -> str {
+        if !valid_target(target) { return failure("invalid_arguments") }
+        issue(session, [.Launch(target.clone())], 0, ms)
+    }
+
+    fn send_keys(keys: Vec<str>, delay_ms: u64, ms: u64) -> str {
+        let commands: Vec<atv.Command> = []
+        for name in keys {
+            let code = atv.keycode(name) ?? return failure("invalid_arguments")
+            commands.push(.Key(code))
+        }
+        issue(session, commands, delay_ms, ms)
+    }
+
+    fn send_text(text: str, submit: bool, ms: u64) -> str {
+        if !valid_input(text, 512, true) { return failure("invalid_arguments") }
+        let commands: Vec<atv.Command> = [.Text(text.clone())]
+        if submit { commands.push(.Key(66)) }
+        issue(session, commands, 40, ms)
+    }
+}
+
+test "native launch and IME accept bounded input" {
+    assert valid_target("com.stremio.one")
+    assert valid_target("https://example.test/?q=123")
+    assert !valid_target("com..broken")
+    assert !valid_target("Data:text/plain,bad")
+    assert !valid_target("bad target")
+    assert valid_input("a😀", 2, true)
+    assert !valid_input("a\nb", 512, true)
+}

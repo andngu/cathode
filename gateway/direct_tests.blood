@@ -1,0 +1,382 @@
+/// Offline tests for `gateway/direct.blood` (`direct_config` and `DirectInspection`).
+namespace cathode
+
+priv const DIRECT_TEST_TOKEN: str = "bridge_secret_token_0123456789"
+
+priv const DIRECT_TEST_TREE: str = r#"[
+    {"id":"gone","label":"Hidden","role":"text","visible":false,"focused":false,"clickable":true,"focusable":true,"bounds":[0,0,100,100]},
+    {"id":"g1-n0","label":"YouTube","role":"button","visible":true,"focused":false,"clickable":true,"focusable":true,"bounds":[10,20,310,220]},
+    {"id":"g1-n1","label":"Search","role":"input","visible":true,"focused":true,"clickable":false,"focusable":true,"bounds":[40,260,400,320]}
+]"#
+
+priv layer DirectTestEnv(entries: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for i in 0u64..entries.len() {
+            if entries[i].0 == name {
+                return .Some(entries[i].1.clone())
+            }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for i in 0u64..entries.len() {
+            if entries[i].0 == name {
+                let b = std.bytes.Bytes.new()
+                b.push_str(entries[i].1)
+                return .Some(b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "cathode-direct-test" }
+}
+
+priv struct DirectTestRemoteState {
+    key_calls: u64 = 0u64,
+    last_keys: Vec<str> = [],
+}
+
+priv service DirectTestRemoteSpy {
+    fn key_calls() -> u64
+    fn last_keys() -> Vec<str>
+}
+
+priv layer DirectTestRemote: RemoteClient, DirectTestRemoteSpy {
+    let state: std.sync.Mutex<DirectTestRemoteState> = std.sync.Mutex.new<DirectTestRemoteState>(
+        DirectTestRemoteState {},
+    )
+
+    fn get_state(_ms: u64) -> str {
+        r#"{"power":"on","active_app":"com.google.android.youtube.tv","volume":20,"muted":false,"connected":true}"#
+    }
+
+    fn launch(_target: str, _ms: u64) -> str {
+        r#"{"ok":true}"#
+    }
+
+    fn send_keys(keys: Vec<str>, _delay_ms: u64, _ms: u64) -> str {
+        std.sync.Mutex.with<DirectTestRemoteState, ()>(state) { mut st =>
+            st.key_calls += 1u64
+            st.last_keys = keys.clone()
+        }
+        r#"{"ok":true}"#
+    }
+
+    fn send_text(_text: str, _submit: bool, _ms: u64) -> str {
+        r#"{"ok":true}"#
+    }
+
+    fn key_calls() -> u64 {
+        std.sync.Mutex.with<DirectTestRemoteState, u64>(state) { st => st.key_calls }
+    }
+
+    fn last_keys() -> Vec<str> {
+        std.sync.Mutex.with<DirectTestRemoteState, Vec<str>>(state) { st => st.last_keys.clone() }
+    }
+}
+
+test "direct_config: accepts loopback, RFC 1918, and Tailscale HTTP IPv4 URLs" {
+    let valid_cases: [(str, str); 10] = [
+        ("http://127.0.0.1:8765", "http://127.0.0.1:8765"),
+        ("http://127.0.0.1:8765/", "http://127.0.0.1:8765"),
+        ("http://127.0.1.1:1", "http://127.0.1.1:1"),
+        ("http://10.0.0.5:8765", "http://10.0.0.5:8765"),
+        ("http://172.16.0.1:8765", "http://172.16.0.1:8765"),
+        ("http://172.31.255.254:65535", "http://172.31.255.254:65535"),
+        ("http://192.168.1.42:8765", "http://192.168.1.42:8765"),
+        ("http://192.168.1.42", "http://192.168.1.42"),
+        ("http://100.64.0.1:8765", "http://100.64.0.1:8765"),
+        ("http://100.127.255.254:8765", "http://100.127.255.254:8765"),
+    ]
+    for i in 0u64..valid_cases.len() {
+        let (raw_url, expected_url): (str, str) = valid_cases[i]
+        provide {
+            DirectTestEnv([
+                ("CATHODE_INSPECTION_URL", raw_url.clone()),
+                ("CATHODE_INSPECTION_TOKEN", DIRECT_TEST_TOKEN.clone()),
+            ])
+        } {
+            let cfg: DirectConfig = direct_config()
+            assert cfg.url == expected_url
+            assert cfg.token == DIRECT_TEST_TOKEN
+        }
+    }
+}
+
+test "direct_config: rejects missing, non-HTTP, non-private, hostname, bad port, path, or bad token" {
+    provide { DirectTestEnv([]) } {
+        let cfg: DirectConfig = direct_config()
+        assert cfg.url.is_empty() && cfg.token.is_empty()
+    }
+    provide { DirectTestEnv([("CATHODE_INSPECTION_URL", "http://127.0.0.1:8765")]) } {
+        let cfg: DirectConfig = direct_config()
+        assert cfg.url.is_empty() && cfg.token.is_empty()
+    }
+    provide { DirectTestEnv([("CATHODE_INSPECTION_TOKEN", DIRECT_TEST_TOKEN.clone())]) } {
+        let cfg: DirectConfig = direct_config()
+        assert cfg.url.is_empty() && cfg.token.is_empty()
+    }
+
+    let bad_urls: [str; 25] = [
+        "",
+        "https://127.0.0.1:8765",
+        "ws://127.0.0.1:8765",
+        "127.0.0.1:8765",
+        "http://",
+        "http:///",
+        "http://localhost:8765",
+        "http://tv.local:8765",
+        "http://[::1]:8765",
+        "http://0.0.0.0:8765",
+        "http://8.8.8.8:8765",
+        "http://172.15.255.255:8765",
+        "http://172.32.0.1:8765",
+        "http://100.63.255.255:8765",
+        "http://100.128.0.0:8765",
+        "http://169.254.169.254:8765",
+        "http://127.0.0.01:8765",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:08765",
+        "http://127.0.0.1:8765/mcp",
+        "http://127.0.0.1:8765//",
+        "http://127.0.0.1:8765?a=1",
+        "http://user:pass@127.0.0.1:8765",
+    ]
+    for i in 0u64..bad_urls.len() {
+        let bad_url: str = bad_urls[i].clone()
+        provide {
+            DirectTestEnv([
+                ("CATHODE_INSPECTION_URL", bad_url),
+                ("CATHODE_INSPECTION_TOKEN", DIRECT_TEST_TOKEN.clone()),
+            ])
+        } {
+            let cfg: DirectConfig = direct_config()
+            assert cfg.url.is_empty() && cfg.token.is_empty()
+        }
+    }
+
+    let bad_tokens: [str; 4] = ["", "has space", "line\r\ninject", "tab\ttok"]
+    for i in 0u64..bad_tokens.len() {
+        let bad_tok: str = bad_tokens[i].clone()
+        provide {
+            DirectTestEnv([
+                ("CATHODE_INSPECTION_URL", "http://127.0.0.1:8765"),
+                ("CATHODE_INSPECTION_TOKEN", bad_tok),
+            ])
+        } {
+            let cfg: DirectConfig = direct_config()
+            assert cfg.url.is_empty() && cfg.token.is_empty()
+        }
+    }
+}
+
+test "DirectInspection: fails closed when unconfigured or given invalid DirectConfig" {
+    let events = std.sync.Shared.new_mutex(BridgeEvents {})
+    defer std.sync.Shared.release_mutex(move events)
+    let invalid_configs: [DirectConfig; 4] = [
+        DirectConfig {},
+        DirectConfig { url: "https://127.0.0.1:8765", token: DIRECT_TEST_TOKEN.clone() },
+        DirectConfig { url: "http://8.8.8.8:8765", token: DIRECT_TEST_TOKEN.clone() },
+        DirectConfig { url: "http://127.0.0.1:8765", token: "bad token" },
+    ]
+    for i in 0u64..invalid_configs.len() {
+        let cfg: DirectConfig = DirectConfig {
+            url: invalid_configs[i].url.clone(),
+            token: invalid_configs[i].token.clone(),
+        }
+        provide { std.sys.Clock.Test, http.Client.Stub(.empty()), DirectInspection(cfg, events) } {
+            http.ClientStubCtrl.on_get("/tree", 200u16, DIRECT_TEST_TREE)
+            assert InspectionClient.get_tree(1000u64) == failure("inspection_unavailable")
+            assert InspectionClient.perform_action("g1-n0", "click", 1000u64) == failure("inspection_unavailable")
+            assert InspectionClient.screenshot(1280u64) == failure("inspection_unavailable")
+            assert !InspectionClient.subscribe_events(500u64)
+            assert http.ClientStubCtrl.request_count() == 0u64
+            assert std.sys.Clock.now() == 0u64
+        }
+    }
+}
+
+test "DirectInspection: routes use direct absolute URL, Bearer auth, and X-Timeout-Ms" {
+    let events = std.sync.Shared.new_mutex(BridgeEvents {})
+    defer std.sync.Shared.release_mutex(move events)
+    let cfg: DirectConfig = DirectConfig {
+        url: "http://192.168.1.42:8765/",
+        token: DIRECT_TEST_TOKEN.clone(),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), DirectInspection(cfg, events) } {
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "http://192.168.1.42:8765/tree" },
+            200u16,
+            DIRECT_TEST_TREE,
+        )
+        http.ClientStubCtrl.on(
+            http.Method.Post,
+            http.StubMatch.Url { url: "http://192.168.1.42:8765/action" },
+            200u16,
+            r#"{"ok":true}"#,
+        )
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "http://192.168.1.42:8765/screenshot?max_width=1280" },
+            200u16,
+            r#"{"data":"iVBORw0KGgo=","mimeType":"image/png"}"#,
+        )
+
+        let tree_raw: str = InspectionClient.get_tree(1234u64)
+        assert tree_raw.contains("g1-n0")
+
+        let action_raw: str = InspectionClient.perform_action("g1-n0", "focus", 900u64)
+        assert action_raw == r#"{"ok":true}"#
+
+        let shot_raw: str = InspectionClient.screenshot(1280u64)
+        assert field(shot_raw, "data").as_str() == .Some("iVBORw0KGgo=")
+        assert field(shot_raw, "mimeType").as_str() == .Some("image/png")
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+
+        assert reqs[0].method == http.Method.Get
+        assert reqs[0].url == "http://192.168.1.42:8765/tree"
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer $DIRECT_TEST_TOKEN")
+        assert reqs[0].headers.get("X-Timeout-Ms") == .Some("1234")
+        assert reqs[0].headers.get("Accept") == .Some("application/json")
+        assert reqs[0].timeout.total_ms == 1234u64
+
+        assert reqs[1].method == http.Method.Post
+        assert reqs[1].url == "http://192.168.1.42:8765/action"
+        assert reqs[1].headers.get("Authorization") == .Some("Bearer $DIRECT_TEST_TOKEN")
+        assert reqs[1].headers.get("X-Timeout-Ms") == .Some("900")
+        assert reqs[1].body == http.ClientBody.Json { data: r#"{"id":"g1-n0","action":"focus"}"# }
+
+        assert reqs[2].method == http.Method.Get
+        assert reqs[2].url == "http://192.168.1.42:8765/screenshot?max_width=1280"
+        assert reqs[2].headers.get("Authorization") == .Some("Bearer $DIRECT_TEST_TOKEN")
+        assert reqs[2].headers.get("X-Timeout-Ms") == .Some("5000")
+        assert reqs[2].timeout.total_ms == 5000u64
+    }
+}
+
+test "DirectInspection: rejects redirects, maps HTTP errors and timeouts, and honors zero budget" {
+    let events = std.sync.Shared.new_mutex(BridgeEvents {})
+    defer std.sync.Shared.release_mutex(move events)
+    let cfg: DirectConfig = DirectConfig {
+        url: "http://100.100.50.25:8765",
+        token: DIRECT_TEST_TOKEN.clone(),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), DirectInspection(cfg, events) } {
+        let redir_headers: http.ClientHeaders = http.ClientHeaders.new()
+        redir_headers.set("Location", "http://100.100.50.25:8765/other") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Url { url: "http://100.100.50.25:8765/tree" },
+            302u16,
+            move redir_headers,
+            std.bytes.of_str(r#"{"error":"moved"}"#),
+        ))
+        assert InspectionClient.get_tree(1000u64) == failure("inspection_unavailable")
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_get("/tree", 401u16, r#"{"error":"unauthorized"}"#)
+        assert InspectionClient.get_tree(1000u64) == failure("unauthorized")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/screenshot", 503u16, r#"{"error":"accessibility_not_connected"}"#)
+        assert InspectionClient.screenshot(1280u64) == failure("accessibility_not_connected")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/action" },
+            http.RequestError.Timeout { phase: http.TimeoutPhase.Total },
+        )
+        assert InspectionClient.perform_action("g1-n0", "click", 500u64) == failure("timeout")
+
+        http.ClientStubCtrl.clear_requests()
+        assert InspectionClient.get_tree(0u64) == failure("timeout")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "DirectInspection: subscribe_events polls with 100ms cap and never touches network" {
+    let events = std.sync.Shared.new_mutex(BridgeEvents {})
+    defer std.sync.Shared.release_mutex(move events)
+    let cfg: DirectConfig = DirectConfig {
+        url: "http://127.0.0.1:8765",
+        token: DIRECT_TEST_TOKEN.clone(),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), DirectInspection(cfg, events) } {
+        assert InspectionClient.subscribe_events(500u64)
+        assert std.sys.Clock.now() == 100_000_000u64
+
+        assert InspectionClient.subscribe_events(35u64)
+        assert std.sys.Clock.now() == 135_000_000u64
+
+        assert !InspectionClient.subscribe_events(0u64)
+        assert std.sys.Clock.now() == 135_000_000u64
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "DirectInspection: end-to-end snapshot, focus, click, fallback, and wait_for_text" {
+    let events = std.sync.Shared.new_mutex(BridgeEvents {})
+    defer std.sync.Shared.release_mutex(move events)
+    let cfg: DirectConfig = DirectConfig {
+        url: "http://192.168.1.42:8765",
+        token: DIRECT_TEST_TOKEN.clone(),
+    }
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        DirectInspection(cfg, events),
+        DirectTestRemote,
+        SubtitleLookupNull,
+    } {
+        http.ClientStubCtrl.on_get("/tree", 200u16, DIRECT_TEST_TREE)
+        http.ClientStubCtrl.on_post("/action", 200u16, r#"{"ok":true}"#)
+
+        let nav: Navigation = Navigation { deadline: 2_000_000_000u64 }
+        let snap: str = dispatch(mut nav, "snapshot", "[]")
+        assert !snap.contains("g1-n0")
+        assert snap.contains("@e1")
+        assert nav.nodes.len() == 2u64
+        assert nav.nodes[0].label == "YouTube"
+        assert nav.nodes[1].focused
+
+        assert dispatch(mut nav, "focus", r#"["@e1"]"#) == r#"{"ok":true}"#
+        assert dispatch(mut nav, "click", r#"["@e1"]"#) == r#"{"ok":true}"#
+        assert DirectTestRemoteSpy.key_calls() == 0u64
+
+        // Unconfirmed focus / rejected click must NOT press DPAD_CENTER.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/tree", 200u16, DIRECT_TEST_TREE)
+        http.ClientStubCtrl.on_post("/action", 200u16, r#"{"ok":false}"#)
+        assert dispatch(mut nav, "click", r#"["@e1"]"#) == r#"{"ok":false}"#
+        assert DirectTestRemoteSpy.key_calls() == 0u64
+
+        // Malformed JSON and non-2xx without an "error" string fail closed.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/tree", 200u16, "not-json")
+        http.ClientStubCtrl.on_post("/action", 400u16, r#"{"ok":false}"#)
+        http.ClientStubCtrl.on_get("/screenshot", 500u16, r#"{"error":""}"#)
+        assert InspectionClient.get_tree(500u64) == failure("inspection_unavailable")
+        assert InspectionClient.perform_action("g1-n0", "click", 500u64) == failure("inspection_unavailable")
+        assert InspectionClient.screenshot(1280u64) == failure("inspection_unavailable")
+
+        // wait_for_text finds existing label immediately and times out via 100ms poll when absent.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/tree", 200u16, DIRECT_TEST_TREE)
+        let found: str = dispatch(mut nav, "wait_for_text", r#"["YouTube", 500]"#)
+        assert found.contains("YouTube")
+        let missed: str = dispatch(mut nav, "wait_for_text", r#"["DoesNotExist", 250]"#)
+        assert missed == failure("timeout")
+        assert std.sys.Clock.now() >= 250_000_000u64
+    }
+}
