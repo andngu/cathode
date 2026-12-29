@@ -1,0 +1,31 @@
+namespace cathode
+
+// Tape-driven tests: `blood test` runs a few seeds; `blood test -k "fuzz:" --fuzz 3000` searches.
+
+priv fn fuzz_digits(mut t: std.Tape, max: u64) -> str {
+    let out = ""
+    let n = 1 + t.pick(max)
+    for _ in 0..n { out = "$out${t.pick(10)}" }
+    out
+}
+
+test "fuzz: srt timestamps of any length parse in range or are rejected" (seed: u64, mut t: std.Tape) {
+    let raw = "${fuzz_digits(mut t, 20)}:${fuzz_digits(mut t, 2)}:${fuzz_digits(mut t, 2)},${fuzz_digits(mut t, 3)}"
+    assert (parse_srt_timestamp_ms(raw) ?? 0u64) < 3_600_000_000u64
+}
+
+test "fuzz: srt cues never end before they start" (seed: u64, mut t: std.Tape) {
+    let start = "${fuzz_digits(mut t, 20)}:${fuzz_digits(mut t, 2)}:${fuzz_digits(mut t, 2)},${fuzz_digits(mut t, 3)}"
+    let end = "${fuzz_digits(mut t, 20)}:${fuzz_digits(mut t, 2)}:${fuzz_digits(mut t, 2)},${fuzz_digits(mut t, 3)}"
+    let cues = parse_srt("1\n$start --> $end\nhello\n\n${t.utf8(120)}")
+    for cue in cues { assert cue.end_ms >= cue.start_ms }
+}
+
+test "fuzz: srt parser accepts any text" (seed: u64, mut t: std.Tape) {
+    for cue in parse_srt(t.utf8(200)) { assert !cue.text.is_empty() }
+}
+
+test "fuzz: media title cleaner accepts any text" (seed: u64, mut t: std.Tape) {
+    let out = clean_media_title(t.utf8(80))
+    assert out == out.trim().clone()
+}

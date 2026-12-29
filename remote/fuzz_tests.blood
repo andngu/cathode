@@ -1,0 +1,23 @@
+namespace atv
+
+// The TV's bytes are untrusted: decoding may fail, but must never trap and end the gateway.
+
+test "fuzz: remote message decoder accepts any bytes" (seed: u64, mut t: std.Tape) {
+    let s = State {}
+    let raw = t.bytes(64)
+    let _ = try receive(mut s, raw.view_of())
+    assert raw.len() <= 64
+}
+
+test "fuzz: frame decoder accepts any bytes" (seed: u64, mut t: std.Tape) {
+    let d = Decoder { bytes: t.bytes(300) }
+    let _ = try take_frame(mut d)
+    assert d.offset <= d.bytes.len()
+}
+
+test "fuzz: frame decoder round trips any payload" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(300)
+    t.assume(raw.len() > 0)
+    let d = Decoder { bytes: frame(raw.view_of()) }
+    assert take_frame(mut d)? is .Some(p) && p == raw
+}
