@@ -53,13 +53,19 @@ cathode screenshot [--device <name>] [--max-width 1280] [-o /tmp/tv.jpg]
    '
    ```
 
-4. **Keep UI inspection compact and event-driven.**
+4. **Use `tv.history(opts?)` to resume something from before.**
+   It lists what was watched on this TV, newest first. Open the title in its app, wait until `tv.playback()` reports it playing, then seek to `position_ms`. Some apps give every episode the series title, so compare `duration_ms` before seeking.
+   ```sh
+   cathode eval 'return tv.history({from="2026-12-27", to="2026-12-27"})'
+   ```
+
+5. **Keep UI inspection compact and event-driven.**
    - Use `tv.snapshot({compact=true})` instead of dumping the full accessibility tree.
    - Use `tv.wait_for_any_text({"Play", "Resume", "Continue"}, 5000)` or `tv.wait_for_change(3000)` instead of `tv.sleep(...)` loops.
    - Use `cathode eval --diff '<lua>'` while exploring unfamiliar screens to see only what changed.
    - Refs expire on the next `tv.snapshot()` or when the script ends—refresh after navigation, and wrap inspection calls in `pcall` if you want a D-pad fallback when Bridge inspection is unavailable.
 
-5. **Save reusable flows locally with `--save-as`.**
+6. **Save reusable flows locally with `--save-as`.**
    Add a `-- args: key=description` comment on line 1 so `cathode state` advertises how to call the macro later:
    ```sh
    cathode eval --save-as open-youtube-search --args '{"query":"lo-fi"}' '
@@ -112,6 +118,7 @@ cathode eval --device bedroom --args "{\"pkg\":\"$PKG\",\"pos\":$POS}" '
 | `tv.playback()` | Active media session (`available`, `state`, `playing`, `positionMs`, `durationMs`, `title`, `packageName`) |
 | `tv.seek(ms)` | Seek active media session to `ms` milliseconds |
 | `tv.find_quote(query, opts?)` | Search subtitles and return `{title, matches}`. Each match has `start_ms`, `end_ms`, `text` and `score` |
+| `tv.history(opts?)` | What was watched on this TV, newest first (`title`, `package`, `started_at`, `ended_at`, `position_ms`, `duration_ms`, `watched_ms`). Options: `title`, `from` and `to` (local dates), `limit` |
 | `tv.snapshot({compact=true})` | Compact line-per-node summary of visible UI tree |
 | `tv.diff()` | Compact diff since previous snapshot |
 | `tv.focus(ref)` / `tv.click(ref)` | Focus or click a node from the latest snapshot |

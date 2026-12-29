@@ -25,6 +25,7 @@ import queue
 import secrets
 import select
 import socket
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -2429,6 +2430,7 @@ async def test_native_bridge_and_control_in_one_eval(tmp_path: Path, push: bool)
                 cert_dir=directory, mock_tv=tv, tmp_home=tmp_path,
                 CATHODE_INSPECTION_TOKEN=token,
                 CATHODE_INSPECTION_URL=str(server.make_url("/")),
+                CATHODE_HISTORY="off",
             ) as gw:
                 session = tv.wait_for_api_ready(min_session_index=1)
                 await asyncio.wait_for(opened.wait(), 3)
@@ -2644,6 +2646,7 @@ async def test_bridge_requests_reuse_one_connection(tmp_path: Path) -> None:
                 cert_dir=directory, mock_tv=tv, tmp_home=tmp_path,
                 CATHODE_INSPECTION_TOKEN=secrets.token_hex(32),
                 CATHODE_INSPECTION_URL=str(server.make_url("/")),
+                CATHODE_HISTORY="off",
             ) as gw:
                 for _ in range(2):
                     await asyncio.to_thread(gw.tv_eval, "for i = 1, 5 do tv.snapshot() end return true")
@@ -2788,3 +2791,32 @@ async def test_wait_for_visual_change_compares_screenshots(tmp_path: Path) -> No
                 "local ok, e = pcall(tv.wait_for_visual_change, 900) return tostring(e)", "bm90IGFuIGltYWdl"
             )
             assert "invalid_screenshot" in bad
+
+
+def test_history_is_private_and_answers_from_lua(tmp_path: Path) -> None:
+    """History is an ordinary SQLite file that other tools can read and write."""
+    code = 'return tv.history({title="severance", from="2026-12-27", to="2026-12-27"})'
+    data = tmp_path / ".local/share/cathode"
+    with MockAndroidTV() as tv:
+        with _pair_and_start(tmp_path, tv, TZ="America/Los_Angeles") as gw:
+            assert gw.tv_eval(code)["result"] in ([], {})
+        assert stat.S_IMODE(data.stat().st_mode) == 0o700
+        start = int(datetime(2026, 12, 28, 4, 15, tzinfo=timezone.utc).timestamp() * 1000)
+        with sqlite3.connect(data / "history.db") as db:
+            for day in (0, 1):
+                begin = start + day * 86_400_000
+                db.execute(
+                    "INSERT INTO plays(device, package, title, started_ms, ended_ms, position_ms,"
+                    " duration_ms, watched_ms) VALUES('default', 'com.example.tv', 'Severance', ?, ?, 90000, 3000000, 60000)",
+                    (begin, begin + 60_000),
+                )
+        db.close()
+        with _CathodeGateway(
+            cert_dir=tmp_path / "certs", mock_tv=tv, tmp_home=tmp_path, TZ="America/Los_Angeles"
+        ) as gw:
+            assert gw.tv_eval(code)["result"] == [{
+                "title": "Severance", "package": "com.example.tv",
+                "started_at": "2026-12-27T20:15:00-08:00", "ended_at": "2026-12-27T20:16:00-08:00",
+                "position_ms": 90000, "duration_ms": 3000000, "watched_ms": 60000,
+            }]
+            assert len(gw.tv_eval("return tv.history()")["result"]) == 2
