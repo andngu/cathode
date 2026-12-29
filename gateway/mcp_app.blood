@@ -82,6 +82,9 @@ function postRpc(method, params) {
     window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
   });
 }
+function notify(method, params) {
+  window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+}
 function fmt(ms) {
   const s = Math.max(0, Math.floor((ms || 0) / 1000));
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
@@ -127,15 +130,38 @@ document.getElementById("seek").addEventListener("change", (ev) => {
 window.addEventListener("message", (ev) => {
   const msg = ev.data;
   if (!msg || msg.jsonrpc !== "2.0") return;
-  if (msg.id && pending.has(msg.id)) {
+  if (!msg.method && pending.has(msg.id)) {
     const { resolve, reject } = pending.get(msg.id);
     pending.delete(msg.id);
     if (msg.error) reject(msg.error.message || "rpc error"); else resolve(msg.result);
   } else if (msg.method === "ui/notifications/tool-result" && msg.params) {
     const sc = msg.params.structuredContent;
     if (sc) applyState(sc);
+  } else if (msg.id !== undefined && (msg.method === "ping" || msg.method === "ui/resource-teardown")) {
+    window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
   }
 });
+async function connect() {
+  try {
+    await postRpc("ui/initialize", {
+      protocolVersion: "2026-01-26",
+      appInfo: { name: "cathode-remote", version: "0.1.0" },
+      appCapabilities: {}
+    });
+  } catch (e) {
+    document.getElementById("conn").textContent = "offline";
+    document.getElementById("status").textContent = String(e);
+    return;
+  }
+  notify("ui/notifications/initialized", {});
+  const panel = document.querySelector(".panel");
+  new ResizeObserver(() => notify("ui/notifications/size-changed", {
+    width: document.documentElement.scrollWidth,
+    height: Math.ceil(panel.getBoundingClientRect().height + 24)
+  })).observe(panel);
+  refreshAll();
+}
+connect();
 </script>
 </body>
 </html>
@@ -163,6 +189,9 @@ priv fn inject_mcp_app_tool_meta(payload: str) -> str {
 test "mcp apps: remote HTML is self-contained and tool meta injects cleanly" {
     assert UI_REMOTE_HTML.contains("window.parent.postMessage")
     assert UI_REMOTE_HTML.contains("ui/notifications/tool-result")
+    assert UI_REMOTE_HTML.contains("postRpc(\"ui/initialize\"")
+    assert UI_REMOTE_HTML.contains("notify(\"ui/notifications/initialized\"")
+    assert UI_REMOTE_HTML.contains("ui/notifications/size-changed")
     assert UI_REMOTE_HTML.contains("tv.seek(")
     let sample = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"tv_state","description":"state"}]}}"#
     let enriched = inject_mcp_app_tool_meta(sample)
