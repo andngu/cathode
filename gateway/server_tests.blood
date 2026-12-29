@@ -40,6 +40,7 @@ priv layer ServerTestUnreachableTv: TvBackend {
     fn macro_save(_name: str, _code: str) -> bool { false }
     fn macro_list() -> Vec<str> { [] }
     fn device_list() -> Vec<str> { [] }
+    fn timers(_device: str) -> str { "[]" }
 }
 
 priv layer ServerTestBackend: TvBackend, ServerTestSpy needs { EvalGate } {
@@ -80,6 +81,7 @@ priv layer ServerTestBackend: TvBackend, ServerTestSpy needs { EvalGate } {
 
     fn macro_load(_name: str) -> Option<str> { .None }
     fn macro_save(_name: str, _code: str) -> bool { true }
+    fn timers(_device: str) -> str { "[]" }
     fn macro_list() -> Vec<str> { [] }
     fn device_list() -> Vec<str> {
         std.sync.Mutex.with<ServerTestBackendState, Vec<str>>(store) { st =>

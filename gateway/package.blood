@@ -10,5 +10,6 @@ Package {
         Dep { name: "atv", caps: [.Clock, .Stdio], allow_ffi: true }
         Dep { name: "image", source: .Blood }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
     ]
 }

@@ -328,6 +328,13 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
     if method == "playback" && a.is_empty() { return InspectionClient.playback(ms) }
     if method == "find_quote" { return dispatch_find_quote(a, ms) }
     if method == "history" { return TvMemory.history(a) }
+    if method == "timers" && a.is_empty() { return TvMemory.timers() }
+    if method == "set_timer" { return TvMemory.set_timer(a) }
+    if method == "skip_timer" || method == "cancel_timer" {
+        if a.len() != 1 { return bad }
+        let name = a[0].as_str() ?? return bad
+        return if method == "skip_timer" { TvMemory.skip_timer(name) } else { TvMemory.cancel_timer(name) }
+    }
     if method == "wait_for_change" {
         if a.len() > 2 { return bad }
         let cap = if a.len() >= 1 { a[0].as_u64() ?? return bad } else { 300u64 }

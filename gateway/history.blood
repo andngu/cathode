@@ -314,13 +314,25 @@ priv struct HistoryEntry {
     watched_ms: i64
 }
 
-/// The gateway's own memory for one TV, behind `tv.history()`.
+/// The gateway's own memory for one TV, behind `tv.history()` and the timer calls.
 priv shareable service TvMemory {
     fn history(args: Vec<std.json.Value>) -> str
+    fn timers() -> str
+    fn set_timer(args: Vec<std.json.Value>) -> str
+    fn skip_timer(name: str) -> str
+    fn cancel_timer(name: str) -> str
 }
 
-priv layer TvMemoryLive(store: std.sync.Shared<std.sync.Mutex<Store>>, device: str): TvMemory
-    needs { std.sys.Fs, std.sys.Clock } {
+priv layer TvMemoryLive(
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+    book: std.sync.Shared<std.sync.Mutex<TimerBook>>,
+    device: str,
+): TvMemory needs { std.sys.Fs, std.sys.Clock } {
+    fn timers() -> str { list_timers(book, device) }
+    fn set_timer(args: Vec<std.json.Value>) -> str { set_timer(book, device, args) }
+    fn skip_timer(name: str) -> str { skip_timer(book, device, name) }
+    fn cancel_timer(name: str) -> str { cancel_timer(book, device, name) }
+
     fn history(args: Vec<std.json.Value>) -> str {
         let query = parse_history_query(args) ?? return failure("invalid_arguments")
         let found = std.sync.Shared.with_mutex(store) { s => try find_plays(s, device, query) }
@@ -343,4 +355,8 @@ priv layer TvMemoryLive(store: std.sync.Shared<std.sync.Mutex<Store>>, device: s
 
 priv layer TvMemoryNull: TvMemory {
     fn history(_args: Vec<std.json.Value>) -> str { failure("history_unavailable") }
+    fn timers() -> str { failure("timers_unavailable") }
+    fn set_timer(_args: Vec<std.json.Value>) -> str { failure("timers_unavailable") }
+    fn skip_timer(_name: str) -> str { failure("timers_unavailable") }
+    fn cancel_timer(_name: str) -> str { failure("timers_unavailable") }
 }

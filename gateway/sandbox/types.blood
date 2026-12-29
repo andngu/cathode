@@ -105,7 +105,7 @@ pub layer TvCallback.FromFn(cb: fn(str, str) -> str): TvCallback {
 }
 
 /// Exact allowlist of `tv.*` methods exposed inside the sandbox.
-pub const TV_METHODS: [str; 21] = [
+pub const TV_METHODS: [str; 25] = [
     "state",
     "wake",
     "launch",
@@ -121,6 +121,10 @@ pub const TV_METHODS: [str; 21] = [
     "seek",
     "find_quote",
     "history",
+    "timers",
+    "set_timer",
+    "skip_timer",
+    "cancel_timer",
     "wait_for_app",
     "wait_for_text",
     "wait_for_any_text",
