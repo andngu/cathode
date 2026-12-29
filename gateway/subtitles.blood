@@ -6,6 +6,8 @@
 namespace cathode
 
 priv const MAX_SRT_BYTES: u64 = 2_097_152u64
+// Rejects corrupt timestamps, which would otherwise overflow when converted to milliseconds.
+priv const MAX_SRT_HOURS: u64 = 1_000u64
 priv const DEFAULT_MAX_QUOTE_MATCHES: u64 = 5u64
 priv const MAX_QUOTE_MATCHES: u64 = 20u64
 priv const OPENSUBTITLES_BASE_URL: str = "https://api.opensubtitles.com/api/v1"
@@ -188,7 +190,7 @@ priv fn parse_srt_timestamp_ms(raw: str) -> Option<u64> {
     let .Some(mm) = parse_ascii_u64(mm_str) else { return .None }
     let .Some(ss) = parse_ascii_u64(ss_str) else { return .None }
     let .Some(ms_raw) = parse_ascii_u64(ms_str) else { return .None }
-    if mm >= 60u64 || ss >= 60u64 { return .None }
+    if hh >= MAX_SRT_HOURS || mm >= 60u64 || ss >= 60u64 { return .None }
 
     let ms: u64 = if ms_str.len() == 1u64 {
         ms_raw * 100u64
@@ -878,6 +880,14 @@ test "parse_srt parses commas, dots, crlf, bom, multiline, and strips html tags"
     assert cues[3].start_ms == 132_100u64
     assert cues[3].end_ms == 135_000u64
     assert cues[3].text == "bay doors, HAL."
+}
+
+test "parse_srt skips cues with out-of-range hours and keeps the rest" {
+    let cues = parse_srt("1\n999999999999999999:00:00,000 --> 999999999999999999:00:01,000\nbad\n\n2\n00:00:01,000 --> 00:00:02,000\ngood\n")
+    assert cues.len() == 1u64
+    assert cues[0].text == "good"
+    assert parse_srt_timestamp_ms("999:59:59,999") is .Some(ms) && ms == 3_599_999_999u64
+    assert parse_srt_timestamp_ms("1000:00:00,000") is .None
 }
 
 test "clean_media_title strips extensions, replaces separators, and truncates tags and years" {
