@@ -991,11 +991,13 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, devices: Vec<s
     defer std.sync.Shared.release_mutex(move sub_bus)
     let task_reg = std.sync.Shared.new_mutex(TaskRegistryState {})
     defer std.sync.Shared.release_mutex(move task_reg)
+    let task_queue = std.sync.Channel.new<TaskJob>(MAX_QUEUED_TASKS)
+    defer std.sync.Channel.release(move task_queue)
 
     provide {
         SubtitleLookupLive(sub_dir, sub_key),
         SubscriptionBusLive(sub_bus),
-        TaskStoreLive(task_reg),
+        TaskStoreLive(task_reg, task_queue),
         LiveTvBackend(macro_dir, last_nodes, devices),
         EvalGateLive,
         GatewayExchange(cfg),
@@ -1006,6 +1008,7 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, devices: Vec<s
     } {
         scope {
             let workers = fork { pool.run() }
+            let task_runner = fork { run_task_jobs(task_queue) }
             defer pool.close()
             let status: u8 = provide { http.WorkerLane.FromPool(pool) } {
                 try {
@@ -1024,6 +1027,8 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, devices: Vec<s
             }
             pool.close()
             workers.join_ok()
+            std.sync.Channel.close(task_queue)
+            task_runner.cancel()
             status
         }
     }

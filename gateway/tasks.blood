@@ -1,11 +1,21 @@
 /// MCP Tasks Extension (`io.modelcontextprotocol/tasks`, 2026-07-28).
 ///
-/// Supports asynchronous execution for `tools/call` requests carrying `params.task` (or
-/// `params._meta["io.modelcontextprotocol/task"]`), plus `tasks/get` (returning both status
-/// and inline final result when completed) and cooperative `tasks/cancel`.
+/// `tools/call` requests carrying `params.task` are queued and answered at once. One runner
+/// (`run_task_jobs`) executes them in order. `tasks/get` returns the status, plus the inline
+/// result when finished. `tasks/cancel` drops a queued task or stops a running one: its worker
+/// process is killed and no further TV commands are sent.
 namespace cathode
 
 priv const MAX_STORED_TASKS: u64 = 32u64
+// Below MAX_STORED_TASKS, so an entry is never evicted while its job is queued or running.
+priv const MAX_QUEUED_TASKS: u64 = 16u64
+priv const TASK_CANCEL_POLL_MS: i64 = 20
+
+priv struct TaskJob {
+    task_id: str
+    tool_name: str
+    args_raw: str
+}
 
 priv struct TaskEntry {
     task_id: str
@@ -24,38 +34,69 @@ priv struct TaskRegistryState {
 
 priv shareable service TaskStore {
     fn create(status_message: str) -> str
+    fn submit(tool_name: str, args_raw: str) -> Option<str>
     fn finish(task_id: str, ok: bool, result_text: str, structured_json: str)
     fn cancel(task_id: str) -> bool
     fn get_entry(task_id: str) -> Option<TaskEntry>
 }
 
+priv fn create_task_entry(
+    state: std.sync.Shared<std.sync.Mutex<TaskRegistryState>>,
+    status_message: str,
+) -> str {
+    std.sync.Shared.with_mutex(state) { mut reg =>
+        let seq = reg.next_seq
+        reg.next_seq += 1u64
+        let id = "cathode-task-$seq"
+        if reg.entries.len() >= MAX_STORED_TASKS {
+            let kept: Vec<TaskEntry> = []
+            for i in 1u64..reg.entries.len() {
+                kept.push(reg.entries[i].clone())
+            }
+            reg.entries = move kept
+        }
+        reg.entries.push(TaskEntry {
+            task_id: id.clone(),
+            status: "working",
+            status_message: status_message.clone(),
+            result_text: "",
+            structured_json: "",
+            is_error: false,
+            cancelled: false,
+        })
+        id
+    }
+}
+
+/// Removes an entry whose job was never queued.
+priv fn discard_task_entry(state: std.sync.Shared<std.sync.Mutex<TaskRegistryState>>, task_id: str) {
+    std.sync.Shared.with_mutex(state) { mut reg =>
+        let kept: Vec<TaskEntry> = []
+        for entry in reg.entries {
+            if entry.task_id != task_id { kept.push(entry.clone()) }
+        }
+        reg.entries = move kept
+    }
+}
+
 priv layer TaskStoreLive(
     state: std.sync.Shared<std.sync.Mutex<TaskRegistryState>>,
+    queue: std.sync.Channel<TaskJob>,
 ): TaskStore {
-    fn create(status_message: str) -> str {
-        std.sync.Shared.with_mutex(state) { mut reg =>
-            let seq = reg.next_seq
-            reg.next_seq += 1u64
-            let id = "cathode-task-$seq"
-            if reg.entries.len() >= MAX_STORED_TASKS {
-                let kept: Vec<TaskEntry> = []
-                for i in 1u64..reg.entries.len() {
-                    kept.push(reg.entries[i].clone())
-                }
-                reg.entries = move kept
+    /// Queues a job for the runner, or returns `.None` when the queue is full or closed.
+    fn submit(tool_name: str, args_raw: str) -> Option<str> {
+        let task_id = create_task_entry(state, "Running $tool_name...")
+        let job = TaskJob { task_id: task_id.clone(), tool_name: tool_name.clone(), args_raw: args_raw.clone() }
+        match queue.try_send(move job) {
+            .Ok(_) => .Some(task_id),
+            .Err(_) => {
+                discard_task_entry(state, task_id)
+                .None
             }
-            reg.entries.push(TaskEntry {
-                task_id: id.clone(),
-                status: "working",
-                status_message: status_message.clone(),
-                result_text: "",
-                structured_json: "",
-                is_error: false,
-                cancelled: false,
-            })
-            id
         }
     }
+
+    fn create(status_message: str) -> str { create_task_entry(state, status_message) }
 
     fn finish(task_id: str, ok: bool, result_text: str, structured_json: str) {
         std.sync.Shared.with_mutex(state) { mut reg =>
@@ -105,6 +146,7 @@ priv layer TaskStoreLive(
 
 priv layer TaskStoreNull: TaskStore {
     fn create(_status_message: str) -> str { "cathode-task-0" }
+    fn submit(_tool_name: str, _args_raw: str) -> Option<str> { .None }
     fn finish(_task_id: str, _ok: bool, _result_text: str, _structured_json: str) {}
     fn cancel(_task_id: str) -> bool { false }
     fn get_entry(_task_id: str) -> Option<TaskEntry> { .None }
@@ -127,8 +169,7 @@ priv fn format_task_get_result(entry: TaskEntry) -> str {
 
 /// Handles `tasks/get`, `tasks/cancel`, and task-augmented `tools/call` (`params.task`).
 /// Returns `.None` if `body` is a normal non-task MCP request.
-priv fn maybe_handle_tasks_rpc(body: [u8]) -> Option<http.Response>
-    needs { TaskStore, TvBackend, EvalGate, SubscriptionBus } {
+priv fn maybe_handle_tasks_rpc(body: [u8]) -> Option<http.Response> needs { TaskStore } {
     let text = (try std.bytes.to_str(body)).ok() ?? return .None
     let doc = match try std.json.Doc.parse_with(text, gateway_strict_json_options()) {
         .Ok(d) => d,
@@ -201,12 +242,45 @@ priv fn maybe_handle_tasks_rpc(body: [u8]) -> Option<http.Response>
         .Some(a) => (try std.bytes.to_str(a.raw_bytes())).ok() ?? "{}",
         .None => "{}",
     }
-    let task_id = TaskStore.create("Running $tool_name...")
-    let tool_res = match tool_name {
-        "tv_state" => handle_tv_state(args_raw),
-        "tv_eval" => handle_tv_eval(args_raw),
-        "tv_screenshot" => handle_tv_screenshot(args_raw),
-        _ => mcp.Tool.Result.error("unknown tool: $tool_name"),
+    let .Some(task_id) = TaskStore.submit(tool_name, args_raw) else {
+        let err = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32000,\"message\":\"too many queued tasks\"}}"
+        return .Some(gateway_json_response(200u16, move err))
+    }
+    let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"resultType\":\"working\",\"taskId\":${std.json.encode(task_id)},\"status\":\"working\",\"pollIntervalMs\":250,\"ttlMs\":300000}}"
+    .Some(gateway_json_response(200u16, move reply))
+}
+
+priv fn is_task_cancelled(task_id: str) -> bool needs { TaskStore } {
+    TaskStore.get_entry(task_id) is .Some(entry) && entry.cancelled
+}
+
+/// Returns once `task_id` is cancelled by the client, or when the enclosing scope is cancelled.
+priv fn wait_task_cancelled(task_id: str) needs { TaskStore, std.tasks.Tasks } {
+    while !is_task_cancelled(task_id) {
+        std.tasks.sleep(std.time.millis(TASK_CANCEL_POLL_MS)) ?? return
+    }
+}
+
+/// Runs queued jobs in order until the queue is closed.
+priv fn run_task_jobs(queue: std.sync.Channel<TaskJob>)
+    needs { TaskStore, TvBackend, EvalGate, SubscriptionBus, std.tasks.Tasks } {
+    loop {
+        let job = queue.recv() ?? return
+        if is_task_cancelled(job.task_id) { continue }
+        // Whichever arm ends first cancels the other, so a client cancel stops the running job.
+        race {
+            run_task_job(job),
+            wait_task_cancelled(job.task_id),
+        }
+    }
+}
+
+priv fn run_task_job(job: TaskJob) needs { TaskStore, TvBackend, EvalGate, SubscriptionBus } {
+    let tool_res = match job.tool_name {
+        "tv_state" => handle_tv_state(job.args_raw),
+        "tv_eval" => handle_tv_eval(job.args_raw),
+        "tv_screenshot" => handle_tv_screenshot(job.args_raw),
+        _ => mcp.Tool.Result.error("unknown tool: ${job.tool_name}"),
     }
     let res_text = if !tool_res.content.is_empty() {
         match tool_res.content[0] {
@@ -221,16 +295,15 @@ priv fn maybe_handle_tasks_rpc(body: [u8]) -> Option<http.Response>
         .Some(obj) => obj.as_str().to_owned(),
         .None => "",
     }
-    TaskStore.finish(task_id, !tool_res.is_error(), res_text, sc_json)
-
-    let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"resultType\":\"working\",\"taskId\":${std.json.encode(task_id)},\"status\":\"working\",\"pollIntervalMs\":250,\"ttlMs\":300000}}"
-    .Some(gateway_json_response(200u16, move reply))
+    TaskStore.finish(job.task_id, !tool_res.is_error(), res_text, sc_json)
 }
 
 test "tasks: lifecycle create, get, finish, and cancel" {
     let st = std.sync.Shared.new_mutex(TaskRegistryState {})
     defer std.sync.Shared.release_mutex(move st)
-    provide { TaskStoreLive(st) } {
+    let queue = std.sync.Channel.new<TaskJob>(1u64)
+    defer std.sync.Channel.release(move queue)
+    provide { TaskStoreLive(st, queue) } {
         let tid = TaskStore.create("Running tv_eval...")
         assert tid == "cathode-task-1"
         let working = TaskStore.get_entry(tid)

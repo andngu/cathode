@@ -15,6 +15,9 @@ priv struct EvalPayload {
     args: str
 }
 
+// How soon a running script notices that its task was cancelled.
+priv const WORKER_READ_SLICE_NS: u64 = 50_000_000
+
 priv fn read_line(limit: u64) -> str needs { std.sys.Stdio } {
     let data = std.bytes.Bytes.new()
     while data.len() <= limit {
@@ -48,7 +51,15 @@ priv fn supervise_eval(
     loop {
         let data = std.bytes.Bytes.new()
         while data.len() == 0 || data.byte(data.len() - 1) != '\n' {
-            if proc.read_some(mut data)? == 0 || data.len() > 2_000_000 {
+            if std.tasks.scope_cancelled() { return failure("cancelled") }
+            let n = proc.read_within(mut data, WORKER_READ_SLICE_NS) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => {
+                    if remaining(nav.deadline) == 0 { return failure("timeout") }
+                    continue
+                }
+                err => fail err
+            }
+            if n == 0 || data.len() > 2_000_000 {
                 return failure("worker_failed")
             }
         }
@@ -84,6 +95,10 @@ priv fn run_eval(
             proc.abort()
             return failure(if err.kind is .TimedOut { "timeout" } else { "worker_failed" })
         }
+    }
+    if std.tasks.scope_cancelled() {
+        proc.abort()
+        return failure("cancelled")
     }
     let out = proc.close() catch {
         std.sys.IoError { kind: .TimedOut, .. } => return failure("timeout")

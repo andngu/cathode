@@ -2488,3 +2488,79 @@ def test_native_startup_fails_closed_and_preserves_client_identity(tmp_path: Pat
     peer.write_bytes(b"short")
     peer.chmod(0o600)
     assert b"cathode pair" in rejected()
+
+
+def _pair_and_start(tmp_path: Path, tv: MockAndroidTV) -> _CathodeGateway:
+    directory = tmp_path / "certs"
+    result, _ = _run_cathode_pair(
+        cert_dir=directory, mock_tv=tv, tmp_home=tmp_path, pin_provider=lambda s: s.pin
+    )
+    assert result.returncode == 0, result.stderr
+    return _CathodeGateway(cert_dir=directory, mock_tv=tv, tmp_home=tmp_path)
+
+
+def _start_task(gw: _CathodeGateway, code: str) -> str:
+    started = time.monotonic()
+    reply = gw.rpc("tools/call", {"name": "tv_eval", "arguments": {"code": code}, "task": {}})
+    assert time.monotonic() - started < 1.0, "a task must be answered before its script ends"
+    assert reply["status"] == "working"
+    return reply["taskId"]
+
+
+def _wait_task(gw: _CathodeGateway, task_id: str, timeout: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        entry = gw.rpc("tasks/get", {"taskId": task_id})
+        if entry["status"] != "working":
+            return entry
+        time.sleep(0.02)
+    raise TimeoutError(f"{task_id} is still working")
+
+
+def test_background_task_replies_first_and_returns_its_result(tmp_path: Path) -> None:
+    with MockAndroidTV() as tv, _pair_and_start(tmp_path, tv) as gw:
+        first = _start_task(gw, "tv.sleep(1500) return 1")
+        second = _start_task(gw, "return 2")
+        assert gw.rpc("tasks/get", {"taskId": first})["status"] == "working"
+        for task_id, value in ((first, 1), (second, 2)):
+            entry = _wait_task(gw, task_id)
+            assert entry["status"] == "completed"
+            assert entry["result"]["structuredContent"]["result"] == value
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'tv.sleep(5000) tv.keys({"HOME"})',
+        'tv.keys({"UP", "HOME"}, 5000)',
+        "while true do tv.sleep(10) end",
+        'tv.wait_for_app("never.opens", 9000) tv.keys({"HOME"})',
+    ],
+)
+def test_cancelling_a_task_stops_its_script(tmp_path: Path, code: str) -> None:
+    with MockAndroidTV() as tv, _pair_and_start(tmp_path, tv) as gw:
+        session = tv.wait_for_api_ready(min_session_index=0)
+        gw.wait_state(lambda s: s["connected"])
+        running = _start_task(gw, code)
+        queued = _start_task(gw, 'tv.keys({"HOME"})')
+        time.sleep(0.3)
+        for task_id in (queued, running):
+            gw.rpc("tasks/cancel", {"taskId": task_id})
+            assert gw.rpc("tasks/get", {"taskId": task_id})["status"] == "cancelled"
+
+        # The evaluation slot is free again long before the script would have ended.
+        assert _wait_task(gw, _start_task(gw, "return 7"), timeout=1.0)["status"] == "completed"
+        assert not any(
+            m.HasField("remote_key_inject") and m.remote_key_inject.key_code == RemoteKeyCode.KEYCODE_HOME
+            for m in session.received_messages
+        )
+
+
+def test_shutdown_stops_a_running_task(tmp_path: Path) -> None:
+    with MockAndroidTV() as tv, _pair_and_start(tmp_path, tv) as gw:
+        _start_task(gw, "tv.sleep(9000)")
+        time.sleep(0.2)
+        started = time.monotonic()
+        gw.proc.terminate()
+        assert gw.proc.wait(timeout=5) == 0
+        assert time.monotonic() - started < 3

@@ -42,7 +42,7 @@ priv fn issue(session: std.sync.Shared<std.sync.Mutex<atv.Link>>, commands: Vec<
     for i in 0..commands.len() {
         if i > 0 && delay > 0 {
             if remaining(deadline) <= delay { return failure("timeout") }
-            std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+            if !pause_ms(delay) { return failure("cancelled") }
         }
         if !atv.send(session, epoch, commands[i], deadline) {
             return failure(if remaining(deadline) <= 1 { "timeout" } else { "remote_unavailable" })
