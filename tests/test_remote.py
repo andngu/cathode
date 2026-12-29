@@ -2902,3 +2902,81 @@ def test_demo_doctor_distinguishes_sleep_from_missing_access(tmp_path: Path, sce
     else:
         assert report["power"] and not report["media_access"]
         assert "playback" not in report and "notification" in report["media_hint"]
+
+
+@pytest.mark.parametrize("events", ["push", "missed", "offline"])
+async def test_navigation_readiness(tmp_path: Path, events: str) -> None:
+    """Verify authoritative reads across event delivery, event loss and polling."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    stream = web.WebSocketResponse()
+    listening = asyncio.Event()
+    reads = []
+    ready_at = 0.0
+
+    async def bridge(request):
+        nonlocal ready_at
+        if request.path == "/events":
+            if events == "offline":
+                listening.set()
+                raise web.HTTPNotFound()
+            await stream.prepare(request)
+            listening.set()
+            await stream.receive()
+            return stream
+        if request.path != "/tree":
+            raise web.HTTPNotFound()
+        reads.append(request.query.get("focus"))
+        # The first read misses. An event is only a hint to re-read.
+        if len(reads) == 1:
+            if events == "push":
+                await stream.send_json({"type": "TYPE_VIEW_FOCUSED"})
+            ready_at = time.monotonic()
+            return web.json_response([])
+        return web.json_response([dict(
+            id="new", label="Search", role="textbox", visible=True,
+            focused=True, focusable=True, clickable=True, bounds=[1, 2, 10, 30],
+        )])
+
+    app = web.Application()
+    app.router.add_route("*", "/{route}", bridge)
+    directory = tmp_path / "certs"
+    async with TestServer(app) as server, asyncio.timeout(20):
+        with MockAndroidTV() as tv:
+            paired, _ = _run_cathode_pair(
+                cert_dir=directory, mock_tv=tv, tmp_home=tmp_path, pin_provider=lambda s: s.pin,
+            )
+            assert paired.returncode == 0
+            with _CathodeGateway(
+                cert_dir=directory, mock_tv=tv, tmp_home=tmp_path,
+                CATHODE_INSPECTION_TOKEN=secrets.token_hex(32),
+                CATHODE_INSPECTION_URL=str(server.make_url("/")), CATHODE_HISTORY="off",
+            ) as gw:
+                session = tv.wait_for_api_ready()
+                await asyncio.wait_for(listening.wait(), 3)
+                gw.wait_state(lambda s: s.get("power") is True)
+                for name, expr in [
+                    ("focus", 'tv.wait_for_focus("Search").label'),
+                    ("text", 'tv.wait_for_text("Search",500)[1].label'),
+                    ("any", 'tv.wait_for_any_text({"Search","Other"},500).matched'),
+                ]:
+                    reads.clear()
+                    result = await asyncio.to_thread(gw.tv_eval, "return " + expr)
+                    elapsed = (time.monotonic() - ready_at) * 1000
+                    assert result["result"] == "Search"
+                    assert reads == (["true", None] if name == "focus" else [None, None])
+                    # Allow scheduler headroom on shared runners, but catch the old
+                    # one-second missed-event wait. Functional checks above verify the fallback.
+                    assert elapsed < 250, (events, name, elapsed)
+                    print(f"{events} {name} readiness {elapsed:.1f} ms")
+                task = asyncio.create_task(asyncio.to_thread(
+                    gw.tv_eval, 'return tv.wait_for_app("demo.player",500).active_app'
+                ))
+                await asyncio.sleep(0.030)
+                start = time.monotonic()
+                tv.send_ime_key_inject(session, app_package="demo.player", counter=3, field_counter=3)
+                assert (await task)["result"] == "demo.player"
+                elapsed = (time.monotonic() - start) * 1000
+                assert elapsed < 250, (events, elapsed)
+                print(f"{events} app readiness {elapsed:.1f} ms")

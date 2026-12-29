@@ -331,7 +331,7 @@ test "dangerous stdlibs and internal bootstrap globals are absent" {
             "__cathode_tv_state", "__cathode_tv_launch", "__cathode_tv_keys",
             "__cathode_tv_text", "__cathode_tv_sleep", "__cathode_tv_snapshot",
             "__cathode_tv_click", "__cathode_tv_focus", "__cathode_tv_wait_for_app",
-            "__cathode_tv_wait_for_text",
+            "__cathode_tv_wait_for_text", "__cathode_tv_wait_for_focus",
         }
         for _, name in ipairs(forbidden) do
             if _G[name] ~= nil then

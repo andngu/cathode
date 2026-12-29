@@ -17,7 +17,7 @@ object AccessibilityTreeExtractor {
     private const val DESCENDANT_LABEL_DEPTH = 4
     private const val DESCENDANT_LABEL_MAX_SNIPPETS = 4
 
-    fun extract(root: AccessibilityNodeInfo?, registry: NodeRegistry): List<TreeNodeDto> {
+    fun extract(root: AccessibilityNodeInfo?, registry: NodeRegistry, focusOnly: Boolean = false): List<TreeNodeDto> {
         if (root == null) {
             registry.invalidate()
             return emptyList()
@@ -32,6 +32,7 @@ object AccessibilityTreeExtractor {
                 depth = 0,
                 visited = visited,
                 collected = collected,
+                focusOnly = focusOnly,
             )
         } catch (_: Exception) {
             // If traversal fails mid-way, keep any valid nodes collected so far.
@@ -45,6 +46,7 @@ object AccessibilityTreeExtractor {
         depth: Int,
         visited: MutableSet<Int>,
         collected: MutableList<PendingSnapshotNode>,
+        focusOnly: Boolean = false,
     ) {
         if (depth > MAX_DEPTH || collected.size >= MAX_NODES || visited.size >= MAX_NODES * 4) {
             AndroidAccessibilityNodeHandle.safeRecycle(node)
@@ -58,7 +60,9 @@ object AccessibilityTreeExtractor {
             return
         }
 
-        val childCount = try {
+        var label = extractOwnLabel(node)
+        val needsChildLabel = !node.isPassword && label.isEmpty() && (node.isClickable || node.isFocusable)
+        val childCount = if (focusOnly && !needsChildLabel) 0 else try {
             node.childCount.coerceIn(0, MAX_NODES)
         } catch (_: Exception) {
             0
@@ -81,8 +85,7 @@ object AccessibilityTreeExtractor {
         val focused = node.isFocused
         val visible = node.isVisibleToUser
 
-        var label = extractOwnLabel(node)
-        if (!node.isPassword && label.isEmpty() && (clickable || focusable)) {
+        if (needsChildLabel) {
             // On Google TV Leanback/Compose cards, titles are frequently on child TextViews
             // inside a clickable/focusable container.
             label = extractDescendantLabel(children, DESCENDANT_LABEL_DEPTH)
@@ -128,6 +131,10 @@ object AccessibilityTreeExtractor {
         }
 
         for (child in children) {
+            if (focusOnly) {
+                AndroidAccessibilityNodeHandle.safeRecycle(child)
+                continue
+            }
             traverse(
                 node = child,
                 depth = depth + 1,

@@ -34,6 +34,7 @@ priv layer RemoteHttp: RemoteClient needs { http.Client } {
 }
 
 priv layer InspectionHttp: InspectionClient needs { http.Client } {
+    fn get_focus(ms: u64) -> str { test_exchange("/tree", "", ms, "inspection_unavailable") }
     fn get_tree(ms: u64) -> str { test_exchange("/tree", "", ms, "inspection_unavailable") }
     fn perform_action(id: str, action: str, ms: u64) -> str {
         test_exchange("/action", "{\"id\":${std.json.encode(id)},\"action\":${std.json.encode(action)}}", ms, "inspection_unavailable")
@@ -314,5 +315,26 @@ test "launch stops before dispatch when remote readiness is unknown" {
         http.ClientStubCtrl.on_get("/state", 200, r#"{"connected":true,"power":null}"#)
         assert dispatch(mut nav, "launch", r#"["com.example.app"]"#) == failure("wake_unconfirmed")
         for req in http.ClientStubCtrl.requests() { assert req.url.ends_with("/state") }
+    }
+}
+
+test "focus waits accept a legacy full tree, expire refs, and reject ambiguous or inexact matches" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
+        http.ClientStubCtrl.on_get("/tree", 200, DIRECT_TEST_TREE)
+        let nav = Navigation { deadline: 6_000_000_000 }
+        let _ = dispatch(mut nav, "snapshot", "[]")
+        let result = dispatch(mut nav, "wait_for_focus", r#"["Search","input"]"#)
+        assert field(result, "ref").as_str() == .Some("@e4")
+        assert !result.contains("YouTube")
+        assert dispatch(mut nav, "click", r#"["@e2"]"#) == failure("stale_ref")
+        assert dispatch(mut nav, "wait_for_focus", r#"["Search",false]"#) == failure("invalid_focus_target")
+        assert dispatch(mut nav, "wait_for_focus", r#"["Search","button"]"#) == failure("focus_unconfirmed")
+        assert dispatch(mut nav, "wait_for_focus", r#"["Sea"]"#) == failure("focus_unconfirmed")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/tree", 200, r#"[
+          {"id":"a","label":"Search","role":"input","visible":true,"focused":true,"clickable":true,"focusable":true,"bounds":[1,2,3,4]},
+          {"id":"b","label":"Back","role":"button","visible":true,"focused":true,"clickable":true,"focusable":true,"bounds":[5,6,7,8]}
+        ]"#)
+        assert dispatch(mut nav, "wait_for_focus", r#"["Search"]"#) == failure("focus_ambiguous")
     }
 }

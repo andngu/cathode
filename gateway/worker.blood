@@ -117,7 +117,7 @@ priv fn run_eval(
         }
         let screen_field = ""
         if err_str == "timeout" || err_str == "stale_ref" {
-            if nav.nodes.is_empty() {
+            if nav.focus_only || nav.nodes.is_empty() {
                 let _ = refresh(mut nav, 500u64)
             }
             if !nav.nodes.is_empty() {
@@ -134,10 +134,10 @@ priv fn run_eval(
         if left > 50u64 {
             let _ = refresh(mut nav, std.num.min(left, 2_000u64))
         }
-        let diff_str = format_diff(prev_before, nav.nodes)
+        let diff_str = if nav.focus_only { "(screen unavailable)" } else { format_diff(prev_before, nav.nodes) }
         diff_field = ",\"diff\":${std.json.encode(diff_str)}"
     }
-    if !nav.nodes.is_empty() {
+    if !nav.focus_only && !nav.nodes.is_empty() {
         let latest = nav.nodes.clone()
         std.sync.Shared.with_mutex(last_nodes) { mut saved => saved = latest.clone() }
     }

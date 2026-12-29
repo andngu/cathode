@@ -9,6 +9,7 @@ priv shareable service RemoteClient {
 }
 
 priv shareable service InspectionClient {
+    fn get_focus(ms: u64) -> str
     fn get_tree(ms: u64) -> str
     fn perform_action(id: str, action: str, ms: u64) -> str
     fn set_progress(id: str, value: f64, ms: u64) -> str

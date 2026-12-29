@@ -31,6 +31,10 @@ cathode eval [--device <name>] --save-as <name> --args '{"query":"Severance"}' '
 cathode screenshot [--device <name>] [--max-width 1280] [-o /tmp/tv.jpg]
 ```
 
+## Fast navigation
+
+When the next tile is known, use one eval such as `tv.keys({"RIGHT"})` followed immediately by `return tv.wait_for_focus("Stremio").label`. The focus check waits for an exact match and returns a fresh node. It expires earlier refs. Skip extra sleeps, change waits and full snapshots between those two calls. If focus is uncertain, inspect the screen before sending more input.
+
 ## Verify the outcome
 
 Run `return tv.doctor()` in tv_eval or `cathode doctor` from the CLI. It reads power, Bridge access, focus and media status and refreshes refs. Connected means paired and linked, even while asleep. Cached app and power have no freshness timestamp. On `wake_unconfirmed` stop and check the TV. Never toggle POWER on ambiguous evidence.

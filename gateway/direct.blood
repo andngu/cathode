@@ -154,6 +154,10 @@ priv fn direct_exchange(config: DirectConfig, path: str, body: str, ms: u64) -> 
 priv layer DirectInspection(config: DirectConfig, events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>): InspectionClient needs { http.Client, std.sys.Clock } {
     let resolved: DirectConfig = direct_normalize_config(config)
 
+    fn get_focus(ms: u64) -> str {
+        // Older Bridges ignore the query and return a full tree.
+        direct_exchange(resolved, "/tree?focus=true", "", ms)
+    }
     fn get_tree(ms: u64) -> str {
         direct_exchange(resolved, "/tree", "", ms)
     }

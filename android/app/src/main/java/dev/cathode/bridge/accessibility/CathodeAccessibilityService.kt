@@ -124,18 +124,30 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         super.onDestroy()
     }
 
-    override suspend fun getTree(): List<TreeNodeDto> {
+    override suspend fun getTree(focusOnly: Boolean): List<TreeNodeDto> {
         if (!::accessibilityDispatcher.isInitialized) return emptyList()
         return withTimeoutOrNull(TREE_TIMEOUT_MS) {
             withContext(accessibilityDispatcher) {
-                val root = obtainBestActiveRoot()
+                // FOCUS_INPUT asks Android for the current keyboard target. Never infer focus
+                // from a queued event or a previously retained accessibility handle.
+                val root = if (focusOnly) {
+                    try {
+                        findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    } catch (_: IllegalStateException) {
+                        null
+                    }
+                } else {
+                    obtainBestActiveRoot()
+                }
                 // Keep provisioning controls and revealed tokens out of remote snapshots.
-                if (root?.packageName?.toString() == packageName) {
+                if (root?.packageName?.toString() == packageName ||
+                    (focusOnly && root != null && (!root.isFocused || !root.isVisibleToUser))
+                ) {
                     AndroidAccessibilityNodeHandle.safeRecycle(root)
                     nodeRegistry.invalidate()
                     emptyList()
                 } else {
-                    AccessibilityTreeExtractor.extract(root, nodeRegistry)
+                    AccessibilityTreeExtractor.extract(root, nodeRegistry, focusOnly)
                 }
             }
         } ?: emptyList()

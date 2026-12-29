@@ -57,6 +57,10 @@ Returns a flat JSON array of accessibility nodes from the current active window 
 ]
 ```
 
+### `GET /tree?focus=true`
+
+Read only Android’s current input focus. This returns the same array format with at most one visible node, or an empty array if focus is unavailable. Like a full tree read, it replaces the node registry and expires prior IDs. The Bridge excludes its own provisioning UI. Older versions ignore the query, so clients must still filter for a unique focused node.
+
 ### `POST /action`
 
 Request body (max 4 KB):

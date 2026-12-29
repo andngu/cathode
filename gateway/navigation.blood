@@ -30,6 +30,7 @@ priv struct Node {
 // Each evaluation owns one ref table. Replacing the tree never reuses a number.
 priv struct Navigation {
     deadline: u64
+    focus_only: bool = false
     serial: u64 = 0
     ids: Vec<str> = []
     nodes: Vec<Node> = []
@@ -145,12 +146,20 @@ priv fn keep(node: NativeNode) -> bool {
 }
 
 priv fn refresh(mut nav: Navigation, ms: u64) -> str needs { InspectionClient } {
-    if !nav.nodes.is_empty() {
+    let err = read_nodes(mut nav, ms, false)
+    if !err.is_empty() { return err }
+    std.json.encode(nav.nodes)
+}
+
+// Keep partial focus reads out of screen diffs. Every read still expires all prior refs.
+priv fn read_nodes(mut nav: Navigation, ms: u64, focus_only: bool) -> str needs { InspectionClient } {
+    if !nav.focus_only && !nav.nodes.is_empty() {
         nav.prev_nodes = nav.nodes.clone()
     }
     nav.nodes.clear()
     nav.ids.clear()
-    let raw = InspectionClient.get_tree(ms)
+    nav.focus_only = focus_only
+    let raw = if focus_only { InspectionClient.get_focus(ms) } else { InspectionClient.get_tree(ms) }
     let nodes = std.json.decode<Vec<NativeNode>>(raw) ?? return failure("inspection_unavailable")
     for node in nodes {
         if keep(node) {
@@ -164,7 +173,39 @@ priv fn refresh(mut nav: Navigation, ms: u64) -> str needs { InspectionClient } 
             })
         }
     }
-    std.json.encode(nav.nodes)
+    ""
+}
+
+priv fn wait_for_focus(mut nav: Navigation, label: str, role: str) -> str needs { InspectionClient, std.sys.Clock } {
+    let end = std.num.min(nav.deadline, std.sys.Clock.now() + 2_000_000_000u64)
+    // Some custom accessibility providers only expose focus through their tree.
+    // Also check the whole window before returning an editable target for typing.
+    let narrow = role != "textbox"
+    while remaining(end) > 0 {
+        let error = read_nodes(mut nav, remaining(end), narrow)
+        if !error.is_empty() { return error }
+        let found: Option<Node> = .None
+        for node in nav.nodes {
+            if node.focused {
+                if found is .Some(_) { return failure("focus_ambiguous") }
+                found = .Some(node.clone())
+            }
+        }
+        if found is .Some(node) && node.label == label && (role.is_empty() || node.role == role) {
+            if narrow && node.role == "textbox" {
+                narrow = false
+                continue
+            }
+            return std.json.encode(node)
+        }
+        if found is .None { narrow = false }
+        // Events are wakeups only. Re-read even on a lost event or an older Bridge.
+        let interval = std.num.min(remaining(end), 50u64)
+        if interval > 0 && !InspectionClient.subscribe_events(interval) {
+            let _ = pause_ms(interval)
+        }
+    }
+    failure("focus_unconfirmed")
 }
 
 priv fn field(raw: str, key: str) -> std.json.Value {
@@ -238,8 +279,8 @@ priv fn wait_until(mut nav: Navigation, app: bool, query: str, timeout_ms: u64) 
         }
         // The inspection client blocks until an event or the appropriate poll interval.
         // Avoid a tight loop when the wait endpoint itself is down.
-        if app || !InspectionClient.subscribe_events(std.num.min(remaining(end), 1000u64)) {
-            let pause = std.num.min(remaining(end), 100u64)
+        if app || !InspectionClient.subscribe_events(std.num.min(remaining(end), 75u64)) {
+            let pause = std.num.min(remaining(end), if app { 20u64 } else { 75u64 })
             std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
         }
     }
@@ -269,8 +310,8 @@ priv fn wait_until_any_text(mut nav: Navigation, queries: Vec<str>, timeout_ms: 
                 }
             }
         }
-        if !InspectionClient.subscribe_events(std.num.min(remaining(end), 1000u64)) {
-            let pause = std.num.min(remaining(end), 100u64)
+        if !InspectionClient.subscribe_events(std.num.min(remaining(end), 75u64)) {
+            let pause = std.num.min(remaining(end), 75u64)
             std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
         }
     }
@@ -338,6 +379,14 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
     if ms == 0 { return failure("timeout") }
     let bad = failure("invalid_arguments")
     let a = std.json.decode<Vec<std.json.Value>>(args) ?? return bad
+    if method == "wait_for_focus" {
+        let invalid = failure("invalid_focus_target")
+        if a.is_empty() || a.len() > 2 { return invalid }
+        let label = a[0].as_str() ?? return invalid
+        let role = if a.len() == 2 && !a[1].is_null() { a[1].as_str() ?? return invalid } else { "" }
+        if label.is_empty() || (a.len() == 2 && !a[1].is_null() && role.is_empty()) { return invalid }
+        return wait_for_focus(mut nav, label, role)
+    }
     if method == "state" && a.is_empty() { return RemoteClient.get_state(ms) }
     if method == "wake" && a.is_empty() { return ensure_awake(nav.deadline) }
     if method == "playback" && a.is_empty() { return InspectionClient.playback(ms) }

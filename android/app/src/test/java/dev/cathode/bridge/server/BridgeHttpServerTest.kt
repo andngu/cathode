@@ -79,7 +79,8 @@ class BridgeHttpServerTest {
         }
         var seekHandler: (Long) -> Boolean = { true }
 
-        override suspend fun getTree(): List<TreeNodeDto> = tree
+        override suspend fun getTree(focusOnly: Boolean): List<TreeNodeDto> =
+            if (focusOnly) tree.filter { it.focused } else tree
         override suspend fun performAction(id: String, action: NodeAction, value: Float?): Boolean = actionHandler(id, action, value)
         override suspend fun launchApp(target: String): Boolean = launchHandler(target)
         override suspend fun captureScreenshot(maxWidth: Int?): ScreenshotOutcome = screenshotHandler(maxWidth)
@@ -125,6 +126,20 @@ class BridgeHttpServerTest {
         } catch (_: Exception) {
             // Expected rejection before WS upgrade.
         }
+    }
+
+    @Test
+    fun focusQueryRequiresAuthorizationAndSelectsOnlyInputFocus() = testApplication {
+        val backend = FakeBackend()
+        val first = backend.tree.first()
+        backend.tree = listOf(first.copy(focused = false), first.copy(id = "target", focused = true))
+        application { configureBridgeModule(backend = backend, tokenProvider = { token }) }
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/tree?focus=true").status)
+        val response = client.get("/tree?focus=true") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+        }
+        val nodes = BridgeJson.instance.parseToJsonElement(response.bodyAsText()).jsonArray
+        assertEquals("target", nodes.single().jsonObject["id"]?.jsonPrimitive?.content)
     }
 
     @Test

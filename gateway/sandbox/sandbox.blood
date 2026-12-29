@@ -56,6 +56,7 @@ tv = {
     set_timer = __cathode_tv_set_timer,
     skip_timer = __cathode_tv_skip_timer,
     cancel_timer = __cathode_tv_cancel_timer,
+    wait_for_focus = __cathode_tv_wait_for_focus,
     wait_for_app = __cathode_tv_wait_for_app,
     wait_for_text = __cathode_tv_wait_for_text,
     wait_for_any_text = __cathode_tv_wait_for_any_text,
@@ -93,22 +94,6 @@ function tv.wait_for_playback(expected)
     end
     error("playback_unconfirmed")
 end
-function tv.wait_for_focus(label, role)
-    if type(label) ~= "string" or label == "" or
-       (role ~= nil and (type(role) ~= "string" or role == "")) then error("invalid_focus_target") end
-    for attempt=1,12 do
-        local found
-        for _,node in ipairs(tv.snapshot()) do
-            if node.focused then
-                if found then error("focus_ambiguous") end
-                found = node
-            end
-        end
-        if found and found.label == label and (not role or found.role == role) then return found end
-        if attempt < 12 then tv.sleep(150) end
-    end
-    error("focus_unconfirmed")
-end
 args = __cathode_args()
 __cathode_args = nil
 __cathode_tv_state = nil
@@ -130,6 +115,7 @@ __cathode_tv_timers = nil
 __cathode_tv_set_timer = nil
 __cathode_tv_skip_timer = nil
 __cathode_tv_cancel_timer = nil
+__cathode_tv_wait_for_focus = nil
 __cathode_tv_wait_for_app = nil
 __cathode_tv_wait_for_text = nil
 __cathode_tv_wait_for_any_text = nil

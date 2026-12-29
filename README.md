@@ -261,7 +261,7 @@ return {ok=false, reason="No clickable title"}
 | `tv.wake()` | Wake the TV if sleeping and wait until awake |
 | `tv.launch(target)` | Requires linked Remote and confirmed power. Verify foreground with `tv.wait_for_app`. Dispatch a package ID through the Bridge, or through Remote v2 if that fails. Deep links always use Remote v2. Support depends on the app and TV. |
 | `tv.keys({"HOME","RIGHT"}, 40)` | Send up to 500 keys, with a default 40 ms delay between keys |
-| `tv.wait_for_focus(label, role?)` | Return the freshly focused node matching exactly. Tries 12 snapshots 150 ms apart and stops on ambiguous focus. |
+| `tv.wait_for_focus(label, role?)` | Return the freshly focused node matching exactly. Waits up to two seconds within the eval deadline, expires previous refs, and stops on ambiguous focus. |
 | `tv.text(text, submit)` | Send IME text and optionally press Enter |
 | `tv.sleep(ms)` | Sleep within the remaining deadline |
 | `tv.wait_for_change(ms?, settle_ms?)` | Wait for a Bridge UI event and settle window before returning whether UI changed |
@@ -301,6 +301,14 @@ Refs expire on the next snapshot or when the script ends. Refresh after navigati
 
 Each evaluation runs the [capability-free Blood Lua package](gateway/sandbox/README.md) in a fresh worker of the gateway executable. The parent clears the worker environment, passes code and host replies over private pipes and enforces the process deadline. It owns the persistent connection, TV credentials and per-evaluation ref table. Random SipHash keys, VM memory and step limits, and bounded logs and host calls apply in addition. Timing out does not undo actions already sent.
 
-The native gateway subscribes to Bridge accessibility events over WebSocket. Text waits refresh after an event or at least once per second, falling back to 100 ms polling while disconnected. App waits read cached state.
+For a known destination, send a key and check the exact focused label in the same eval. For example, when Stremio is one tile to the right, run:
 
-The automated suite checks protocol and control behavior against simulated TVs. Launcher and app fidelity, HDMI-CEC, latency targets, and RAM during 4K playback remain unmeasured.
+```sh
+cathode eval 'tv.keys({"RIGHT"}); return tv.wait_for_focus("Stremio").label'
+```
+
+The gateway checks focus immediately through `GET /tree?focus=true`. Update both the gateway and Bridge to avoid walking the entire screen. Older Bridges ignore the query and return the full tree. If Android reports no focused node, the gateway retries with the full tree. It checks textboxes against the entire tree before returning them for typing. Focus reads invalidate earlier refs and leave the last full screen available for diffs.
+
+Bridge WebSocket events trigger fresh reads. The maximum delay between a missed read and the next request is 50 ms for focus and 75 ms for text, even if an event is lost. App waits check local Remote state every 20 ms. These intervals exclude the time the TV takes to answer.
+
+The automated suite checks protocol and control behavior against simulated TVs. Actual latency depends on the device, app and network. The suite does not measure HDMI-CEC or RAM during 4K playback.

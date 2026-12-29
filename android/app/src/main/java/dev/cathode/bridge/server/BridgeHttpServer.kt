@@ -51,7 +51,7 @@ import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
 
 interface BridgeBackend {
-    suspend fun getTree(): List<TreeNodeDto>
+    suspend fun getTree(focusOnly: Boolean): List<TreeNodeDto>
     suspend fun performAction(id: String, action: NodeAction, value: Float? = null): Boolean
     suspend fun launchApp(target: String): Boolean
     suspend fun captureScreenshot(maxWidth: Int?): ScreenshotOutcome
@@ -102,7 +102,7 @@ fun Application.configureBridgeModule(
 
     routing {
         get("/tree") {
-            val tree = backend.getTree()
+            val tree = backend.getTree(focusOnly = call.request.queryParameters["focus"] == "true")
             call.respond(HttpStatusCode.OK, tree)
         }
 
