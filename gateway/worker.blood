@@ -44,7 +44,7 @@ priv fn supervise_eval(
     args_json: str,
     mut nav: Navigation,
 ) -> str
-    needs { std.sys.Process, std.sys.Clock, RemoteClient, InspectionClient, SubtitleLookup }
+    needs { std.sys.Process, std.sys.Clock, RemoteClient, InspectionClient, SubtitleLookup, TvMemory }
     fails { std.sys.IoError } {
     let payload = std.json.encode(EvalPayload { code: code.clone(), args: args_json.clone() })
     proc.write_all("$payload\n")?
@@ -78,7 +78,7 @@ priv fn run_eval(
     include_diff: bool,
     last_nodes: std.sync.Shared<std.sync.Mutex<Vec<Node>>>,
 ) -> str
-    needs { std.sys.Process, std.sys.Clock, RemoteClient, InspectionClient, SubtitleLookup } {
+    needs { std.sys.Process, std.sys.Clock, RemoteClient, InspectionClient, SubtitleLookup, TvMemory } {
     if timeout_ms == 0 || timeout_ms > 20_000 || code.is_empty() || code.len() > 65_536 {
         return failure("invalid_arguments")
     }

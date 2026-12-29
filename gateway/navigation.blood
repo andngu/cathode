@@ -318,7 +318,7 @@ priv fn ensure_awake(deadline: u64) -> str needs { RemoteClient, std.sys.Clock }
 }
 
 priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
-    needs { InspectionClient, RemoteClient, SubtitleLookup, std.sys.Clock } {
+    needs { InspectionClient, RemoteClient, SubtitleLookup, TvMemory, std.sys.Clock } {
     let ms = remaining(nav.deadline)
     if ms == 0 { return failure("timeout") }
     let bad = failure("invalid_arguments")
@@ -327,6 +327,7 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
     if method == "wake" && a.is_empty() { return ensure_awake(nav.deadline) }
     if method == "playback" && a.is_empty() { return InspectionClient.playback(ms) }
     if method == "find_quote" { return dispatch_find_quote(a, ms) }
+    if method == "history" { return TvMemory.history(a) }
     if method == "wait_for_change" {
         if a.len() > 2 { return bad }
         let cap = if a.len() >= 1 { a[0].as_u64() ?? return bad } else { 300u64 }

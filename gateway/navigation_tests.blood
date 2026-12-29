@@ -56,7 +56,7 @@ priv const FIXTURE: str = r#"[
 ]"#
 
 test "a refresh drops stale refs and hides native IDs while retaining focus" {
-    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
         http.ClientStubCtrl.on_get("/tree", 200, FIXTURE)
         let nav = Navigation { deadline: 1_000_000_000 }
         let result = dispatch(mut nav, "wait_for_text", r#"["Severance"]"#)
@@ -71,7 +71,7 @@ test "a refresh drops stale refs and hides native IDs while retaining focus" {
 }
 
 test "deadline and inputs are checked before dispatch" {
-    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
         let nav = Navigation { deadline: 100_000_000 }
         assert dispatch(mut nav, "keys", r#"[["A","B"],100]"#) == failure("timeout")
         assert dispatch(mut nav, "sleep", "[100]") == failure("timeout")
@@ -85,7 +85,7 @@ test "launch prefers direct bridge for package IDs and falls back to remote" {
     let events = std.sync.Shared.new_mutex(BridgeEvents {})
     defer std.sync.Shared.release_mutex(move events)
     let cfg = DirectConfig { url: "http://100.64.0.42:8765", token: "valid-token-1234567890" }
-    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), DirectInspection(cfg, events), RemoteHttp, SubtitleLookupNull } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), DirectInspection(cfg, events), RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
         http.ClientStubCtrl.on_post("/launch", 200, r#"{"ok":true}"#)
         let nav = Navigation { deadline: 1_000_000_000 }
         assert dispatch(mut nav, "launch", r#"["com.stremio.one"]"#) == r#"{"ok":true}"#
@@ -100,7 +100,7 @@ test "launch prefers direct bridge for package IDs and falls back to remote" {
         assert recorded2[3].url == "http://127.0.0.1:8788/launch"
     }
     // Unconfigured Bridge falls back to RemoteClient for bare package IDs.
-    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), DirectInspection(DirectConfig {}, events), RemoteHttp, SubtitleLookupNull } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), DirectInspection(DirectConfig {}, events), RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
         http.ClientStubCtrl.on_post("/launch", 200, r#"{"ok":true}"#)
         let nav = Navigation { deadline: 1_000_000_000 }
         assert dispatch(mut nav, "launch", r#"["com.stremio.one"]"#) == r#"{"ok":true}"#
@@ -111,7 +111,7 @@ test "launch prefers direct bridge for package IDs and falls back to remote" {
 }
 
 test "wait_for_text retries transient inspection_unavailable until timeout" {
-    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull } {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
         http.ClientStubCtrl.on_get("/tree", 503, r#"{"error":"inspection_unavailable"}"#)
         let nav = Navigation { deadline: 250_000_000 }
         assert dispatch(mut nav, "wait_for_text", r#"["Severance", 250]"#) == failure("inspection_unavailable")
@@ -123,7 +123,7 @@ test "compact snapshot, diff, and wait_for_change work cleanly" {
     let events = std.sync.Shared.new_mutex(BridgeEvents { online: true, pending: true, stop: false })
     defer std.sync.Shared.release_mutex(move events)
     let cfg = DirectConfig { url: "http://100.64.0.42:8765", token: "valid-token-1234567890" }
-    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), DirectInspection(cfg, events), RemoteHttp, SubtitleLookupNull } {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), DirectInspection(cfg, events), RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
         http.ClientStubCtrl.on_get("/tree", 200, FIXTURE)
         let nav = Navigation { deadline: 1_000_000_000 }
         assert dispatch(mut nav, "wait_for_change", "[200]") == "true"
@@ -150,7 +150,7 @@ test "playback and seek route through DirectInspection and fail unsupported on I
     let events = std.sync.Shared.new_mutex(BridgeEvents {})
     defer std.sync.Shared.release_mutex(move events)
     let cfg = DirectConfig { url: "http://100.64.0.42:8765", token: "valid-token-1234567890" }
-    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), DirectInspection(cfg, events), RemoteHttp, SubtitleLookupNull } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), DirectInspection(cfg, events), RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
         http.ClientStubCtrl.on_get("/playback", 200, r#"{"playing":true,"positionMs":12000,"durationMs":60000}"#)
         http.ClientStubCtrl.on_post("/seek", 200, r#"{"ok":true}"#)
         let nav = Navigation { deadline: 1_000_000_000 }
@@ -167,7 +167,7 @@ test "playback and seek route through DirectInspection and fail unsupported on I
         assert recorded[1].url == "http://100.64.0.42:8765/seek"
         assert recorded[1].body == http.ClientBody.Json { data: r#"{"positionMs":45000}"# }
     }
-    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
         let nav = Navigation { deadline: 1_000_000_000 }
         assert dispatch(mut nav, "playback", "[]") == failure("action_unsupported")
         assert dispatch(mut nav, "seek", "[1000]") == failure("action_unsupported")
@@ -175,7 +175,7 @@ test "playback and seek route through DirectInspection and fail unsupported on I
 }
 
 test "wait_for_any_text matches first hit with fresh refs and validates inputs" {
-    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull } {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
         http.ClientStubCtrl.on_get("/tree", 200, FIXTURE)
         let nav = Navigation { deadline: 1_000_000_000 }
         let res = dispatch(mut nav, "wait_for_any_text", r#"[["Nonexistent","Severance"], 500]"#)
@@ -191,7 +191,7 @@ test "wait_for_any_text matches first hit with fresh refs and validates inputs" 
         assert dispatch(mut nav, "wait_for_any_text", r#"[["1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17"]]"#) == failure("invalid_arguments")
     }
     // Retries transient inspection_unavailable until timeout.
-    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull } {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
         http.ClientStubCtrl.on_get("/tree", 503, r#"{"error":"inspection_unavailable"}"#)
         let nav = Navigation { deadline: 250_000_000 }
         assert dispatch(mut nav, "wait_for_any_text", r#"[["Severance","Search"], 250]"#) == failure("inspection_unavailable")
@@ -245,7 +245,7 @@ test "wake powers on sleeping TV and dismisses dreamx screensaver" {
     // Sleeping TV (power=false) -> sends WAKEUP and waits until power=true.
     let st_sleep = std.sync.Shared.new_mutex(WakeMockState { power: false, active_app: "com.google.android.tvlauncher" })
     defer std.sync.Shared.release_mutex(move st_sleep)
-    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, WakeMockRemote(st_sleep), SubtitleLookupNull } {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, WakeMockRemote(st_sleep), SubtitleLookupNull, TvMemoryNull } {
         let nav = Navigation { deadline: 5_000_000_000 }
         let res = dispatch(mut nav, "wake", "[]")
         assert field(res, "power").as_bool() == .Some(true)
@@ -259,7 +259,7 @@ test "wake powers on sleeping TV and dismisses dreamx screensaver" {
     // DreamX screensaver -> sends BACK + HOME and waits until dreamx dismissed.
     let st_dream = std.sync.Shared.new_mutex(WakeMockState { power: true, active_app: DREAMX_PKG })
     defer std.sync.Shared.release_mutex(move st_dream)
-    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, WakeMockRemote(st_dream), SubtitleLookupNull } {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, WakeMockRemote(st_dream), SubtitleLookupNull, TvMemoryNull } {
         let nav = Navigation { deadline: 5_000_000_000 }
         let res = dispatch(mut nav, "wake", "[]")
         assert field(res, "active_app").as_str() == .Some("com.google.android.tvlauncher")
@@ -274,7 +274,7 @@ test "wake powers on sleeping TV and dismisses dreamx screensaver" {
 test "launch auto-wakes from dreamx screensaver before launching app" {
     let st = std.sync.Shared.new_mutex(WakeMockState { power: true, active_app: DREAMX_PKG })
     defer std.sync.Shared.release_mutex(move st)
-    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, WakeMockRemote(st), SubtitleLookupNull } {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, WakeMockRemote(st), SubtitleLookupNull, TvMemoryNull } {
         let nav = Navigation { deadline: 5_000_000_000 }
         let res = dispatch(mut nav, "launch", r#"["com.stremio.one"]"#)
         assert res == r#"{"ok":true}"#

@@ -338,6 +338,7 @@ test "DirectInspection: end-to-end snapshot, focus, click, fallback, and wait_fo
         DirectInspection(cfg, events),
         DirectTestRemote,
         SubtitleLookupNull,
+        TvMemoryNull,
     } {
         http.ClientStubCtrl.on_get("/tree", 200u16, DIRECT_TEST_TREE)
         http.ClientStubCtrl.on_post("/action", 200u16, r#"{"ok":true}"#)

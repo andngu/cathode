@@ -157,6 +157,24 @@ Pass `{title="...", year=2022}` as a second argument to search another title. Su
 - **Local `.srt` files**: checked first, and work offline. Put them in `~/.cache/cathode/subtitles` with the title in the file name.
 - **Optional OpenSubtitles lookup**: set `CATHODE_OPENSUBTITLES_KEY` in the gateway environment to fetch and cache subtitles automatically when no local `.srt` file matches.
 
+## Watch history (`tv.history`)
+
+While the Bridge is connected, the gateway records what plays on each TV, so an agent can resume it later. `tv.history()` returns the newest entries first:
+
+```lua
+return tv.history({from="2026-12-27", to="2026-12-27"})
+```
+
+Each entry has `title`, `package`, `started_at`, `ended_at`, `position_ms`, `duration_ms` and `watched_ms`. All options can be left out:
+
+- `title`: part of a title, in any case
+- `from`, `to`: local dates, or RFC 3339 times
+- `limit`: 20 by default, 100 at most
+
+Anything played for less than 30 seconds is left out. Some apps report the series title for every episode. Episodes of different lengths still get their own entries.
+
+The history stays on this computer, in `~/.local/share/cathode/history.db`. Set `CATHODE_HISTORY=off` to stop recording, and delete the file to forget everything.
+
 ## Three tools
 
 All three take an optional `device`.
@@ -198,6 +216,7 @@ return {ok=false, reason="No clickable title"}
 | `tv.playback()` | Return the active media session: `available`, `state`, `playing`, `positionMs`, `durationMs`, `title` and `packageName` |
 | `tv.seek(ms)` | Seek the active media session to `ms` milliseconds |
 | `tv.find_quote(query, opts?)` | Search subtitles for a quote and return `{title, matches}` |
+| `tv.history(opts?)` | List what was [watched on this TV](#watch-history-tvhistory), newest first |
 | `tv.wait_for_app(package, ms)` | Return state when the active app matches |
 | `tv.wait_for_text(substring, ms)` | Return the pruned tree when a label contains the literal substring |
 | `tv.wait_for_any_text(list, ms?)` | Return `{matched, nodes}` when a label contains any literal substring in `list` |
@@ -211,6 +230,7 @@ Refs expire on the next snapshot or when the script ends. Refresh after navigati
 | Variable | Purpose |
 | --- | --- |
 | `CATHODE_DEVICES_FILE` | Path of `devices.json` (default `~/.config/cathode/devices.json`) |
+| `CATHODE_HISTORY` | Set to `off` to stop recording what is watched |
 | `CATHODE_MACRO_DIR` | Where macros are saved (default `~/.config/cathode/macros`) |
 | `CATHODE_SUBTITLES_DIR` | Where `.srt` files are read and cached (default `~/.cache/cathode/subtitles`) |
 | `CATHODE_OPENSUBTITLES_KEY` | Enables OpenSubtitles downloads |

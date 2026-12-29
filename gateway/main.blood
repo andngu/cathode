@@ -159,9 +159,18 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 }
                 devices.push(move tv)
             }
+            let history_path = resolve_history_path()
+            try { prepare_history_dir(history_path)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("cathode: can't create the folder for $history_path. Nothing will be remembered.")
+                    history_path = ""
+                }
+            }
+            let store = std.sync.Shared.new_mutex(Store { path: history_path })
+            defer std.sync.Shared.release_mutex(move store)
             scope {
-                let bg = fork { run_devices(devices) }
-                let status = serve(gateway, signals, devices, fleet_device_names(fleet))
+                let bg = fork { run_devices(devices, store) }
+                let status = serve(gateway, signals, devices, fleet_device_names(fleet), store)
                 stop_devices(devices)
                 bg.join_ok()
                 status

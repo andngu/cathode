@@ -1,0 +1,153 @@
+namespace cathode
+
+// 2026-12-27T20:00:00Z.
+priv const EVENING_MS: i64 = 1_798_401_600_000
+
+priv fn sample_at(title: str, position_ms: i64, duration_ms: i64, playing: bool = true) -> Option<PlaySample> {
+    .Some(PlaySample { package: "com.example.tv", title: title.clone(), playing, position_ms, duration_ms })
+}
+
+/// Feeds the recorder one reading every 10 s for `seconds`, and returns the time of the next one.
+priv fn watch_for(
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+    mut current: Option<Play>,
+    title: str,
+    duration_ms: i64,
+    from_ms: i64,
+    seconds: i64,
+) -> i64 needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..seconds / 10 {
+        track_play(store, "den", mut current, sample_at(title, i * 10_000 + 5_000, duration_ms), from_ms + i * 10_000)
+    }
+    from_ms + seconds * 1_000
+}
+
+priv fn history_of(store: std.sync.Shared<std.sync.Mutex<Store>>, device: str, opts: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let args = std.json.decode<Vec<std.json.Value>>(opts) ?? []
+    provide { TvMemoryLive(store, device) } { TvMemory.history(args) }
+}
+
+priv fn count_plays(store: std.sync.Shared<std.sync.Mutex<Store>>, opts: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let found = std.json.decode<Vec<HistoryEntry>>(history_of(store, "den", opts)) ?? []
+    found.len()
+}
+
+test "history: reads the Bridge's media session" {
+    let raw = r#"{"available":true,"state":"playing","playing":true,"positionMs":1557564,"durationMs":3084334,"title":" East of Eden ","packageName":"com.nuvio.tv"}"#
+    let sample = parse_play_sample(raw).get()?
+    assert sample.title == "East of Eden"
+    assert sample.package == "com.nuvio.tv"
+    assert sample.playing && sample.position_ms == 1_557_564 && sample.duration_ms == 3_084_334
+    assert parse_play_sample(r#"{"available":true,"state":"idle","playing":false}"#) is .None
+    assert parse_play_sample(r#"{"available":true,"state":"playing","playing":true,"packageName":"a.b"}"#) is .None
+    assert parse_play_sample(failure("timeout")) is .None
+}
+
+test "history: keeps episodes apart, joins a break and leaves out previews" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cathode-history")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = std.path.join(dir.path(), "history.db")
+        let store = std.sync.Shared.new_mutex(Store { path })
+        defer std.sync.Shared.release_mutex(move store)
+        let current: Option<Play> = .None
+        assert history_of(store, "den", "[]") == "[]"
+
+        // A 20 s preview is not worth remembering.
+        let now = watch_for(store, mut current, "Preview", 90_000, EVENING_MS, 20)
+        // Both episodes carry the series title.
+        now = watch_for(store, mut current, "Example Show", 3_000_000, now, 600)
+        let second = now
+        now = watch_for(store, mut current, "Example Show", 2_800_000, now, 300)
+        // Ten minutes away, and the gateway lost its state meanwhile.
+        track_play(store, "den", mut current, .None, now)
+        now = watch_for(store, mut current, "Example Show", 2_800_000, now + 600_000, 120)
+        track_play(store, "den", mut current, .None, now)
+
+        let all = std.json.decode<Vec<HistoryEntry>>(history_of(store, "den", "[]"))?
+        assert all.len() == 2
+        assert all[0].duration_ms == 2_800_000
+        assert all[0].position_ms == 115_000
+        assert all[0].watched_ms == 290_000 + 110_000
+        assert parse_when(all[0].started_at, false) == .Some(second)
+        assert all[1].duration_ms == 3_000_000
+        assert history_of(store, "bedroom", "[]") == "[]"
+    }
+}
+
+test "history: a paused video keeps its place without counting as watched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cathode-history")?
+        defer std.r#test.TempDir.close(move dir)?
+        let store = std.sync.Shared.new_mutex(Store { path: std.path.join(dir.path(), "history.db") })
+        defer std.sync.Shared.release_mutex(move store)
+        let current: Option<Play> = .None
+        let now = watch_for(store, mut current, "Film", 6_000_000, EVENING_MS, 60)
+        for i in 0i64..30 {
+            track_play(store, "den", mut current, sample_at("Film", 58_000, 6_000_000, false), now + i * 10_000)
+        }
+        track_play(store, "den", mut current, .None, now + 300_000)
+        let all = std.json.decode<Vec<HistoryEntry>>(history_of(store, "den", "[]"))?
+        assert all.len() == 1
+        assert all[0].position_ms == 58_000
+        assert all[0].watched_ms == 50_000
+        assert parse_when(all[0].ended_at, false) == .Some(now)
+    }
+}
+
+test "history: filters by title, day and count, and rejects unknown options" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cathode-history")?
+        defer std.r#test.TempDir.close(move dir)?
+        let store = std.sync.Shared.new_mutex(Store { path: std.path.join(dir.path(), "history.db") })
+        defer std.sync.Shared.release_mutex(move store)
+        let current: Option<Play> = .None
+        for (title, day) in [("100% Wolf", 0i64), ("Severance", 1i64), ("Severance", 2i64)] {
+            let _ = watch_for(store, mut current, title, 3_000_000, EVENING_MS + day * 86_400_000, 60)
+            track_play(store, "den", mut current, .None, EVENING_MS + day * 86_400_000 + 60_000)
+        }
+        assert count_plays(store, r#"[{"title":"SEVER"}]"#) == 2
+        assert count_plays(store, r#"[{"title":"%"}]"#) == 1
+        assert count_plays(store, r#"[{"limit":1}]"#) == 1
+        assert count_plays(store, "[[]]") == 3
+        assert count_plays(store, r#"[{"from":"2026-12-28T00:00:00Z","to":"2026-12-28T23:59:59Z"}]"#) == 1
+        for bad in [r#"[{"limit":0}]"#, r#"[{"from":"sunday"}]"#, r#"[{"name":"x"}]"#, "[1]"] {
+            assert history_of(store, "den", bad) == failure("invalid_arguments")
+        }
+    }
+}
+
+priv layer PacificClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        // Clocks go forward at 2026-03-08T10:00:00Z.
+        if t.ns < 1_772_964_000_000_000_000 { -28_800 } else { -25_200 }
+    }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "history: dates are local days, also when the clocks change" {
+    provide { PacificClock } {
+        let start = parse_when("2026-03-08", false).get()?
+        let end = parse_when("2026-03-08", true).get()?
+        assert local_time_text(start) == "2026-03-08T00:00:00-08:00"
+        assert local_time_text(end) == "2026-03-08T23:59:59-07:00"
+        assert end - start == 23 * 3_600_000 - 1
+        assert parse_when("yesterday", false) is .None
+    }
+}
+
+test "history: off means nothing is stored" {
+    provide { FleetTestEnv([("CATHODE_HISTORY", "off"), ("HOME", "/home/u")]) } {
+        assert resolve_history_path() == ""
+    }
+    provide { FleetTestEnv([("HOME", "/home/u")]) } {
+        assert resolve_history_path() == "/home/u/.local/share/cathode/history.db"
+    }
+    provide { std.sys.Host } {
+        let store = std.sync.Shared.new_mutex(Store { path: "" })
+        defer std.sync.Shared.release_mutex(move store)
+        assert history_of(store, "den", "[]") == failure("history_unavailable")
+    }
+}

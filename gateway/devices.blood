@@ -46,21 +46,21 @@ priv fn device_index(devices: Vec<TvDevice>, name: str) -> Option<u64> {
     .None
 }
 
-/// Keeps every paired TV connected until `stop_devices`.
-priv fn run_devices(devices: Vec<TvDevice>)
+/// Keeps every paired TV connected, and records what plays on it, until `stop_devices`.
+priv fn run_devices(devices: Vec<TvDevice>, store: std.sync.Shared<std.sync.Mutex<Store>>)
     needs {
-        std.tasks.Tasks, atv.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll,
-        std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, atv.Tls, http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net,
+        std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots,
     } {
     let n = devices.len()
     if n == 0u64 { return }
-    let _ = std.tasks.for_n_bounded<bool>(n * 2u64, n * 2u64) { i =>
-        let k = i / 2u64
+    let _ = std.tasks.for_n_bounded<bool>(n * 3u64, n * 3u64) { i =>
+        let k = i / 3u64
         if devices[k].paired {
-            if i % 2u64 == 0u64 {
-                atv.supervise(devices[k].session, devices[k].remote)
-            } else {
-                watch_events(devices[k].events, devices[k].direct)
+            match i % 3u64 {
+                0u64 => atv.supervise(devices[k].session, devices[k].remote),
+                1u64 => watch_events(devices[k].events, devices[k].direct),
+                _ => record_plays(devices[k], store),
             }
         }
         true
