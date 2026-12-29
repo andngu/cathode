@@ -405,7 +405,20 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             open_world_hint: .Some(false),
         })
 
-    mcp.Catalog.new(tools: [state_tool, eval_tool, shot_tool])?
+    let skill_main_res = mcp.Resource {
+        uri: SKILL_URI_MAIN.clone(),
+        name: "Cathode Agent Skill",
+        mime_type: .Some("text/markdown"),
+    }
+    let skill_macros_res = mcp.Resource {
+        uri: SKILL_URI_MACROS.clone(),
+        name: "Saved TV Macros",
+        mime_type: .Some("text/markdown"),
+    }
+    mcp.Catalog.new(
+        tools: [state_tool, eval_tool, shot_tool],
+        resources: .Static([skill_main_res, skill_macros_res]),
+    )?
 }
 
 priv fn new_gateway_mcp_session(max_body_bytes: u64) -> mcp.Session fails { mcp.Error } {
@@ -789,6 +802,9 @@ priv fn handle_mcp_post(
     if body.len() > max_body_bytes {
         return gateway_json_error_response(413u16, "request body exceeds maximum size")
     }
+    if maybe_handle_skills_rpc(body) is .Some(skills_resp) {
+        return skills_resp
+    }
     let session = match try new_gateway_mcp_session(max_body_bytes) {
         .Ok(s) => move s,
         .Err(err) => return gateway_json_error_response(500u16, "mcp init error: ${err.message}"),
@@ -804,6 +820,19 @@ priv fn handle_mcp_post(
             let result = dispatch_mcp_tool(call)
             let _ = session.reply_tool(call.id, move result)
         }
+        .Some(.ReadResource(req)) => {
+            let macros = TvBackend.macro_list()
+            match skill_resource_content(req.uri, macros) {
+                .Some(text) => {
+                    let _ = session.reply_resource_contents(req.id, [
+                        .Text { uri: req.uri, mime_type: .Some("text/markdown"), text },
+                    ])
+                }
+                .None => {
+                    let _ = session.reply_error(req.id, mcp.resource_not_found(req.uri))
+                }
+            }
+        }
         _ => (),
     }
     let out = session.take_outbound()
@@ -811,6 +840,9 @@ priv fn handle_mcp_post(
         return http.Response.empty(202u16)
     }
     let payload: str = (try std.bytes.to_str(out[0].bytes.view_of())).ok() ?? ""
+    if payload.contains("\"capabilities\":{") {
+        payload = inject_skills_capability(payload)
+    }
     gateway_json_response(200u16, move payload)
 }
 

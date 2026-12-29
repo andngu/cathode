@@ -727,3 +727,58 @@ test "multi-tv: device argument validation and conditional devices list in tv_st
         assert std.json.Doc.parse(multi_unknown.body_text()?)?.root().get("result").get()?.get("content").get()?.at(0u64).get()?.get("text").get()?.as_str() == .Some("unknown_device")
     }
 }
+
+test "skills over MCP (SEP-2640): capabilities, skills/list, skills/get, and resources/read" {
+    let cfg = server_test_config()
+    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+        let srv = http.TestServer.new(gateway_http_config())?
+
+        // 1. initialize advertises resources and io.modelcontextprotocol/skills extension.
+        let init_resp = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#),
+        )
+        assert init_resp.status == 200u16
+        let init_body = init_resp.body_text()?
+        assert init_body.contains("\"io.modelcontextprotocol/skills\":{\"directoryRead\":false}")
+        assert init_body.contains("\"resources\":{}")
+
+        // 2. skills/list returns cathode skill with SHA-256 manifest.
+        let list_resp = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":2,"method":"skills/list","params":{}}"#),
+        )
+        assert list_resp.status == 200u16
+        let list_doc = std.json.Doc.parse(list_resp.body_text()?)?
+        let skills = list_doc.root().get("result").get()?.get("skills").get()?
+        assert skills.len() == 1u64
+        let sk = skills.at(0u64).get()?
+        assert sk.get("uri").get()?.as_str() == .Some("skill://cathode/SKILL.md")
+        let manifest_digest = sk.get("resources").get()?.at(0u64).get()?.get("digest").get()?.as_str() ?? ""
+        assert manifest_digest.starts_with("sha256:")
+
+        // 3. skills/get returns matching entry, and -32002 for unknown URI.
+        let get_ok = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":3,"method":"skills/get","params":{"uri":"skill://cathode/SKILL.md"}}"#),
+        )
+        assert get_ok.status == 200u16
+        assert std.json.Doc.parse(get_ok.body_text()?)?.root().get("result").get()?.get("skill").get()?.get("uri").get()?.as_str() == .Some("skill://cathode/SKILL.md")
+
+        let get_miss = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":4,"method":"skills/get","params":{"uri":"skill://missing/SKILL.md"}}"#),
+        )
+        assert std.json.Doc.parse(get_miss.body_text()?)?.root().get("error").get()?.get("code").get()?.as_i64() == .Some(-32002)
+
+        // 4. resources/read returns SKILL.md whose SHA-256 matches the manifest digest.
+        let read_resp = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"skill://cathode/SKILL.md"}}"#),
+        )
+        assert read_resp.status == 200u16
+        let read_text = std.json.Doc.parse(read_resp.body_text()?)?.root().get("result").get()?.get("contents").get()?.at(0u64).get()?.get("text").get()?.as_str() ?? ""
+        assert skill_sha256_digest(read_text) == manifest_digest
+
+        let read_macros = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"skill://cathode/references/macros.md"}}"#),
+        )
+        assert read_macros.status == 200u16
+        assert read_macros.body_text()?.contains("Saved Local Macros")
+    }
+}
