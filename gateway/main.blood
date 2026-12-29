@@ -111,7 +111,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         provide {
             std.tasks.PoolTasks,
             http.DnsLookup,
-            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            // Keeps connections to each Bridge open between requests. Its 30 s idle limit is below
+            // the Bridge's 45 s, so the gateway closes an idle connection first.
+            http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
             atv.Tls
         } {
             let fleet_default = fleet_default_device(fleet)
