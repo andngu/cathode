@@ -1,11 +1,11 @@
 ---
 name: cathode
-description: Control Android TV via the cathode CLI (Skills over MCP, zero upfront MCP schema overhead) or MCP server. Inspect UI trees, run sandboxed Lua scripts, replay local macros, jump to exact quotes/scenes, and hand off playback across multiple TVs.
+description: Control Android TV with the cathode CLI, or with the same operations over MCP. Inspect UI trees, run sandboxed Lua scripts, replay local macros, jump to exact quotes/scenes, and hand off playback across multiple TVs.
 ---
 
 # Cathode Android TV Control
 
-Use the `cathode` CLI directly from shell commands to control Android TV with **zero upfront MCP tool-schema overhead**. If your environment exposes Cathode over MCP instead, the same operations map 1:1 to `tv_state`, `tv_eval`, and `tv_screenshot`.
+If the `tv_state`, `tv_eval` and `tv_screenshot` MCP tools are available, use them: they do the same jobs as the commands below. Otherwise run the `cathode` CLI from a shell.
 
 ## Quick CLI Reference
 
@@ -28,7 +28,7 @@ cathode eval [--device <name>] --diff 'tv.keys({"RIGHT"})'
 cathode eval [--device <name>] --save-as <name> --args '{"query":"Severance"}' '<lua>'
 
 # 6. Capture a screenshot (protected DRM video surfaces may appear black)
-cathode screenshot [--device <name>] [--max-width 1280] [--out /tmp/tv.png]
+cathode screenshot [--device <name>] [--max-width 1280] [-o /tmp/tv.jpg]
 ```
 
 ## Golden Workflow
@@ -46,9 +46,9 @@ cathode screenshot [--device <name>] [--max-width 1280] [--out /tmp/tv.png]
    Resolve a line of dialogue from the local `.srt` subtitle cache (or OpenSubtitles when `CATHODE_OPENSUBTITLES_KEY` is set) and jump straight to the matching timestamp:
    ```sh
    cathode eval '
-     local hit = tv.find_quote("waffle party")
-     if not hit or not hit.startMs then return {ok=false, reason="quote not found"} end
-     tv.seek(hit.startMs)
+     local hit = tv.find_quote("waffle party").matches[1]
+     if not hit then return {ok=false, reason="quote not found"} end
+     tv.seek(hit.start_ms)
      return hit
    '
    ```
@@ -84,8 +84,8 @@ PLAYBACK=$(cathode eval --device living-room '
   return p
 ')
 
-# 2. Extract package + positionMs (e.g. via jq) and resume on the target TV
-PKG=$(echo "$PLAYBACK" | jq -r '.result.package')
+# 2. Extract packageName + positionMs (e.g. via jq) and resume on the target TV
+PKG=$(echo "$PLAYBACK" | jq -r '.result.packageName')
 POS=$(echo "$PLAYBACK" | jq -r '.result.positionMs')
 
 cathode eval --device bedroom --args "{\"pkg\":\"$PKG\",\"pos\":$POS}" '
@@ -106,19 +106,19 @@ cathode eval --device bedroom --args "{\"pkg\":\"$PKG\",\"pos\":$POS}" '
 | --- | --- |
 | `tv.state()` | Cached power, app, volume, mute, connection state |
 | `tv.wake()` | Wake TV if sleeping and wait until awake |
-| `tv.launch(target)` | Launch package ID or deep link via Remote v2 |
+| `tv.launch(target)` | Launch a package ID or deep link |
 | `tv.keys(list, delay_ms?)` | Send up to 500 Android keycodes (default 40 ms delay) |
 | `tv.text(str, submit?)` | Send IME text and optionally press Enter |
-| `tv.playback()` | Active media session (`package`, `title`, `state`, `positionMs`, `durationMs`) |
+| `tv.playback()` | Active media session (`available`, `state`, `playing`, `positionMs`, `durationMs`, `title`, `packageName`) |
 | `tv.seek(ms)` | Seek active media session to `ms` milliseconds |
-| `tv.find_quote(query)` | Search local `.srt` cache / OpenSubtitles for a quote timestamp |
+| `tv.find_quote(query, opts?)` | Search subtitles and return `{title, matches}`. Each match has `start_ms`, `end_ms`, `text` and `score` |
 | `tv.snapshot({compact=true})` | Compact line-per-node summary of visible UI tree |
 | `tv.diff()` | Compact diff since previous snapshot |
 | `tv.focus(ref)` / `tv.click(ref)` | Focus or click a node from the latest snapshot |
 | `tv.set_progress(ref, val)` | Set a slider/seekbar value directly |
 | `tv.wait_for_app(pkg, ms?)` | Wait until active app matches `pkg` |
 | `tv.wait_for_text(sub, ms?)` | Wait until a label contains literal `sub` |
-| `tv.wait_for_any_text(list, ms?)` | Wait until a label contains any literal in `list` |
+| `tv.wait_for_any_text(list, ms?)` | Wait until a label contains any literal in `list`, then return `{matched, nodes}` |
 | `tv.wait_for_change(ms?, settle_ms?)` | Wait for a Bridge UI event and settle window |
 | `tv.mark_screen()` | Remember the current picture. Call it before the keys whose effect you want to see |
 | `tv.wait_for_visual_change(ms?, min_percent?)` | Compare screenshots with the marked picture and return `{changed, percent, area}`, for apps that expose no useful UI tree. Playing video always counts as a change. |

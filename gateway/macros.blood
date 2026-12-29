@@ -1,7 +1,7 @@
-/// Local per-device Lua replay macro store (`<dir>/<name>.lua`).
+/// Local Lua replay macro store, shared by all TVs (`<dir>/<name>.lua`).
 ///
 /// Cathode ships zero built-in app macros; agents save and self-heal verified Lua scripts
-/// locally per TV. Names are strictly restricted to `[a-z0-9][a-z0-9_-]{0,63}` to prevent
+/// locally. Names are strictly restricted to `[a-z0-9][a-z0-9_-]{0,63}` to prevent
 /// path traversal.
 namespace cathode
 

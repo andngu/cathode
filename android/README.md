@@ -1,11 +1,13 @@
-# Cathode Bridge — Native Android TV APK (Phase 2)
+# Cathode Bridge — Native Android TV APK
 
 Native Kotlin Android TV `AccessibilityService` with an embedded Ktor CIO HTTP & WebSocket server, targeting **Onn 4K Pro Google TV** (Android TV 12–14 / API 30+).
 
 ## Features
 
-- **Accessibility Tree (`GET /tree`)**: Returns a bounded flat JSON array of screen nodes (`id`, `label`, `role`, `clickable`, `focusable`, `focused`, `visible`, `bounds`).
-- **Stale-Safe Actions (`POST /action`)**: Executes `focus` (`ACTION_FOCUS`) or `click` (`ACTION_CLICK`) only against live, refreshed, window-verified handles from the active snapshot.
+- **Accessibility Tree (`GET /tree`)**: Returns a bounded flat JSON array of screen nodes (`id`, `label`, `role`, `clickable`, `focusable`, `focused`, `visible`, `bounds`, and `range` for sliders).
+- **Stale-Safe Actions (`POST /action`)**: Executes `focus` (`ACTION_FOCUS`), `click` (`ACTION_CLICK`) or `set_progress` only against live, refreshed, window-verified handles from the active snapshot.
+- **App Launch (`POST /launch`)**: Opens an installed app by package ID.
+- **Media (`GET /playback`, `POST /seek`)**: Reads and seeks the active media session. This needs notification access.
 - **Screenshots (`GET /screenshot?max_width=...`)**: Captures the TV display via `AccessibilityService.takeScreenshot()` (API 30+), optionally downscaling proportionally and encoding as JPEG Base64.
 - **Live Events (`WS /events`)**: Streams bounded, real-time JSON events for `TYPE_WINDOW_STATE_CHANGED`, `TYPE_WINDOW_CONTENT_CHANGED`, and `TYPE_VIEW_FOCUSED`.
 - **Minimal Foreground Service Notification**: Keeps the active accessibility bridge resilient on Android TV 12–14 using `FOREGROUND_SERVICE_SPECIAL_USE` and a silent, low-priority ongoing notification.
@@ -14,7 +16,7 @@ Native Kotlin Android TV `AccessibilityService` with an embedded Ktor CIO HTTP &
 ## Security Defaults & Design
 
 - **Fail-Closed by Default**: Fresh installs do **not** have a Bearer token and do **not** start any network listener until explicitly provisioned and enabled.
-- **Bearer Auth on All Routes**: Every HTTP route and WebSocket upgrade (`GET /tree`, `POST /action`, `GET /screenshot`, `WS /events`, and unknown paths) requires `Authorization: Bearer <token>` verified in constant time via SHA-256 + `MessageDigest.isEqual`.
+- **Bearer Auth on All Routes**: Every HTTP route and WebSocket upgrade (including unknown paths) requires `Authorization: Bearer <token>` verified in constant time via SHA-256 + `MessageDigest.isEqual`.
 - **Encrypted Secret Storage**: Bearer tokens (minimum 32 printable ASCII characters; generated tokens are 256-bit `SecureRandom` URL-safe Base64) are encrypted at rest with **AndroidKeyStore AES-256-GCM** and excluded from Android backups (`allowBackup="false"`, `backup_rules.xml`, `data_extraction_rules.xml`). Tokens are never written to logcat.
 - **Explicit Private Bind Addresses Only**:
   - Default host is `127.0.0.1` (loopback), default port is `8765`.
@@ -66,7 +68,7 @@ Request body (max 4 KB):
 }
 ```
 
-Valid `action` values: `"focus"` or `"click"`.
+Valid `action` values: `"focus"`, `"click"`, or `"set_progress"` with a numeric `value`.
 
 Response:
 
@@ -77,7 +79,44 @@ Response:
 ```
 
 - Returns `{"ok": false}` (HTTP `200`) if the node ID is unknown, expired (>30s TTL), invalidated by a window change, detached (`refresh() == false`), disabled, or fails to execute.
-- Returns `{"ok": false}` (HTTP `400`) on malformed JSON, blank `id`, or unsupported `action`.
+- Returns `{"ok": false}` (HTTP `400`) on malformed JSON, blank `id`, unsupported `action`, or `set_progress` without a finite `value`.
+- Returns `{"ok": false}` (HTTP `413`) if the body is over 4 KB. `/launch` and `/seek` have the same limit.
+
+### `POST /launch`
+
+Opens an app by package ID. Deep links aren't accepted. Returns `{"ok": true}` or `{"ok": false}`.
+
+```json
+{
+  "target": "com.google.android.youtube.tv"
+}
+```
+
+### `GET /playback`
+
+Returns the active media session. `available` is `false` without notification access. `state` is `playing`, `paused`, `buffering`, `stopped` or `idle`. `title` and `packageName` can be missing.
+
+```json
+{
+  "available": true,
+  "state": "playing",
+  "playing": true,
+  "positionMs": 90500,
+  "durationMs": 3000000,
+  "title": "Example title",
+  "packageName": "com.example.tv"
+}
+```
+
+### `POST /seek`
+
+Seeks the active media session to a position of 0 or more. Returns `{"ok": true}` or `{"ok": false}`.
+
+```json
+{
+  "positionMs": 120000
+}
+```
 
 ### `GET /screenshot?max_width=<int>`
 
@@ -191,7 +230,16 @@ esac
 adb shell settings put secure accessibility_enabled 1
 ```
 
-### 3. Provision Bind Address & Bearer Token
+### 3. Allow Playback Control
+
+`/playback` and `/seek` need notification access. `cathode-setup.sh` grants it, or use ADB:
+
+```bash
+adb shell cmd notification allow_listener \
+  dev.cathode.bridge/dev.cathode.bridge.media.CathodeMediaListenerService
+```
+
+### 4. Provision Bind Address & Bearer Token
 
 **Option A — Using the TV Remote (no ADB required):**
 1. Open **Cathode Bridge** on the TV.

@@ -1,4 +1,4 @@
-/// Skills-over-MCP thin CLI client subcommands (`state`, `eval`, `screenshot`, `help`).
+/// Thin CLI client subcommands (`state`, `eval`, `screenshot`, `help`).
 ///
 /// Talks directly to the running `cathode` daemon over HTTP JSON-RPC (`POST /mcp`)
 /// using `CATHODE_BIND`, `CATHODE_PORT`, and `CATHODE_TOKEN` (falling back to

@@ -38,7 +38,7 @@ description: Control Android TV via Cathode MCP (single-turn Lua workflows, Medi
 - `tv.playback()`, `tv.seek(position_ms)`, `tv.find_quote(query, opts?)`
 - Node fields: `node.ref`, `node.label`, `node.role`, `node.focused`, `node.focusable`, `node.clickable`, `node.bounds`, `node.range` (`[min,max,cur]` or `nil`). Refs expire on refresh and when `tv_eval` exits.
 
-See `skill://cathode/references/macros.md` for the macros currently saved on this TV.
+See `skill://cathode/references/macros.md` for the macros currently saved.
 """
 
 priv fn skill_sha256_digest(content: str) -> str {

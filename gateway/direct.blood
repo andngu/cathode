@@ -4,8 +4,7 @@
 /// RFC 1918 private LAN, or Tailscale `100.64.0.0/10` IPv4 address with optional strict port
 /// `1..=65535`) and `CATHODE_INSPECTION_TOKEN` (visible ASCII Bearer token without whitespace).
 /// Fails closed when unconfigured or invalid, sends single-hop requests with `Authorization:
-/// Bearer` and `X-Timeout-Ms` over `http.Client`, never follows redirects, and never falls back
-/// to the Python sidecar.
+/// Bearer` and `X-Timeout-Ms` over `http.Client`, and never follows redirects.
 namespace cathode
 
 priv const DIRECT_SCREENSHOT_TIMEOUT_MS: u64 = 5_000u64
