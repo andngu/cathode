@@ -51,13 +51,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             std.sys.Stdio.write_out(cli_help_text())?
             return 0
         }
-        if !args.is_empty() && (args[0] == "state" || args[0] == "eval" || args[0] == "screenshot") {
+        if !args.is_empty() && (args[0] == "doctor" || args[0] == "state" || args[0] == "eval" || args[0] == "screenshot") {
             return provide {
                 http.DnsLookup,
                 http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             } {
                 match args[0] {
                     "state" => cli_run_state(args)?,
+                    "doctor" => cli_run_doctor(args)?,
                     "eval" => cli_run_eval(args)?,
                     "screenshot" => cli_run_screenshot(args)?,
                     _ => 2u8,

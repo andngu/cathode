@@ -18,11 +18,16 @@ description: Control Android TV via Cathode MCP (single-turn Lua workflows, Medi
 
 # Cathode Android TV Control
 
+## Verify the outcome
+
+Run `return tv.doctor()` in tv_eval or `cathode doctor` from the CLI. It reads power, Bridge access, focus and media status and refreshes refs. Connected means paired and linked, even while asleep. Cached app and power have no freshness timestamp. On `wake_unconfirmed` stop and check the TV. Never toggle POWER on ambiguous evidence.
+Use `tv.wait_for_focus("Search","textbox")` before typing. Verify launches with `tv.wait_for_app` and pauses with `tv.wait_for_playback({state="paused"})`. If `focus_unconfirmed` follows a click, inspect again before selecting. A successful seek only confirms dispatch. Verify with `tv.wait_for_playback({title=p.title,packageName=p.packageName,playing=true,positionMs=target})` using the expected fields. Position tolerance is two seconds. Idle differs from unavailable media access.
+
 ## Golden Workflow
 1. **Start with `tv_state` (`{}`):** Check `connected`, `power`, `active_app`, and any saved `macros` (with parameter hints like `nuvio_play(query, year?)`, `nuvio_seek(seconds)`).
 2. **Replay saved macros first:** Call `tv_eval({macro: "<name>", args: {...}})` instead of writing fresh Lua. If a macro fails, self-heal with `tv_eval({code: "...", save_as: "<name>"})`.
 3. **Collapse multi-step navigation into 1 `tv_eval`:** Chain `tv.launch`, `tv.wait_for_app`, `tv.wait_for_any_text`, `tv.click`, `tv.text`, and `tv.seek` inside a single Lua 5.1 script and return only compact JSON.
-4. **Prefer `tv.playback()` + `tv.seek(ms)` over OSD scrubbing:** `tv.playback()` returns `{available, state, playing, positionMs, durationMs, title, packageName}` in ~50 ms; `tv.seek(ms)` jumps directly via Android MediaSession.
+4. **Prefer `tv.playback()` + `tv.seek(ms)` over OSD scrubbing:** `tv.playback()` returns `{available, state, playing, positionMs, durationMs, title, packageName}` in ~50 ms; `tv.seek(ms)` requests a seek via Android MediaSession.
 5. **Exact quote / scene jumping:** Call `tv.find_quote("Long live the king")` (auto-reads active `tv.playback().title` or accepts `{title, year}`) and pass `matches[1].start_ms` to `tv.seek(ms)`.
 6. **Resume something from before:** `tv.history({title="...", from="2026-12-27", to="2026-12-27"})` lists what was watched, newest first, as `{title, package, started_at, ended_at, position_ms, duration_ms, watched_ms}`. Open the title in its app, wait until `tv.playback()` reports it playing, then call `tv.seek(position_ms)`. Some apps give every episode the series title, so compare `durationMs` before seeking.
 7. **Turn the TV off later:** `tv.set_timer("sleep", {minutes=45})` runs once, and `tv.set_timer("bedtime", {cron="0 23 * * *"})` repeats in local time. The gateway runs them, so don't wait for them. For "after this episode", use `(p.durationMs - p.positionMs) / 60000` minutes from `tv.playback()`. For "not tonight", call `tv.skip_timer("bedtime")`; `tv.cancel_timer(name)` removes a timer for good. `tv_state` lists them under `timers`.

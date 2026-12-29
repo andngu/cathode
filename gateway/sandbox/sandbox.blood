@@ -1,6 +1,37 @@
 /// Core sandboxed Lua 5.1 evaluator for Cathode `tv_eval`.
 namespace cathode.sandbox
 
+/// The CLI can also send this probe to an older gateway via tv_eval.
+pub const DOCTOR_LUA: str = """
+function tv.doctor()
+    local s = tv.state()
+    local tree, nodes = pcall(tv.snapshot)
+    local media, p = pcall(tv.playback)
+    local d = {connected=s.connected, power=s.power, cached_app=s.active_app,
+        bridge=tree or media, accessibility=tree, media_access=media and p.available or false}
+    if tree then d.visible_nodes = #nodes end
+    if media and p.available then d.playback = p.state end
+    if not s.connected then
+        d.next_action = "Check TV network and Remote connection. Cached state may be stale."
+    elseif s.power == false then
+        d.next_action = "Remote connected, TV asleep. Wake only if requested. Cached app may be stale."
+    elseif s.power ~= true then
+        d.next_action = "Power unknown. Recheck state before navigating."
+    elseif not tree then
+        d.next_action = "Check Bridge URL, token and accessibility service."
+    elseif #nodes == 0 then
+        d.next_action = "Empty accessibility tree. Check a screenshot before navigating."
+    else
+        for _, n in ipairs(nodes) do
+            if n.focused then d.focus = {label=n.label, role=n.role} break end
+        end
+        d.next_action = d.focus and "Inspect a fresh snapshot before acting." or "No focus reported. Verify visually before selecting."
+    end
+    if not d.media_access then d.media_hint = "Check Bridge and notification access." end
+    return d
+end
+"""
+
 /// Trusted Lua bootstrap run before user code executes.
 /// Moves registered native host closures into the `tv` global table, binds `args`, and deletes
 /// all temporary `__cathode_*` globals from `_G`.
@@ -32,6 +63,52 @@ tv = {
     mark_screen = __cathode_tv_mark_screen,
     wait_for_visual_change = __cathode_tv_wait_for_visual_change,
 }
+-- Bound retries even if a player accepts the request but never updates its session.
+function tv.wait_for_playback(expected)
+    if type(expected) ~= "table" or next(expected) == nil then error("missing_playback_expectation") end
+    for k,v in pairs(expected) do
+        if k == "positionMs" then
+            if type(v) ~= "number" or v < 0 then error("invalid_position") end
+        elseif k == "playing" then
+            if type(v) ~= "boolean" then error("invalid_playing") end
+        elseif k == "state" then
+            if v ~= "playing" and v ~= "paused" and v ~= "buffering" and v ~= "stopped" and v ~= "idle" then
+                error("invalid_playback_state")
+            end
+        elseif (k ~= "title" and k ~= "packageName") or type(v) ~= "string" or v == "" then
+            error("invalid_playback_expectation")
+        end
+    end
+    for attempt=1,16 do
+        local p = tv.playback()
+        if not p.available then error("media_access_unavailable") end
+        local match = p.state ~= "idle" or expected.state == "idle"
+        for k,v in pairs(expected) do
+            if k == "positionMs" then
+                if not p.positionMs or math.abs(p.positionMs-v) > 2000 then match = false end
+            elseif p[k] ~= v then match = false end
+        end
+        if match then return p end
+        if attempt < 16 then tv.sleep(150) end
+    end
+    error("playback_unconfirmed")
+end
+function tv.wait_for_focus(label, role)
+    if type(label) ~= "string" or label == "" or
+       (role ~= nil and (type(role) ~= "string" or role == "")) then error("invalid_focus_target") end
+    for attempt=1,12 do
+        local found
+        for _,node in ipairs(tv.snapshot()) do
+            if node.focused then
+                if found then error("focus_ambiguous") end
+                found = node
+            end
+        end
+        if found and found.label == label and (not role or found.role == role) then return found end
+        if attempt < 12 then tv.sleep(150) end
+    end
+    error("focus_unconfirmed")
+end
 args = __cathode_args()
 __cathode_args = nil
 __cathode_tv_state = nil
@@ -221,7 +298,7 @@ priv fn bootstrap_tv_vm(key: std.crypto.SipKey, args_json: str, config: Config) 
         }
         vm.register_fn("__cathode_args")?
         let _ = provide { ArgsBootstrapHost(args_json, config.max_callback_args_bytes) } {
-            vm.eval_with_host(TV_BOOTSTRAP)?
+            vm.eval_with_host("$TV_BOOTSTRAP\n$DOCTOR_LUA")?
         }
     } catch {
         e => fail Error {

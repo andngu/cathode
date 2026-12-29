@@ -2376,7 +2376,8 @@ def test_native_changed_server_cert_rejected(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("push", [True, False])
-async def test_native_bridge_and_control_in_one_eval(tmp_path: Path, push: bool) -> None:
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_native_bridge_and_control_in_one_eval(tmp_path: Path, push: bool, confirmed: bool) -> None:
     """Exercise both TV protocols in one gateway without a sidecar."""
     from aiohttp import web
     from aiohttp.test_utils import TestServer
@@ -2405,7 +2406,7 @@ async def test_native_bridge_and_control_in_one_eval(tmp_path: Path, push: bool)
                 return web.json_response([])
             return web.json_response([dict(
                 id="g1-n0", label="Severance", role="Button", bounds=[1, 2, 10, 30],
-                visible=True, focused=False, focusable=True, clickable=True,
+                visible=True, focused=confirmed and "focus" in calls, focusable=True, clickable=True,
             )])
         if request.path == "/action":
             body = await request.json()
@@ -2436,16 +2437,20 @@ async def test_native_bridge_and_control_in_one_eval(tmp_path: Path, push: bool)
                 await asyncio.wait_for(opened.wait(), 3)
                 gw.wait_state(lambda s: s["connected"])
                 out = await asyncio.to_thread(
-                    gw.tv_eval, 'return tv.click(tv.wait_for_text("Severance", 850)[1].ref)'
+                    gw.tool, "tv_eval", code='return tv.click(tv.wait_for_text("Severance", 850)[1].ref)'
                 )
-                assert out["result"] == {"ok": True}
-                session.wait_for_messages(
-                    lambda ms: any(m.remote_key_inject.key_code == RemoteKeyCode.KEYCODE_DPAD_CENTER
-                                   for m in ms), timeout=2
-                )
+                if confirmed:
+                    assert out["structuredContent"]["result"] == {"ok": True}
+                    session.wait_for_messages(
+                        lambda ms: any(m.remote_key_inject.key_code == RemoteKeyCode.KEYCODE_DPAD_CENTER
+                                       for m in ms), timeout=2
+                    )
+                else:
+                    assert out["isError"] and out["content"][0]["text"] == "focus_unconfirmed"
+                    assert not _pressed(session, RemoteKeyCode.KEYCODE_DPAD_CENTER)
                 shot = await asyncio.to_thread(gw.tool, "tv_screenshot", max_width=720)
                 assert shot["content"][0]["data"] == "/9j/2Q=="
-                assert calls == ["/tree", "/tree", "focus", "click", "/screenshot"]
+                assert calls == ["/tree", "/tree", "focus", "click", "/tree", "/screenshot"]
             assert gw.proc.returncode == 0
 
 
@@ -2846,3 +2851,54 @@ def test_off_timer_survives_a_restart_and_never_toggles_power(tmp_path: Path) ->
             assert not _pressed(sess, RemoteKeyCode.KEYCODE_POWER)
             assert gw.tv_eval('return tv.cancel_timer("bedtime")')["result"] == {"ok": True}
             assert "timers" not in gw.tv_state()
+
+
+def test_demo_cli_search_and_playback(tmp_path: Path) -> None:
+    import sys
+
+    script = Path(__file__).with_name("demo.py")
+    env = _clean_env(tmp_path, CATHODE_BIN=str(CATHODE_BIN), CATHODE_BIND="invalid")
+    code = """
+        local d = tv.doctor()
+        assert(d.connected and d.power and d.accessibility and d.media_access)
+        assert(d.focus.label == "YouTube")
+        assert(tv.click(tv.snapshot()[1].ref).ok)
+        tv.wait_for_app("com.google.android.youtube.tv", 2000)
+        local field = tv.wait_for_focus("Search", "textbox")
+        assert(field.focused and field.role == "textbox" and field.label == "Search")
+        tv.text("coral reef", true)
+        local query = tv.wait_for_text("coral reef", 1500)[1].label
+        local p = tv.playback()
+        assert(tv.seek(p.positionMs + 30000).ok)
+        local after = tv.wait_for_playback({playing=true, positionMs=155000, title=p.title, packageName=p.packageName})
+        tv.keys({"MEDIA_PAUSE"})
+        assert(tv.wait_for_playback({state="paused"}).playing == false)
+        return {query=query, position=after.positionMs}
+    """
+    result = subprocess.run(
+        [sys.executable, str(script), "eval", code], env=env, capture_output=True, text=True, timeout=20
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Simulated TV" in result.stderr
+    assert json.loads(result.stdout)["result"] == {"query": "coral reef", "position": 155000}
+
+
+@pytest.mark.parametrize("scenario", ["--asleep", "--no-media"])
+def test_demo_doctor_distinguishes_sleep_from_missing_access(tmp_path: Path, scenario: str) -> None:
+    import sys
+
+    script = Path(__file__).with_name("demo.py")
+    result = subprocess.run(
+        [sys.executable, str(script), scenario, "doctor"],
+        env=_clean_env(tmp_path, CATHODE_BIN=str(CATHODE_BIN)),
+        capture_output=True, text=True, timeout=20, check=True,
+    )
+    report = json.loads(result.stdout)["result"]
+    assert report["connected"] and report["bridge"]
+    if scenario == "--asleep":
+        assert not report["power"] and report["media_access"]
+        assert report["visible_nodes"] == 0 and report["playback"] == "idle"
+        assert "focus" not in report
+    else:
+        assert report["power"] and not report["media_access"]
+        assert "playback" not in report and "notification" in report["media_hint"]

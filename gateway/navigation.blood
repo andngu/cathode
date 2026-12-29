@@ -176,7 +176,7 @@ priv fn ok(raw: str) -> bool {
     field(raw, "ok").as_bool() ?? false
 }
 
-priv fn act(nav: Navigation, ref: str, click: bool) -> str needs { InspectionClient, RemoteClient, std.sys.Clock } {
+priv fn act(mut nav: Navigation, ref: str, click: bool) -> str needs { InspectionClient, RemoteClient, std.sys.Clock } {
     for i in 0..nav.nodes.len() {
         let node = nav.nodes[i]
         if node.ref != ref { continue }
@@ -192,6 +192,18 @@ priv fn act(nav: Navigation, ref: str, click: bool) -> str needs { InspectionCli
         let result = InspectionClient.perform_action(id, "click", remaining(nav.deadline))
         // Never press CENTER after a transport failure or an unconfirmed focus.
         if field(result, "ok").as_bool() == .Some(false) && focused {
+            // A focus request can be accepted asynchronously. IDs change on refresh.
+            let target = node.clone()
+            let _ = refresh(mut nav, remaining(nav.deadline))
+            let matches = 0u64
+            let confirmed = false
+            for candidate in nav.nodes {
+                if candidate.label == target.label && candidate.role == target.role && candidate.bounds == target.bounds {
+                    matches += 1
+                    confirmed = candidate.focused
+                } else if candidate.focused { return failure("focus_unconfirmed") }
+            }
+            if matches != 1 || !confirmed || target.label.is_empty() { return failure("focus_unconfirmed") }
             return RemoteClient.send_keys(["DPAD_CENTER"], 40, remaining(nav.deadline))
         }
         return result
@@ -207,7 +219,7 @@ priv fn wait_until(mut nav: Navigation, app: bool, query: str, timeout_ms: u64) 
         if app {
             let state = RemoteClient.get_state(remaining(end))
             if !field(state, "error").is_null() { return state }
-            if field(state, "connected").as_bool() == .Some(true) && field(state, "active_app").as_str() == .Some(query.clone()) { return state }
+            if field(state, "connected").as_bool() == .Some(true) && field(state, "power").as_bool() == .Some(true) && field(state, "active_app").as_str() == .Some(query.clone()) { return state }
         } else {
             let snapshot = refresh(mut nav, remaining(end))
             if nav.nodes.is_empty() && snapshot != "[]" {
@@ -266,22 +278,18 @@ priv fn wait_until_any_text(mut nav: Navigation, queries: Vec<str>, timeout_ms: 
     failure("timeout")
 }
 
-priv fn needs_wake(state: str) -> bool {
-    if !field(state, "error").is_null() { return false }
-    if field(state, "power").as_bool() == .Some(false) { return true }
-    field(state, "active_app").as_str() == .Some(DREAMX_PKG)
-}
-
 priv fn ensure_awake(deadline: u64) -> str needs { RemoteClient, std.sys.Clock } {
     let ms = remaining(deadline)
     if ms == 0 { return failure("timeout") }
     let state = RemoteClient.get_state(ms)
     if !field(state, "error").is_null() { return state }
 
+    if field(state, "connected").as_bool() != .Some(true) { return failure("remote_unavailable") }
     if field(state, "power").as_bool() == .Some(false) {
         let rem = remaining(deadline)
         if rem == 0 { return failure("timeout") }
-        let _ = RemoteClient.send_keys(["WAKEUP"], 40, rem)
+        let sent = RemoteClient.send_keys(["WAKEUP"], 40, rem)
+        if !ok(sent) { return sent }
         let end = std.num.min(deadline, std.sys.Clock.now() + 1_500u64 * 1_000_000)
         let attempts: u64 = 0
         while remaining(end) > 0 && attempts < 10u64 {
@@ -296,10 +304,15 @@ priv fn ensure_awake(deadline: u64) -> str needs { RemoteClient, std.sys.Clock }
         }
     }
 
+    // Remote state is cached. A POWER toggle here could turn a slow TV back off.
+    if field(state, "connected").as_bool() != .Some(true) || field(state, "power").as_bool() != .Some(true) {
+        return failure("wake_unconfirmed")
+    }
     if field(state, "active_app").as_str() == .Some(DREAMX_PKG) {
         let rem = remaining(deadline)
         if rem == 0 { return failure("timeout") }
-        let _ = RemoteClient.send_keys(["BACK", "HOME"], 200, rem)
+        let sent = RemoteClient.send_keys(["BACK", "HOME"], 200, rem)
+        if !ok(sent) { return sent }
         let end = std.num.min(deadline, std.sys.Clock.now() + 1_500u64 * 1_000_000)
         let attempts: u64 = 0
         while remaining(end) > 0 && attempts < 10u64 {
@@ -314,6 +327,8 @@ priv fn ensure_awake(deadline: u64) -> str needs { RemoteClient, std.sys.Clock }
         }
     }
 
+    if field(state, "connected").as_bool() != .Some(true) || field(state, "power").as_bool() != .Some(true) ||
+        field(state, "active_app").as_str() == .Some(DREAMX_PKG) { return failure("wake_unconfirmed") }
     state
 }
 
@@ -426,10 +441,8 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
     }
     if a.len() == 1 {
         if method == "launch" {
-            let pre_state = RemoteClient.get_state(std.num.min(remaining(nav.deadline), 1_500u64))
-            if needs_wake(pre_state) {
-                let _ = ensure_awake(nav.deadline)
-            }
+            let awake = ensure_awake(nav.deadline)
+            if !field(awake, "error").is_null() { return awake }
             let launch_ms = remaining(nav.deadline)
             if launch_ms == 0 { return failure("timeout") }
             if !arg.contains(":") {
@@ -442,7 +455,7 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
             }
             return RemoteClient.launch(arg, remaining(nav.deadline))
         }
-        if method == "click" || method == "focus" { return act(nav, arg, method == "click") }
+        if method == "click" || method == "focus" { return act(mut nav, arg, method == "click") }
     }
     bad
 }

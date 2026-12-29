@@ -86,6 +86,7 @@ test "launch prefers direct bridge for package IDs and falls back to remote" {
     defer std.sync.Shared.release_mutex(move events)
     let cfg = DirectConfig { url: "http://100.64.0.42:8765", token: "valid-token-1234567890" }
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), DirectInspection(cfg, events), RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
+        http.ClientStubCtrl.on_get("/state", 200, r#"{"connected":true,"power":true}"#)
         http.ClientStubCtrl.on_post("/launch", 200, r#"{"ok":true}"#)
         let nav = Navigation { deadline: 1_000_000_000 }
         assert dispatch(mut nav, "launch", r#"["com.stremio.one"]"#) == r#"{"ok":true}"#
@@ -101,6 +102,7 @@ test "launch prefers direct bridge for package IDs and falls back to remote" {
     }
     // Unconfigured Bridge falls back to RemoteClient for bare package IDs.
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), DirectInspection(DirectConfig {}, events), RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
+        http.ClientStubCtrl.on_get("/state", 200, r#"{"connected":true,"power":true}"#)
         http.ClientStubCtrl.on_post("/launch", 200, r#"{"ok":true}"#)
         let nav = Navigation { deadline: 1_000_000_000 }
         assert dispatch(mut nav, "launch", r#"["com.stremio.one"]"#) == r#"{"ok":true}"#
@@ -200,6 +202,7 @@ test "wait_for_any_text matches first hit with fresh refs and validates inputs" 
 }
 
 priv struct WakeMockState {
+    ignores_wake: bool = false
     power: bool = true
     active_app: str = "com.google.android.tvlauncher"
     sent_keys: Vec<str> = []
@@ -225,7 +228,7 @@ priv layer WakeMockRemote(st: std.sync.Shared<std.sync.Mutex<WakeMockState>>): R
         std.sync.Shared.with_mutex(st) { mut s =>
             for k in keys {
                 s.sent_keys.push(k.clone())
-                if k == "WAKEUP" {
+                if k == "WAKEUP" && !s.ignores_wake {
                     s.power = true
                 }
                 if k == "HOME" && s.active_app == DREAMX_PKG {
@@ -238,6 +241,22 @@ priv layer WakeMockRemote(st: std.sync.Shared<std.sync.Mutex<WakeMockState>>): R
 
     fn send_text(_text: str, _submit: bool, _ms: u64) -> str {
         r#"{"ok":true}"#
+    }
+}
+
+test "an ignored wake cannot confirm a cached app or continue a launch" {
+    let st = std.sync.Shared.new_mutex(WakeMockState { power: false, ignores_wake: true })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, WakeMockRemote(st), SubtitleLookupNull, TvMemoryNull } {
+        let nav = Navigation { deadline: 5_000_000_000 }
+        assert dispatch(mut nav, "wait_for_app", r#"["com.google.android.tvlauncher",200]"#) == failure("timeout")
+        assert dispatch(mut nav, "wake", "[]") == failure("wake_unconfirmed")
+        assert dispatch(mut nav, "launch", r#"["com.stremio.one"]"#) == failure("wake_unconfirmed")
+    }
+    std.sync.Shared.with_mutex(st) { s =>
+        assert s.launched.is_empty()
+        assert s.sent_keys.len() == 2
+        for key in s.sent_keys { assert key == "WAKEUP" }
     }
 }
 
@@ -285,5 +304,15 @@ test "launch auto-wakes from dreamx screensaver before launching app" {
         assert s.sent_keys[1] == "HOME"
         assert s.launched.len() == 1
         assert s.launched[0] == "com.stremio.one"
+    }
+}
+
+test "launch stops before dispatch when remote readiness is unknown" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), InspectionHttp, RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
+        let nav = Navigation { deadline: 1_000_000_000 }
+        assert dispatch(mut nav, "launch", r#"["com.example.app"]"#) == failure("remote_unavailable")
+        http.ClientStubCtrl.on_get("/state", 200, r#"{"connected":true,"power":null}"#)
+        assert dispatch(mut nav, "launch", r#"["com.example.app"]"#) == failure("wake_unconfirmed")
+        for req in http.ClientStubCtrl.requests() { assert req.url.ends_with("/state") }
     }
 }

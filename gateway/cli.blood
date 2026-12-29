@@ -56,7 +56,8 @@ priv fn cli_help_text() -> str {
     b.push_str("Commands:\n")
     b.push_str("  (no args)                 Start the Cathode MCP HTTP daemon\n")
     b.push_str("  pair [--device <name>]    Pair with an Android TV over TLS\n")
-    b.push_str("  state [--device <name>]   Read current TV state as compact JSON\n")
+    b.push_str("  doctor [--device <name>]  Check Remote, power, Bridge, focus and media without sending keys\n")
+    b.push_str("  state [--device <name>]   Read cached TV state as compact JSON\n")
     b.push_str("  eval [options] [<code>]   Run a Lua script or saved macro (reads stdin if omitted)\n")
     b.push_str("      --device <name>       Target TV device name\n")
     b.push_str("      --macro <name>        Replay a saved local Lua macro\n")
@@ -69,6 +70,7 @@ priv fn cli_help_text() -> str {
     b.push_str("      --max-width <n>       Maximum width in pixels (1..4096, default 1280)\n")
     b.push_str("      -o <file>             Write decoded image bytes to file\n")
     b.push_str("  help, --help, -h          Show this help message\n")
+    b.push_str("\nTry without a TV from a checkout: uv run tests/demo.py doctor\n")
     b.into_str_lossy()
 }
 
@@ -164,10 +166,13 @@ priv fn cli_resolve_endpoint() -> Result<CliEndpoint, str> needs { std.sys.Env, 
         }
     }
 
-    if !is_valid_bearer_token(token) {
-        return .Err("CATHODE_TOKEN is not set (checked environment and ~/.config/cathode/env)")
+    if token.is_empty() {
+        return .Err("CATHODE_TOKEN is not set (checked environment and Cathode env file). Configure the gateway token before running client commands.")
     }
 
+    if !is_valid_bearer_token(token) {
+        return .Err("CATHODE_TOKEN must contain only visible ASCII without whitespace")
+    }
     let bind_text: str = if bind_raw.is_empty() {
         "127.0.0.1"
     } else {
@@ -223,7 +228,7 @@ priv fn cli_parse_state_args(args: Vec<str>) -> Result<CliStateArgs, str> {
             out.device = args[i + 1u64].clone()
             i += 2u64
         } else {
-            return .Err("unknown option for state: ${args[i]}")
+            return .Err("unknown option for ${args[0]}: ${args[i]}")
         }
     }
     .Ok(out)
@@ -567,7 +572,7 @@ priv fn cli_post_mcp(endpoint: CliEndpoint, body: str, timeout_ms: u64) -> Resul
     let resp = match try http.Client.execute(req3) {
         .Ok(r) => r,
         .Err(.Request { kind: .Timeout { .. }, .. }) => return .Err("request timed out connecting to ${endpoint.url}"),
-        .Err(_) => return .Err("could not reach cathode daemon at ${endpoint.url}"),
+        .Err(_) => return .Err("could not reach cathode daemon at ${endpoint.url}. Check CATHODE_BIND and CATHODE_PORT or start the configured daemon with cathode"),
     }
     let text: str = resp.text() ?? return .Err("daemon returned non-UTF-8 response")
     if !resp.is_ok() {
@@ -614,6 +619,19 @@ priv fn cli_run_state(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std
             1u8
         }
     }
+}
+
+priv fn cli_run_doctor(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError } {
+    let parsed = match cli_parse_state_args(args) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("cathode doctor: $msg")
+            return 2u8
+        }
+    }
+    let code = "${cathode.sandbox.DOCTOR_LUA}\nreturn tv.doctor()"
+    let cmd: Vec<str> = if parsed.device.is_empty() { ["eval", code] } else { ["eval", "--device", parsed.device, code] }
+    cli_run_eval(cmd)?
 }
 
 priv fn cli_run_eval(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError } {

@@ -31,6 +31,11 @@ cathode eval [--device <name>] --save-as <name> --args '{"query":"Severance"}' '
 cathode screenshot [--device <name>] [--max-width 1280] [-o /tmp/tv.jpg]
 ```
 
+## Verify the outcome
+
+Run `return tv.doctor()` in tv_eval or `cathode doctor` from the CLI. It reads power, Bridge access, focus and media status and refreshes refs. Connected means paired and linked, even while asleep. Cached app and power have no freshness timestamp. On `wake_unconfirmed` stop and check the TV. Never toggle POWER on ambiguous evidence.
+Check a fresh focused textbox before typing. If `focus_unconfirmed` follows a click, inspect again before selecting. A successful seek only confirms dispatch. Verify with `tv.wait_for_playback({title=p.title,packageName=p.packageName,playing=true,positionMs=target})` using the expected fields. Position tolerance is two seconds. Idle differs from unavailable media access.
+
 ## Golden Workflow
 
 1. **Always start with `cathode state`.**
@@ -39,7 +44,7 @@ cathode screenshot [--device <name>] [--max-width 1280] [-o /tmp/tv.jpg]
 2. **Prefer `tv.playback()` + `tv.seek(ms)` over OSD scrubbing.**
    Avoid pressing `MEDIA_FAST_FORWARD` / `LEFT` / `RIGHT` on a seekbar. Query the active media session and seek directly:
    ```sh
-   cathode eval 'local p = tv.playback(); tv.seek(p.positionMs + 90000); return tv.playback()'
+   cathode eval 'local p = tv.playback(); if not p.playing then return "nothing playing" end; local target=p.positionMs+90000; if not tv.seek(target).ok then return "seek rejected" end; return tv.wait_for_playback({title=p.title,packageName=p.packageName,positionMs=target,playing=true})'
    ```
 
 3. **Use `tv.find_quote(query)` for exact quote or scene jumping.**
@@ -48,8 +53,9 @@ cathode screenshot [--device <name>] [--max-width 1280] [-o /tmp/tv.jpg]
    cathode eval '
      local hit = tv.find_quote("waffle party").matches[1]
      if not hit then return {ok=false, reason="quote not found"} end
-     tv.seek(hit.start_ms)
-     return hit
+     local p=tv.playback()
+     assert(p.title and p.playing and tv.seek(hit.start_ms).ok, "seek rejected")
+     return tv.wait_for_playback({title=p.title,packageName=p.packageName,positionMs=hit.start_ms,playing=true})
    '
    ```
 
@@ -80,6 +86,7 @@ cathode screenshot [--device <name>] [--max-width 1280] [-o /tmp/tv.jpg]
    tv.wake()
    tv.launch("com.google.android.youtube.tv")
    tv.wait_for_app("com.google.android.youtube.tv", 6000)
+   tv.wait_for_focus("Search","textbox")
    tv.text(args.query, true)
    return tv.wait_for_any_text({args.query}, 4000)
    '
@@ -90,40 +97,42 @@ cathode screenshot [--device <name>] [--max-width 1280] [-o /tmp/tv.jpg]
 Move playback from one TV (e.g. `living-room`) to another (e.g. `bedroom`) using `--device`:
 
 ```sh
-# 1. Read active playback from the source TV and pause it
+# Stop on any missing identity or failed verification.
+set -e
 PLAYBACK=$(cathode eval --device living-room '
   local p = tv.playback()
+  assert(p.playing and p.title and p.packageName and p.durationMs > 0, "source session unclear")
   tv.keys({"MEDIA_PAUSE"})
-  return p
+  return tv.wait_for_playback({packageName=p.packageName,title=p.title,state="paused"})
 ')
-
-# 2. Extract packageName + positionMs (e.g. via jq) and resume on the target TV
-PKG=$(echo "$PLAYBACK" | jq -r '.result.packageName')
-POS=$(echo "$PLAYBACK" | jq -r '.result.positionMs')
-
-cathode eval --device bedroom --args "{\"pkg\":\"$PKG\",\"pos\":$POS}" '
+SESSION=$(printf '%s' "$PLAYBACK" | jq -ce '.result')
+cathode eval --device bedroom --timeout 20000 --args "$SESSION" '
   tv.wake()
-  tv.launch(args.pkg)
-  tv.wait_for_app(args.pkg, 8000)
-  tv.wait_for_change(4000)
-  tv.seek(args.pos)
-  return tv.playback()
+  tv.launch(args.packageName)
+  tv.wait_for_app(args.packageName, 8000)
+  local target=tv.wait_for_playback({packageName=args.packageName,title=args.title,playing=true})
+  assert(target.durationMs > 0 and target.durationMs == args.durationMs, "duration mismatch")
+  assert(tv.seek(args.positionMs).ok, "seek rejected")
+  return tv.wait_for_playback({packageName=args.packageName,title=args.title,playing=true,positionMs=args.positionMs})
 '
 ```
 
-*(If the target app opens to a profile picker or home screen instead of resuming directly, inspect with `tv.snapshot({compact=true})` and select the same title before calling `tv.seek(args.pos)`.)*
+*(If the target app opens to a profile picker or home screen instead of resuming directly, inspect with `tv.snapshot({compact=true})` and select the same title before calling `tv.seek(args.positionMs)`.)*
 
 ## Core Lua API
 
 | Call | Behavior |
 | --- | --- |
+| `tv.doctor()` | Inspect readiness and focus without input. Refreshes refs. |
 | `tv.state()` | Cached power, app, volume, mute, connection state |
 | `tv.wake()` | Wake TV if sleeping and wait until awake |
-| `tv.launch(target)` | Launch a package ID or deep link |
+| `tv.launch(target)` | Requires connected Remote and confirmed wake. Verify foreground with `tv.wait_for_app`. |
+| `tv.wait_for_focus(label, role?)` | Wait for a single focused exact match and return its fresh node |
 | `tv.keys(list, delay_ms?)` | Send up to 500 Android keycodes (default 40 ms delay) |
 | `tv.text(str, submit?)` | Send IME text and optionally press Enter |
 | `tv.playback()` | Active media session (`available`, `state`, `playing`, `positionMs`, `durationMs`, `title`, `packageName`) |
-| `tv.seek(ms)` | Seek active media session to `ms` milliseconds |
+| `tv.seek(ms)` | Request an absolute position in milliseconds |
+| `tv.wait_for_playback(expected)` | Match exact `state` (use `paused` for pause), title, packageName, playing or positionMs (±2 seconds) |
 | `tv.find_quote(query, opts?)` | Search subtitles and return `{title, matches}`. Each match has `start_ms`, `end_ms`, `text` and `score` |
 | `tv.history(opts?)` | What was watched on this TV, newest first (`title`, `package`, `started_at`, `ended_at`, `position_ms`, `duration_ms`, `watched_ms`). Options: `title`, `from` and `to` (local dates), `limit` |
 | `tv.set_timer(name, opts)` | Turn this TV off after `{minutes=n}`, or on a `{cron="0 23 * * *"}` schedule in local time. The same name replaces a timer |

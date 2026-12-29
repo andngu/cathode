@@ -20,7 +20,7 @@ Verify checksums with `sha256sum -c SHA256SUMS.txt`, copy `cathode-linux-x86_64`
 
 ## Build and verify without a TV
 
-Use Linux with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang 16+, OpenSSL 3 development headers and make. On Debian or Ubuntu the OpenSSL package is `libssl-dev`. Python 3.11+ and `uv` are only needed for the protocol compatibility test suite (`tests/test_remote.py`). The workspace pins the compiler and locks Blood's upstream packages. The gateway uses Linux `/proc/self/exe` for isolated evaluations.
+Use Linux with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang 16+, OpenSSL 3 development headers and make. On Debian or Ubuntu the OpenSSL package is `libssl-dev`. Python 3.11+ and `uv` are needed for the optional demo and protocol compatibility test suite (`tests/test_remote.py`). The workspace pins the compiler and locks Blood's upstream packages. The gateway uses Linux `/proc/self/exe` for isolated evaluations.
 
 Download the locked Blood packages once before the first build, and again when `package.lock` changes:
 
@@ -32,6 +32,43 @@ make android-test
 ```
 
 The integration tests start the compiled gateway and simulated TV services on loopback. Native tests generate temporary mTLS identities, pair against a simulated TV and compare the protobuf messages with `androidtvremote2`. No real TV, pairing credentials or ADB are required.
+
+## Try Cathode without a TV
+
+With `build/cathode` and `uv` installed, each command below starts a fresh loopback TV, Bridge and real MCP gateway with temporary credentials. Your household settings are ignored. Keep related actions in one eval. The demo models one YouTube tile, a focused Search textbox that echoes typed text, and a media session with a fixed clock. It does not fetch results, render screenshots or simulate arbitrary keys.
+
+```sh
+uv run tests/demo.py doctor
+uv run tests/demo.py --asleep doctor
+uv run tests/demo.py --no-media doctor
+uv run tests/demo.py eval 'tv.keys({"MEDIA_PAUSE"}); return tv.wait_for_playback({state="paused"})'
+uv run tests/demo.py eval '
+  for _,n in ipairs(tv.snapshot()) do
+    if n.label=="YouTube" and n.clickable then
+      if not tv.click(n.ref).ok then return "click rejected" end
+      tv.wait_for_app("com.google.android.youtube.tv",2000)
+      tv.wait_for_focus("Search","textbox")
+      tv.text("Ocean",true)
+      return tv.wait_for_text("Ocean",1000)
+    end
+  end
+  return "tile missing"'
+uv run tests/demo.py eval '
+  local p=tv.playback()
+  if not p.available or not p.playing then return "nothing playing" end
+  local target=p.positionMs+30000
+  if not tv.seek(target).ok then return "seek rejected" end
+  return tv.wait_for_playback({title=p.title,packageName=p.packageName,playing=true,positionMs=target})'
+```
+
+## Check an existing TV before pairing
+
+Run `./build/cathode doctor` (optionally `--device living-room`) or send `return tv.doctor()` to `tv_eval`. This reads Remote state, the accessibility tree and the media session without sending input. A successful command means the diagnostic ran. Check its JSON result for readiness.
+
+- `connected=true` means the Remote link is up. You do not need to pair again. Power and app are cached, with no freshness timestamp. While asleep or disconnected the app may be stale.
+- An empty tree is different from an unreachable Bridge. Check `accessibility`, `visible_nodes` and `focus`. With `media_access=true`, idle means there is no reported playback. With access unavailable, check Bridge notification access.
+- If the daemon cannot be reached, check its address and service status. The CLI reads the gateway token from the environment or your Cathode env file. Keep it private.
+- `tv.wake()` waits for confirmed power. On `wake_unconfirmed`, stop and check the screen. Some TVs ignore WAKEUP. Only use a single POWER toggle with permission and independent confirmation the TV is still off. Check again afterward. Never retry a toggle blindly.
 
 ## One-command setup
 
@@ -140,7 +177,7 @@ Manage multiple TVs from one Linux host by defining named devices in `~/.config/
 
 Pair each TV with `cathode pair --device <name>`, then restart the server. It starts only if the default TV is paired. Other TVs can be paired later, and return `device_not_paired` until then.
 
-Pass `--device <name>` to `state`, `eval` or `screenshot`, or `device` to an MCP tool, to choose a TV. Leaving it out selects the default. Keep `devices.json` at mode `0600`.
+Pass `--device <name>` to `doctor`, `state`, `eval` or `screenshot`, or `device` to an MCP tool, to choose a TV. Leaving it out selects the default. Keep `devices.json` at mode `0600`.
 
 ## Exact Quote / Scene Jumping (`tv.find_quote`)
 
@@ -149,7 +186,9 @@ Pass `--device <name>` to `state`, `eval` or `screenshot`, or `device` to an MCP
 ```lua
 local hit = tv.find_quote("waffle party").matches[1]
 if not hit then return {ok=false, reason="quote not found"} end
-return tv.seek(hit.start_ms)
+local p = tv.playback()
+assert(p.title and p.playing and tv.seek(hit.start_ms).ok, "seek rejected")
+return tv.wait_for_playback({title=p.title,packageName=p.packageName,playing=true,positionMs=hit.start_ms})
 ```
 
 Pass `{title="...", year=2022}` as a second argument to search another title. Subtitles come from:
@@ -203,10 +242,11 @@ All three take an optional `device`.
 Pass this Lua as `code` when a search field already has focus. Adapt the navigation before typing to the current app. This example expects the result title to be an accessible, clickable label.
 
 ```lua
+tv.wait_for_focus("Search","textbox")
 tv.text("Severance", true)
 local nodes = tv.wait_for_text("Severance", 4000)
 for _, node in ipairs(nodes) do
-    if node.clickable and node.label == "Severance" then
+    if node.role ~= "textbox" and node.clickable and node.label == "Severance" then
         print(node.label)
         return tv.click(node.ref)
     end
@@ -217,9 +257,11 @@ return {ok=false, reason="No clickable title"}
 | Lua call | Behavior |
 | --- | --- |
 | `tv.state()` | Return cached state |
+| `tv.doctor()` | Read readiness, focus and next action. Refreshes snapshot refs. |
 | `tv.wake()` | Wake the TV if sleeping and wait until awake |
-| `tv.launch(target)` | Open a package ID through the Bridge, or through Remote v2 if that fails. Deep links always use Remote v2. Support depends on the app and TV. |
+| `tv.launch(target)` | Requires linked Remote and confirmed power. Verify foreground with `tv.wait_for_app`. Dispatch a package ID through the Bridge, or through Remote v2 if that fails. Deep links always use Remote v2. Support depends on the app and TV. |
 | `tv.keys({"HOME","RIGHT"}, 40)` | Send up to 500 keys, with a default 40 ms delay between keys |
+| `tv.wait_for_focus(label, role?)` | Return the freshly focused node matching exactly. Tries 12 snapshots 150 ms apart and stops on ambiguous focus. |
 | `tv.text(text, submit)` | Send IME text and optionally press Enter |
 | `tv.sleep(ms)` | Sleep within the remaining deadline |
 | `tv.wait_for_change(ms?, settle_ms?)` | Wait for a Bridge UI event and settle window before returning whether UI changed |
@@ -231,7 +273,8 @@ return {ok=false, reason="No clickable title"}
 | `tv.focus(ref)`, `tv.click(ref)` | Act on the latest snapshot. Click tries focus where supported and falls back to CENTER only after a rejected click and confirmed focus. |
 | `tv.set_progress(ref, val)` | Set a slider or seekbar node's progress value directly |
 | `tv.playback()` | Return the active media session: `available`, `state`, `playing`, `positionMs`, `durationMs`, `title` and `packageName` |
-| `tv.seek(ms)` | Seek the active media session to `ms` milliseconds |
+| `tv.seek(ms)` | Request an absolute position in milliseconds. Check `ok`, then verify playback. |
+| `tv.wait_for_playback(expected)` | Match one or more of `state` (use `paused` to distinguish pause from buffering), `packageName`, `title`, `playing`, `positionMs` (±2 seconds). Returns observed session or raises an error after 16 reads spaced 150 ms apart, within the eval deadline. |
 | `tv.find_quote(query, opts?)` | Search subtitles for a quote and return `{title, matches}` |
 | `tv.history(opts?)` | List what was [watched on this TV](#watch-history-tvhistory), newest first |
 | `tv.set_timer(name, opts)` | Turn this TV [off later](#sleep-timers-and-bedtimes-tvset_timer), with `{minutes=45}` or `{cron="0 23 * * *"}` |
