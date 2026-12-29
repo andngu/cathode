@@ -1,28 +1,109 @@
 /// MCP 2026-07-28 `subscriptions/listen` resource update notifications.
 ///
-/// Tracks a monotonic resource-update bus (bumped whenever local macros are saved/updated)
-/// and handles `subscriptions/listen` by emitting the required
-/// `notifications/subscriptions/acknowledged` frame followed by any observed
-/// `notifications/resources/updated` frames over `text/event-stream`.
+/// A listen request turns its connection into a Server-Sent Events stream. The stream starts with
+/// `notifications/subscriptions/acknowledged`, then carries `notifications/resources/updated` each
+/// time a subscribed resource changes (such as when a macro is saved), until the client disconnects.
 namespace cathode
 
 priv struct SubscriptionBusState {
     version: u64 = 0u64
     last_uri: str = ""
+    listeners: Vec<Listener> = []
+    opening: Vec<OpeningStream> = []
 }
+
+/// One open stream. `topic` belongs to that connection alone, because every notification carries
+/// the id of the listen request it answers. `http.SseHub` drops the topic when the client leaves.
+priv struct Listener {
+    topic: str
+    id_raw: str
+    uris: Vec<str>
+}
+
+priv struct ListenRequest {
+    id_raw: str
+    uris: Vec<str>
+    list_changed: bool
+}
+
+/// A listen request whose stream isn't open yet.
+priv struct OpeningStream {
+    conn: http.ConnId
+    request: ListenRequest
+}
+
+// Far more than the worker threads can prepare at once.
+priv const MAX_OPENING_STREAMS: u64 = 64u64
+
+// A comment line keeps idle streams open through proxies and reveals clients that have gone.
+priv const LISTEN_HEARTBEAT_MS: u64 = 15_000u64
 
 priv shareable service SubscriptionBus {
     fn notify_updated(uri: str)
     fn snapshot() -> (u64, str)
+    /// Remembers `request` until `open_stream` runs. Returns false if streams aren't available.
+    fn prepare_stream(conn: http.ConnId, request: ListenRequest) -> bool
+    /// Starts sending to `conn`, if it was prepared. Call this from `Exchange.on_send`: the server
+    /// drops messages, and the subscriber, if any are queued before the stream is open.
+    fn open_stream(conn: http.ConnId)
 }
 
 priv layer SubscriptionBusLive(
     state: std.sync.Shared<std.sync.Mutex<SubscriptionBusState>>,
-): SubscriptionBus {
+): SubscriptionBus needs { http.SseHub } {
     fn notify_updated(uri: str) {
-        std.sync.Shared.with_mutex(state) { mut s =>
+        let listeners = std.sync.Shared.with_mutex(state) { mut s =>
             s.version += 1u64
             s.last_uri = uri.clone()
+            s.listeners.clone()
+        }
+        // Publishing wakes the server thread, so it must happen outside the lock.
+        for l in listeners {
+            if l.uris.contains(uri) {
+                let _ = http.SseHub.publish(l.topic, http.SseFrame.data(updated_notification(l.id_raw, uri)))
+            }
+        }
+    }
+
+    fn prepare_stream(conn: http.ConnId, request: ListenRequest) -> bool {
+        if !http.SseHub.is_active() { return false }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let keep: Vec<OpeningStream> = []
+            // A client that left before its stream opened leaves its entry behind.
+            let skip = if s.opening.len() >= MAX_OPENING_STREAMS { 1u64 } else { 0u64 }
+            for i in skip..s.opening.len() { keep.push(s.opening[i].clone()) }
+            keep.push(OpeningStream { conn, request: request.clone() })
+            s.opening = move keep
+        }
+        true
+    }
+
+    fn open_stream(conn: http.ConnId) {
+        let found: Option<ListenRequest> = std.sync.Shared.with_mutex(state) { mut s =>
+            let hit: Option<ListenRequest> = .None
+            let keep: Vec<OpeningStream> = []
+            for o in s.opening {
+                if o.conn == conn { hit = .Some(o.request.clone()) } else { keep.push(o.clone()) }
+            }
+            if hit is .Some(_) { s.opening = move keep }
+            hit
+        }
+        let .Some(request) = found else { return }
+        let topic = "listen-${conn.raw()}"
+        let _ = http.SseHub.subscribe(conn, topic)
+        let _ = http.SseHub.push_to(conn, http.SseFrame.data(listen_ack(request)))
+        let (ver, last_uri) = std.sync.Shared.with_mutex(state) { mut s =>
+            // Forget streams whose client has disconnected.
+            let live: Vec<Listener> = []
+            for l in s.listeners {
+                if http.SseHub.subscriber_count(l.topic) > 0u64 { live.push(l.clone()) }
+            }
+            live.push(Listener { topic: topic.clone(), id_raw: request.id_raw.clone(), uris: request.uris.clone() })
+            s.listeners = move live
+            (s.version, s.last_uri.clone())
+        }
+        if missed_update(request, ver, last_uri) is .Some(note) {
+            let _ = http.SseHub.push_to(conn, http.SseFrame.data(note))
         }
     }
 
@@ -34,6 +115,8 @@ priv layer SubscriptionBusLive(
 priv layer SubscriptionBusNull: SubscriptionBus {
     fn notify_updated(_uri: str) {}
     fn snapshot() -> (u64, str) { (0u64, "") }
+    fn prepare_stream(_conn: http.ConnId, _request: ListenRequest) -> bool { false }
+    fn open_stream(_conn: http.ConnId) {}
 }
 
 priv fn is_subscribable_uri(uri: str) -> bool {
@@ -49,10 +132,13 @@ priv fn sse_response(move payload: str) -> http.Response {
     }
 }
 
-/// Handles MCP 2026-07-28 `subscriptions/listen` requests.
-/// Returns `.None` if `body` is not a `subscriptions/listen` JSON-RPC request.
-priv fn maybe_handle_subscriptions_listen(body: [u8]) -> Option<http.Response>
-    needs { SubscriptionBus } {
+priv fn updated_notification(id_raw: str, uri: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":${std.json.encode(uri)},\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$id_raw}}}"
+}
+
+/// Parses a `subscriptions/listen` request, keeping only the resources that can change. Returns
+/// `.None` for any other message, and an empty `id_raw` for a listen sent without an id.
+priv fn parse_listen_request(body: [u8]) -> Option<ListenRequest> {
     let text = (try std.bytes.to_str(body)).ok() ?? return .None
     let doc = match try std.json.Doc.parse_with(text, gateway_strict_json_options()) {
         .Ok(d) => d,
@@ -60,65 +146,70 @@ priv fn maybe_handle_subscriptions_listen(body: [u8]) -> Option<http.Response>
     }
     let root = doc.root()
     if !root.is_object() { return .None }
-    let method = match root.get("method") {
-        .Some(m) => match m.as_str() {
-            .Some(s) => s,
-            .None => return .None,
-        },
-        .None => return .None,
-    }
-    if method != "subscriptions/listen" {
-        return .None
-    }
+    let method = (root.get("method") ?? return .None).as_str() ?? return .None
+    if method != "subscriptions/listen" { return .None }
     let id_raw = match root.get("id") {
         .Some(id_node) => (try std.bytes.to_str(id_node.raw_bytes())).ok() ?? "null",
-        .None => return .Some(http.Response.empty(202u16)),
+        .None => "",
     }
-
-    let honored: Vec<str> = []
-    let resources_list_changed = false
+    let uris: Vec<str> = []
+    let list_changed = false
     if root.get("params") is .Some(p) && p.is_object() {
         if p.get("notifications") is .Some(n) && n.is_object() {
             if n.get("resourcesListChanged") is .Some(rlc) && rlc.as_bool() == .Some(true) {
-                resources_list_changed = true
+                list_changed = true
             }
             if n.get("resourceSubscriptions") is .Some(arr) && arr.is_array() {
                 let len = arr.len()
                 for i in 0u64..len {
                     if arr.at(i) is .Some(item) && item.as_str() is .Some(u) {
-                        if is_subscribable_uri(u) {
-                            honored.push(u)
-                        }
+                        if is_subscribable_uri(u) && !uris.contains(u) { uris.push(u) }
                     }
                 }
             }
         }
     }
+    .Some(ListenRequest { id_raw, uris, list_changed })
+}
 
-    let ack = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$id_raw},\"notifications\":{\"resourcesListChanged\":$resources_list_changed,\"resourceSubscriptions\":${std.json.encode(honored)}}}}"
-    let stream = "data: $ack\n\n"
+priv fn listen_ack(request: ListenRequest) -> str {
+    let id_raw = request.id_raw
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$id_raw},\"notifications\":{\"resourcesListChanged\":${request.list_changed},\"resourceSubscriptions\":${std.json.encode(request.uris)}}}}"
+}
 
-    // Emit any pending resource update matching the honored subscriptions.
+/// The latest update if it matches, so a client that reconnects learns about a change it missed.
+priv fn missed_update(request: ListenRequest, ver: u64, last_uri: str) -> Option<str> {
+    if ver == 0u64 || !request.uris.contains(last_uri) { return .None }
+    .Some(updated_notification(request.id_raw, last_uri))
+}
+
+/// Keeps `conn` open as a live stream. Returns `.None` if the body isn't a listen request or no
+/// stream can be opened, and then `maybe_handle_subscriptions_listen` answers it in one reply.
+priv fn open_listen_stream(conn: http.ConnId, body: [u8]) -> Option<http.Outcome> needs { SubscriptionBus } {
+    let request = parse_listen_request(body) ?? return .None
+    if request.id_raw.is_empty() || !SubscriptionBus.prepare_stream(conn, request) { return .None }
+    .Some(http.Outcome.Sse {
+        head: http.ResponseHead.sse(),
+        config: http.SseConfig { heartbeat_ms: LISTEN_HEARTBEAT_MS },
+    })
+}
+
+/// Answers `subscriptions/listen` with a single reply when a live stream isn't possible.
+/// Returns `.None` if `body` is not a `subscriptions/listen` JSON-RPC request.
+priv fn maybe_handle_subscriptions_listen(body: [u8]) -> Option<http.Response>
+    needs { SubscriptionBus } {
+    let request = parse_listen_request(body) ?? return .None
+    if request.id_raw.is_empty() { return .Some(http.Response.empty(202u16)) }
+    let stream = "data: ${listen_ack(request)}\n\n"
     let (ver, last_uri) = SubscriptionBus.snapshot()
-    if ver > 0u64 && !last_uri.is_empty() {
-        let matched = for u in honored {
-            if u == last_uri { break true }
-        } else {
-            false
-        }
-        if matched {
-            let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":${std.json.encode(last_uri)},\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$id_raw}}}"
-            stream = "${stream}data: $note\n\n"
-        }
-    }
-
+    if missed_update(request, ver, last_uri) is .Some(note) { stream = "${stream}data: $note\n\n" }
     .Some(sse_response(move stream))
 }
 
 test "subscriptions/listen acknowledges supported URIs and emits resource updates" {
     let bus = std.sync.Shared.new_mutex(SubscriptionBusState {})
     defer std.sync.Shared.release_mutex(move bus)
-    provide { SubscriptionBusLive(bus) } {
+    provide { http.SseHub.None, SubscriptionBusLive(bus) } {
         SubscriptionBus.notify_updated(SKILL_URI_MACROS)
         let req = r#"{"jsonrpc":"2.0","id":7,"method":"subscriptions/listen","params":{"notifications":{"resourcesListChanged":true,"resourceSubscriptions":["skill://cathode/references/macros.md","skill://unknown"]}}}"#
         let resp = maybe_handle_subscriptions_listen(std.bytes.of_str(req).view_of())

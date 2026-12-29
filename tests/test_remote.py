@@ -2657,3 +2657,72 @@ async def test_bridge_requests_reuse_one_connection(tmp_path: Path) -> None:
                 assert out["result"] == {"ok": True}
                 assert len(transports) == 11
                 assert transports[-1] is not transports[-2]
+
+
+MACROS_URI = "skill://cathode/references/macros.md"
+
+
+class _Listener:
+    """One open `subscriptions/listen` stream."""
+
+    def __init__(self, gw: _CathodeGateway, request_id: Any, uris: list[str]) -> None:
+        self.messages: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.ended = threading.Event()
+        body = {
+            "jsonrpc": "2.0", "id": request_id, "method": "subscriptions/listen",
+            "params": {"notifications": {"resourceSubscriptions": uris}},
+        }
+        self._resp = urlopen(Request(gw.url, json.dumps(body).encode(), {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Authorization": f"Bearer {gw.token}",
+        }), timeout=30)
+        assert self._resp.headers.get_content_type() == "text/event-stream"
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        try:
+            for line in self._resp:
+                if line.startswith(b"data:"):
+                    self.messages.put(json.loads(line[5:]))
+        except (OSError, ValueError, AttributeError):
+            pass
+        self.ended.set()
+
+    def next(self, timeout: float = 2.0) -> dict[str, Any]:
+        return self.messages.get(timeout=timeout)
+
+    def close(self) -> None:
+        # Shut the socket down first: `close` alone waits for the reader thread.
+        self._resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+
+
+def test_subscriptions_stay_open_and_push_updates(tmp_path: Path) -> None:
+    with MockAndroidTV() as tv, _pair_and_start(tmp_path, tv) as gw:
+        listeners = [_Listener(gw, i, [MACROS_URI]) for i in ("a", 7)]
+        other = _Listener(gw, "other", ["skill://cathode/SKILL.md"])
+        for listener in [*listeners, other]:
+            assert listener.next()["method"] == "notifications/subscriptions/acknowledged"
+
+        # More saves than the server has worker threads, so open streams must not hold one each.
+        for n in range(6):
+            gw.tool("tv_eval", code="return 1", save_as=f"macro_{n}")
+            for listener, request_id in zip(listeners, ("a", 7)):
+                note = listener.next()
+                assert note["method"] == "notifications/resources/updated"
+                assert note["params"]["uri"] == MACROS_URI
+                assert note["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == request_id
+        assert other.messages.empty()
+
+        # A client that leaves doesn't disturb the others.
+        listeners[0].close()
+        assert listeners[0].ended.wait(2)
+        gw.tool("tv_eval", code="return 1", save_as="last")
+        assert listeners[1].next()["method"] == "notifications/resources/updated"
+
+        # Open streams don't delay shutdown.
+        started = time.monotonic()
+        gw.proc.terminate()
+        assert gw.proc.wait(timeout=5) == 0
+        assert time.monotonic() - started < 3
+        assert listeners[1].ended.wait(2)
