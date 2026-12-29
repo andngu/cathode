@@ -10,6 +10,7 @@ no Python sidecar are used.
 from __future__ import annotations
 
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import ctypes.util
@@ -2490,13 +2491,13 @@ def test_native_startup_fails_closed_and_preserves_client_identity(tmp_path: Pat
     assert b"cathode pair" in rejected()
 
 
-def _pair_and_start(tmp_path: Path, tv: MockAndroidTV) -> _CathodeGateway:
+def _pair_and_start(tmp_path: Path, tv: MockAndroidTV, **env: str) -> _CathodeGateway:
     directory = tmp_path / "certs"
     result, _ = _run_cathode_pair(
         cert_dir=directory, mock_tv=tv, tmp_home=tmp_path, pin_provider=lambda s: s.pin
     )
     assert result.returncode == 0, result.stderr
-    return _CathodeGateway(cert_dir=directory, mock_tv=tv, tmp_home=tmp_path)
+    return _CathodeGateway(cert_dir=directory, mock_tv=tv, tmp_home=tmp_path, **env)
 
 
 def _start_task(gw: _CathodeGateway, code: str) -> str:
@@ -2726,3 +2727,64 @@ def test_subscriptions_stay_open_and_push_updates(tmp_path: Path) -> None:
         assert gw.proc.wait(timeout=5) == 0
         assert time.monotonic() - started < 3
         assert listeners[1].ended.wait(2)
+
+
+async def test_wait_for_visual_change_compares_screenshots(tmp_path: Path) -> None:
+    import io
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from PIL import Image, ImageDraw
+
+    def frame(box=None) -> str:
+        picture = Image.new("RGB", (320, 180), (30, 30, 60))
+        if box:
+            ImageDraw.Draw(picture).rectangle(box, fill=(240, 200, 40))
+        out = io.BytesIO()
+        picture.save(out, "JPEG", quality=80)
+        return base64.b64encode(out.getvalue()).decode()
+
+    plain, moved = frame(), frame((160, 90, 239, 134))
+    replies: list[str | None] = []
+
+    async def bridge(request):
+        if request.path != "/screenshot":
+            raise web.HTTPNotFound()
+        assert request.query["max_width"] == "320"
+        await asyncio.sleep(0.3)  # About as slow as a real TV.
+        reply = replies.pop(0) if len(replies) > 1 else replies[0]
+        if reply is None:
+            return web.json_response({"error": "rate limit exceeded"}, status=429)
+        return web.json_response({"data": reply, "mimeType": "image/jpeg"})
+
+    app = web.Application()
+    app.router.add_route("*", "/{route}", bridge)
+    async with TestServer(app) as server:
+        with MockAndroidTV() as tv, _pair_and_start(
+            tmp_path, tv,
+            CATHODE_INSPECTION_TOKEN=secrets.token_hex(32),
+            CATHODE_INSPECTION_URL=str(server.make_url("/")),
+        ) as gw:
+            async def run(code: str, *frames: str | None):
+                replies[:] = frames
+                return (await asyncio.to_thread(gw.tv_eval, code))["result"]
+
+            # The change lands before the wait starts, and Android refuses one capture.
+            hit = await run(
+                "tv.mark_screen() return tv.wait_for_visual_change(4000)", plain, None, plain, moved
+            )
+            assert hit["changed"] and 5 < hit["percent"] < 9
+            area = hit["area"]
+            assert abs(area["x"] - 50) < 4 and abs(area["y"] - 50) < 6
+            assert abs(area["w"] - 25) < 6 and abs(area["h"] - 25) < 8
+
+            # The last capture runs out of time, which must not hide the answer.
+            still = await run("return tv.wait_for_visual_change(1500)", plain)
+            assert still["changed"] is False
+            small = await run("return tv.wait_for_visual_change(1200, 50)", plain, moved)
+            assert small["changed"] is False
+
+            bad = await run(
+                "local ok, e = pcall(tv.wait_for_visual_change, 900) return tostring(e)", "bm90IGFuIGltYWdl"
+            )
+            assert "invalid_screenshot" in bad

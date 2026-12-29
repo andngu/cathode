@@ -193,7 +193,7 @@ test "DirectInspection: fails closed when unconfigured or given invalid DirectCo
             http.ClientStubCtrl.on_get("/tree", 200u16, DIRECT_TEST_TREE)
             assert InspectionClient.get_tree(1000u64) == failure("inspection_unavailable")
             assert InspectionClient.perform_action("g1-n0", "click", 1000u64) == failure("inspection_unavailable")
-            assert InspectionClient.screenshot(1280u64) == failure("inspection_unavailable")
+            assert InspectionClient.screenshot(1280u64, 5_000u64) == failure("inspection_unavailable")
             assert !InspectionClient.subscribe_events(500u64)
             assert http.ClientStubCtrl.request_count() == 0u64
             assert std.sys.Clock.now() == 0u64
@@ -234,7 +234,7 @@ test "DirectInspection: routes use direct absolute URL, Bearer auth, and X-Timeo
         let action_raw: str = InspectionClient.perform_action("g1-n0", "focus", 900u64)
         assert action_raw == r#"{"ok":true}"#
 
-        let shot_raw: str = InspectionClient.screenshot(1280u64)
+        let shot_raw: str = InspectionClient.screenshot(1280u64, 5_000u64)
         assert field(shot_raw, "data").as_str() == .Some("iVBORw0KGgo=")
         assert field(shot_raw, "mimeType").as_str() == .Some("image/png")
 
@@ -289,7 +289,7 @@ test "DirectInspection: rejects redirects, maps HTTP errors and timeouts, and ho
 
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on_get("/screenshot", 503u16, r#"{"error":"accessibility_not_connected"}"#)
-        assert InspectionClient.screenshot(1280u64) == failure("accessibility_not_connected")
+        assert InspectionClient.screenshot(1280u64, 5_000u64) == failure("accessibility_not_connected")
 
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on_error(
@@ -368,7 +368,7 @@ test "DirectInspection: end-to-end snapshot, focus, click, fallback, and wait_fo
         http.ClientStubCtrl.on_get("/screenshot", 500u16, r#"{"error":""}"#)
         assert InspectionClient.get_tree(500u64) == failure("inspection_unavailable")
         assert InspectionClient.perform_action("g1-n0", "click", 500u64) == failure("inspection_unavailable")
-        assert InspectionClient.screenshot(1280u64) == failure("inspection_unavailable")
+        assert InspectionClient.screenshot(1280u64, 5_000u64) == failure("inspection_unavailable")
 
         // wait_for_text finds existing label immediately and times out via 100ms poll when absent.
         http.ClientStubCtrl.clear_routes()

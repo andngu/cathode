@@ -42,7 +42,7 @@ priv layer InspectionHttp: InspectionClient needs { http.Client } {
     fn launch_app(_target: str, _ms: u64) -> str { failure("action_unsupported") }
     fn playback(_ms: u64) -> str { failure("action_unsupported") }
     fn seek(_position_ms: u64, _ms: u64) -> str { failure("action_unsupported") }
-    fn screenshot(width: u64) -> str { test_exchange("/screenshot?max_width=$width", "", 5000, "inspection_unavailable") }
+    fn screenshot(width: u64, _ms: u64) -> str { test_exchange("/screenshot?max_width=$width", "", 5000, "inspection_unavailable") }
     fn subscribe_events(ms: u64) -> bool { ok(test_exchange("/wait", "", ms, "inspection_unavailable")) }
     fn wait_for_change(ms: u64, _settle_ms: u64) -> bool { ok(test_exchange("/wait", "", ms, "inspection_unavailable")) }
 }

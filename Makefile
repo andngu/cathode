@@ -8,7 +8,7 @@ build:
 gateway-test: build
 	blood check
 	blood test
-	uv run --no-project --with pytest --with pytest-asyncio --with androidtvremote2==0.3.3 --with cryptography --with aiohttp python -m pytest -q -o asyncio_mode=auto tests/test_remote.py
+	uv run --no-project --with pytest --with pytest-asyncio --with androidtvremote2==0.3.3 --with cryptography --with aiohttp --with pillow python -m pytest -q -o asyncio_mode=auto tests/test_remote.py
 
 test: gateway-test
 

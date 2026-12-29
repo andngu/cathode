@@ -34,6 +34,7 @@ priv struct Navigation {
     ids: Vec<str> = []
     nodes: Vec<Node> = []
     prev_nodes: Vec<Node> = []
+    screen: Option<image.Image> = .None
 }
 
 priv fn sanitize_label(label: str) -> str {
@@ -333,6 +334,14 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
         if cap == 0 || cap > 20_000 || settle > 2_000 { return bad }
         let changed = InspectionClient.wait_for_change(std.num.min(cap, ms), settle)
         return if changed { "true" } else { "false" }
+    }
+    if method == "mark_screen" && a.is_empty() { return mark_screen(mut nav) }
+    if method == "wait_for_visual_change" {
+        if a.len() > 2 { return bad }
+        let cap = if a.len() >= 1 { a[0].as_u64() ?? return bad } else { 5_000u64 }
+        let percent = if a.len() == 2 { a[1].as_f64() ?? return bad } else { VISUAL_DEFAULT_PERCENT }
+        if cap == 0 || cap > 20_000 || !(percent >= 0.0 && percent <= 100.0) { return bad }
+        return wait_for_visual_change(mut nav, cap, percent)
     }
     if method == "diff" && a.is_empty() {
         let raw = refresh(mut nav, ms)

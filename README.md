@@ -151,6 +151,8 @@ return {ok=false, reason="No clickable title"}
 | `tv.text(text, submit)` | Send IME text and optionally press Enter |
 | `tv.sleep(ms)` | Sleep within the remaining deadline |
 | `tv.wait_for_change(ms?, settle_ms?)` | Wait for a Bridge UI event and settle window before returning whether UI changed |
+| `tv.mark_screen()` | Remember the current picture. Call it before the keys whose effect you want to see |
+| `tv.wait_for_visual_change(ms?, min_percent?)` | Compare screenshots with the marked picture and return `{changed, percent, area}`, for apps that expose no useful UI tree. Playing video always counts as a change. |
 | `tv.snapshot()` | Return visible nodes with short refs, label, role, focus flags, clickability, bounds and optional range |
 | `tv.snapshot({compact=true})` | Return a compact line-per-node summary of the visible tree |
 | `tv.diff()` | Return a compact diff of UI nodes added or changed since the previous snapshot |

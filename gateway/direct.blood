@@ -183,8 +183,8 @@ priv layer DirectInspection(config: DirectConfig, events: std.sync.Shared<std.sy
         direct_exchange(resolved, "/seek", payload, ms)
     }
 
-    fn screenshot(width: u64) -> str {
-        direct_exchange(resolved, "/screenshot?max_width=${std.num.min(width, 3840u64)}", "", DIRECT_SCREENSHOT_TIMEOUT_MS)
+    fn screenshot(width: u64, ms: u64) -> str {
+        direct_exchange(resolved, "/screenshot?max_width=${std.num.min(width, 3840u64)}", "", std.num.min(ms, DIRECT_SCREENSHOT_TIMEOUT_MS))
     }
 
     fn subscribe_events(ms: u64) -> bool {
