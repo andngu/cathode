@@ -35,7 +35,7 @@ priv layer RemoteHttp: RemoteClient needs { http.Client } {
 
 priv layer InspectionHttp: InspectionClient needs { http.Client } {
     fn get_focus(ms: u64) -> str { test_exchange("/tree", "", ms, "inspection_unavailable") }
-    fn get_tree(ms: u64) -> str { test_exchange("/tree", "", ms, "inspection_unavailable") }
+    fn get_tree(ms: u64, _after_key: bool) -> str { test_exchange("/tree", "", ms, "inspection_unavailable") }
     fn perform_action(id: str, action: str, ms: u64) -> str {
         test_exchange("/action", "{\"id\":${std.json.encode(id)},\"action\":${std.json.encode(action)}}", ms, "inspection_unavailable")
     }

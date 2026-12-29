@@ -191,7 +191,7 @@ test "DirectInspection: fails closed when unconfigured or given invalid DirectCo
         }
         provide { std.sys.Clock.Test, http.Client.Stub(.empty()), DirectInspection(cfg, events) } {
             http.ClientStubCtrl.on_get("/tree", 200u16, DIRECT_TEST_TREE)
-            assert InspectionClient.get_tree(1000u64) == failure("inspection_unavailable")
+            assert InspectionClient.get_tree(1000u64, false) == failure("inspection_unavailable")
             assert InspectionClient.perform_action("g1-n0", "click", 1000u64) == failure("inspection_unavailable")
             assert InspectionClient.screenshot(1280u64, 5_000u64) == failure("inspection_unavailable")
             assert !InspectionClient.subscribe_events(500u64)
@@ -228,7 +228,7 @@ test "DirectInspection: routes use direct absolute URL, Bearer auth, and X-Timeo
             r#"{"data":"iVBORw0KGgo=","mimeType":"image/png"}"#,
         )
 
-        let tree_raw: str = InspectionClient.get_tree(1234u64)
+        let tree_raw: str = InspectionClient.get_tree(1234u64, false)
         assert tree_raw.contains("g1-n0")
 
         let action_raw: str = InspectionClient.perform_action("g1-n0", "focus", 900u64)
@@ -279,13 +279,13 @@ test "DirectInspection: rejects redirects, maps HTTP errors and timeouts, and ho
             move redir_headers,
             std.bytes.of_str(r#"{"error":"moved"}"#),
         ))
-        assert InspectionClient.get_tree(1000u64) == failure("inspection_unavailable")
+        assert InspectionClient.get_tree(1000u64, false) == failure("inspection_unavailable")
         assert http.ClientStubCtrl.request_count() == 1u64
 
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
         http.ClientStubCtrl.on_get("/tree", 401u16, r#"{"error":"unauthorized"}"#)
-        assert InspectionClient.get_tree(1000u64) == failure("unauthorized")
+        assert InspectionClient.get_tree(1000u64, false) == failure("unauthorized")
 
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on_get("/screenshot", 503u16, r#"{"error":"accessibility_not_connected"}"#)
@@ -300,7 +300,7 @@ test "DirectInspection: rejects redirects, maps HTTP errors and timeouts, and ho
         assert InspectionClient.perform_action("g1-n0", "click", 500u64) == failure("timeout")
 
         http.ClientStubCtrl.clear_requests()
-        assert InspectionClient.get_tree(0u64) == failure("timeout")
+        assert InspectionClient.get_tree(0u64, false) == failure("timeout")
         assert http.ClientStubCtrl.request_count() == 0u64
     }
 }
@@ -367,7 +367,7 @@ test "DirectInspection: end-to-end snapshot, focus, click, fallback, and wait_fo
         http.ClientStubCtrl.on_get("/tree", 200u16, "not-json")
         http.ClientStubCtrl.on_post("/action", 400u16, r#"{"ok":false}"#)
         http.ClientStubCtrl.on_get("/screenshot", 500u16, r#"{"error":""}"#)
-        assert InspectionClient.get_tree(500u64) == failure("inspection_unavailable")
+        assert InspectionClient.get_tree(500u64, false) == failure("inspection_unavailable")
         assert InspectionClient.perform_action("g1-n0", "click", 500u64) == failure("inspection_unavailable")
         assert InspectionClient.screenshot(1280u64, 5_000u64) == failure("inspection_unavailable")
 
@@ -379,5 +379,31 @@ test "DirectInspection: end-to-end snapshot, focus, click, fallback, and wait_fo
         let missed: str = dispatch(mut nav, "wait_for_text", r#"["DoesNotExist", 250]"#)
         assert missed == failure("timeout")
         assert std.sys.Clock.now() >= 250_000_000u64
+    }
+}
+
+test "only the first full inspection after a recent key requests transition prefetch" {
+    let events = std.sync.Shared.new_mutex(BridgeEvents {})
+    defer std.sync.Shared.release_mutex(move events)
+    let cfg = DirectConfig { url: "http://192.168.1.42:8765", token: DIRECT_TEST_TOKEN.clone() }
+    provide {
+        std.sys.Clock.Test, http.Client.Stub(.empty()), DirectInspection(cfg, events),
+        DirectTestRemote, SubtitleLookupNull, TvMemoryNull,
+    } {
+        http.ClientStubCtrl.on_get("/tree", 200u16, DIRECT_TEST_TREE)
+        let nav = Navigation { deadline: 2_000_000_000u64 }
+        assert ok(dispatch(mut nav, "keys", r#"[["RIGHT"]]"#))
+        let snapshot = dispatch(mut nav, "snapshot", "[]")
+        assert snapshot.contains("YouTube") && snapshot.contains("Search")
+        assert dispatch(mut nav, "diff", "[]") == "\"(no change)\""
+        assert dispatch(mut nav, "click", r#"["@e1"]"#) == failure("stale_ref")
+        assert ok(dispatch(mut nav, "keys", r#"[["LEFT"]]"#))
+        let _ = dispatch(mut nav, "sleep", "[400]")
+        let _ = dispatch(mut nav, "snapshot", "[]")
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 3
+        assert calls[0].url.ends_with("/tree?after_key=true")
+        assert calls[1].url.ends_with("/tree")
+        assert calls[2].url.ends_with("/tree")
     }
 }

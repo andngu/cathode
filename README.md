@@ -309,6 +309,8 @@ cathode eval 'tv.keys({"RIGHT"}); return tv.wait_for_focus("Stremio").label'
 
 The gateway checks focus immediately through `GET /tree?focus=true`. Update both the gateway and Bridge to avoid walking the entire screen. Older Bridges ignore the query and return the full tree. If Android reports no focused node, the gateway retries with the full tree. It checks textboxes against the entire tree before returning them for typing. Focus reads invalidate earlier refs and leave the last full screen available for diffs.
 
+To inspect the whole screen immediately after navigation, use `cathode eval 'tv.keys({"RIGHT"}); return tv.snapshot()'`. The gateway marks the first full read within 350 ms of a successful key sequence so the Bridge can batch Android accessibility requests during animations. Each read issues fresh refs. A single snapshot can still show a transition in progress. Use a targeted wait when you need a particular label or focus.
+
 Bridge WebSocket events trigger fresh reads. The maximum delay between a missed read and the next request is 50 ms for focus and 75 ms for text, even if an event is lost. App waits check local Remote state every 20 ms. These intervals exclude the time the TV takes to answer.
 
 The automated suite checks protocol and control behavior against simulated TVs. Actual latency depends on the device, app and network. The suite does not measure HDMI-CEC or RAM during 4K playback.

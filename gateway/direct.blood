@@ -158,8 +158,9 @@ priv layer DirectInspection(config: DirectConfig, events: std.sync.Shared<std.sy
         // Older Bridges ignore the query and return a full tree.
         direct_exchange(resolved, "/tree?focus=true", "", ms)
     }
-    fn get_tree(ms: u64) -> str {
-        direct_exchange(resolved, "/tree", "", ms)
+    fn get_tree(ms: u64, after_key: bool) -> str {
+        let path = if after_key { "/tree?after_key=true" } else { "/tree" }
+        direct_exchange(resolved, path, "", ms)
     }
 
     fn perform_action(id: str, action: str, ms: u64) -> str {

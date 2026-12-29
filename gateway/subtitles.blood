@@ -965,7 +965,7 @@ test "resolve_subtitles_dir follows CATHODE_SUBTITLES_DIR, XDG_CACHE_HOME, and H
 
 priv layer SubtitleMockInspection(playback_json: str): InspectionClient {
     fn get_focus(_ms: u64) -> str { "[]" }
-    fn get_tree(_ms: u64) -> str { "[]" }
+    fn get_tree(_ms: u64, _after_key: bool) -> str { "[]" }
     fn perform_action(_id: str, _action: str, _ms: u64) -> str { failure("action_unsupported") }
     fn set_progress(_id: str, _value: f64, _ms: u64) -> str { failure("action_unsupported") }
     fn launch_app(_target: str, _ms: u64) -> str { failure("action_unsupported") }

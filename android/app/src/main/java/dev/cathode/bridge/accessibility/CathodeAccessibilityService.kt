@@ -13,6 +13,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -61,6 +62,11 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
 
     private val nodeRegistry = NodeRegistry()
     private val eventHub = EventHub()
+
+    // During launcher animations new events can interrupt Android's default
+    // descendant prefetch. Only pay for a synchronous batch around transitions.
+    @Volatile
+    private var prefetchUntilMs = 0L
     private val lifecycleMutex = Mutex()
 
     private var server: BridgeHttpServer? = null
@@ -101,6 +107,11 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            prefetchUntilMs = SystemClock.uptimeMillis() + TRANSITION_PREFETCH_MS
+        }
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             // Invalidate cached snapshot handles immediately when foreground window changes.
             nodeRegistry.invalidate()
@@ -124,7 +135,7 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         super.onDestroy()
     }
 
-    override suspend fun getTree(focusOnly: Boolean): List<TreeNodeDto> {
+    override suspend fun getTree(focusOnly: Boolean, afterKey: Boolean): List<TreeNodeDto> {
         if (!::accessibilityDispatcher.isInitialized) return emptyList()
         return withTimeoutOrNull(TREE_TIMEOUT_MS) {
             withContext(accessibilityDispatcher) {
@@ -137,7 +148,7 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
                         null
                     }
                 } else {
-                    obtainBestActiveRoot()
+                    obtainBestActiveRoot(afterKey)
                 }
                 // Keep provisioning controls and revealed tokens out of remote snapshots.
                 if (root?.packageName?.toString() == packageName ||
@@ -199,9 +210,16 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         }
     }
 
-    private fun obtainBestActiveRoot(): AccessibilityNodeInfo? {
+    private fun obtainBestActiveRoot(afterKey: Boolean): AccessibilityNodeInfo? {
         val activeRoot = try {
-            rootInActiveWindow
+            if (Build.VERSION.SDK_INT >= 33 && (afterKey || SystemClock.uptimeMillis() < prefetchUntilMs)) {
+                getRootInActiveWindow(
+                    AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_DEPTH_FIRST or
+                        AccessibilityNodeInfo.FLAG_PREFETCH_UNINTERRUPTIBLE,
+                )
+            } else {
+                rootInActiveWindow
+            }
         } catch (_: Exception) {
             null
         }
@@ -461,6 +479,7 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         private const val TAG = "CathodeA11yService"
         private const val NOTIFICATION_CHANNEL_ID = "cathode_bridge_service"
         private const val NOTIFICATION_ID = 4201
+        private const val TRANSITION_PREFETCH_MS = 350L
         private const val TREE_TIMEOUT_MS = 3_000L
         private const val ACTION_TIMEOUT_MS = 3_000L
     }

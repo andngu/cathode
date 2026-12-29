@@ -29,7 +29,7 @@ priv layer TimerTvLive(tv: std.sync.Shared<std.sync.Mutex<TimerTv>>): RemoteClie
     }
     fn send_text(_text: str, _submit: bool, _ms: u64) -> str { failure("unexpected") }
     fn get_focus(_ms: u64) -> str { failure("unexpected") }
-    fn get_tree(_ms: u64) -> str { failure("unexpected") }
+    fn get_tree(_ms: u64, _after_key: bool) -> str { failure("unexpected") }
     fn perform_action(_id: str, _action: str, _ms: u64) -> str { failure("unexpected") }
     fn set_progress(_id: str, _value: f64, _ms: u64) -> str { failure("unexpected") }
     fn launch_app(_target: str, _ms: u64) -> str { failure("unexpected") }

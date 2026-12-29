@@ -57,6 +57,10 @@ Returns a flat JSON array of accessibility nodes from the current active window 
 ]
 ```
 
+### `GET /tree?after_key=true`
+
+Returns the same full tree and replaces the previous snapshot. On Android 13 and newer the hint requests a depth-first batch of descendants before the traversal starts. This helps when the request arrives before the focus event. The Bridge also uses this strategy for 350 ms after a focus or window transition. On a settled screen it uses Android’s normal root lookup. Neither path reuses a previous response.
+
 ### `GET /tree?focus=true`
 
 Read only Android’s current input focus. This returns the same array format with at most one visible node, or an empty array if focus is unavailable. Like a full tree read, it replaces the node registry and expires prior IDs. The Bridge excludes its own provisioning UI. Older versions ignore the query, so clients must still filter for a unique focused node.

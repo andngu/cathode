@@ -79,8 +79,11 @@ class BridgeHttpServerTest {
         }
         var seekHandler: (Long) -> Boolean = { true }
 
-        override suspend fun getTree(focusOnly: Boolean): List<TreeNodeDto> =
-            if (focusOnly) tree.filter { it.focused } else tree
+        var lastAfterKey = false
+        override suspend fun getTree(focusOnly: Boolean, afterKey: Boolean): List<TreeNodeDto> {
+            lastAfterKey = afterKey
+            return if (focusOnly) tree.filter { it.focused } else tree
+        }
         override suspend fun performAction(id: String, action: NodeAction, value: Float?): Boolean = actionHandler(id, action, value)
         override suspend fun launchApp(target: String): Boolean = launchHandler(target)
         override suspend fun captureScreenshot(maxWidth: Int?): ScreenshotOutcome = screenshotHandler(maxWidth)
@@ -140,6 +143,12 @@ class BridgeHttpServerTest {
         }
         val nodes = BridgeJson.instance.parseToJsonElement(response.bodyAsText()).jsonArray
         assertEquals("target", nodes.single().jsonObject["id"]?.jsonPrimitive?.content)
+        assertEquals(false, backend.lastAfterKey)
+        val full = client.get("/tree?after_key=true") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+        }
+        assertEquals(true, backend.lastAfterKey)
+        assertEquals(2, BridgeJson.instance.parseToJsonElement(full.bodyAsText()).jsonArray.size)
     }
 
     @Test

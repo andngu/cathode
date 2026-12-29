@@ -24,7 +24,7 @@ object AccessibilityTreeExtractor {
         }
 
         val collected = ArrayList<PendingSnapshotNode>(64)
-        val visited = HashSet<Int>(128)
+        val visited = WalkBudget()
 
         try {
             traverse(
@@ -33,6 +33,7 @@ object AccessibilityTreeExtractor {
                 visited = visited,
                 collected = collected,
                 focusOnly = focusOnly,
+                labels = ArrayList(),
             )
         } catch (_: Exception) {
             // If traversal fails mid-way, keep any valid nodes collected so far.
@@ -41,26 +42,73 @@ object AccessibilityTreeExtractor {
         return registry.replaceSnapshot(collected)
     }
 
+    // Only original text contributes to a parent label, never synthesized labels.
+    internal class DescendantLabel(private val depth: Int) {
+        private val snippets = ArrayList<String>(DESCENDANT_LABEL_MAX_SNIPPETS)
+
+        fun accepts(childDepth: Int): Boolean =
+            childDepth - depth in 1..DESCENDANT_LABEL_DEPTH && snippets.size < DESCENDANT_LABEL_MAX_SNIPPETS
+
+        fun visit(childDepth: Int, text: String) {
+            if (accepts(childDepth) && text.isNotEmpty() && text !in snippets) {
+                snippets.add(text)
+            }
+        }
+
+        fun value(): String = cleanText(snippets.joinToString(" • "))
+    }
+
+    // Android 30–32 can reuse recycled objects for later siblings. Only the
+    // current path identifies cycles, while the total visit budget stays fixed.
+    internal class WalkBudget {
+        private val path = java.util.IdentityHashMap<Any, Boolean>()
+        private var count = 0
+        // The final retained card can still need a label at the output cap.
+        // Bound this lookahead separately from the main traversal.
+        private var labelVisits = 0
+        val labelsExhausted get() = labelVisits >= MAX_NODES * 4
+        fun enterLabel(node: Any): Boolean {
+            if (labelsExhausted || path.put(node, true) != null) return false
+            labelVisits++
+            return true
+        }
+
+        fun isActive(node: Any) = path.containsKey(node)
+
+        val exhausted get() = count >= MAX_NODES * 4
+
+        fun enter(node: Any): Boolean {
+            if (path.put(node, true) != null) return false
+            count++
+            return true
+        }
+
+        fun leave(node: Any) {
+            path.remove(node)
+        }
+    }
+
     private fun traverse(
         node: AccessibilityNodeInfo,
         depth: Int,
-        visited: MutableSet<Int>,
+        visited: WalkBudget,
         collected: MutableList<PendingSnapshotNode>,
+        labels: MutableList<DescendantLabel>,
         focusOnly: Boolean = false,
     ) {
-        if (depth > MAX_DEPTH || collected.size >= MAX_NODES || visited.size >= MAX_NODES * 4) {
-            AndroidAccessibilityNodeHandle.safeRecycle(node)
+        if (depth > MAX_DEPTH || collected.size >= MAX_NODES || visited.exhausted) {
+            // Preserve labels on the last retained card even when its children lie
+            // beyond the output limit. Label-only reads never retain handles.
+            visitLabelOnly(node, depth, labels, visited)
             return
         }
 
-        // Prevent cycles in buggy custom accessibility providers.
-        val identity = System.identityHashCode(node)
-        if (!visited.add(identity)) {
-            AndroidAccessibilityNodeHandle.safeRecycle(node)
-            return
-        }
+        // A cyclic provider may return the very same object as an ancestor.
+        // Its original owner is still using it, so do not recycle it here.
+        if (!visited.enter(node)) return
 
-        var label = extractOwnLabel(node)
+        val label = extractOwnLabel(node)
+        for (ancestor in labels) ancestor.visit(depth, label)
         val needsChildLabel = !node.isPassword && label.isEmpty() && (node.isClickable || node.isFocusable)
         val childCount = if (focusOnly && !needsChildLabel) 0 else try {
             node.childCount.coerceIn(0, MAX_NODES)
@@ -84,12 +132,6 @@ object AccessibilityTreeExtractor {
         val focusable = node.isFocusable
         val focused = node.isFocused
         val visible = node.isVisibleToUser
-
-        if (needsChildLabel) {
-            // On Google TV Leanback/Compose cards, titles are frequently on child TextViews
-            // inside a clickable/focusable container.
-            label = extractDescendantLabel(children, DESCENDANT_LABEL_DEPTH)
-        }
 
         val shouldInclude = clickable || focusable || focused || label.isNotEmpty()
         var retained = false
@@ -130,9 +172,12 @@ object AccessibilityTreeExtractor {
             retained = true
         }
 
+        val index = collected.lastIndex
+        val pending = if (needsChildLabel) DescendantLabel(depth) else null
+        if (pending != null) labels.add(pending)
         for (child in children) {
             if (focusOnly) {
-                AndroidAccessibilityNodeHandle.safeRecycle(child)
+                visitLabelOnly(child, depth + 1, labels, visited)
                 continue
             }
             traverse(
@@ -140,9 +185,16 @@ object AccessibilityTreeExtractor {
                 depth = depth + 1,
                 visited = visited,
                 collected = collected,
+                labels = labels,
             )
         }
 
+        if (pending != null) {
+            labels.removeAt(labels.lastIndex)
+            val entry = collected[index]
+            collected[index] = entry.copy(dtoWithoutId = entry.dtoWithoutId.copy(label = pending.value()))
+        }
+        visited.leave(node)
         if (!retained) {
             AndroidAccessibilityNodeHandle.safeRecycle(node)
         }
@@ -163,46 +215,39 @@ object AccessibilityTreeExtractor {
         return ""
     }
 
-    private fun extractDescendantLabel(
-        directChildren: List<AccessibilityNodeInfo>,
-        maxDepth: Int,
-    ): String {
-        val snippets = ArrayList<String>(DESCENDANT_LABEL_MAX_SNIPPETS)
-        fun collectFrom(nodes: List<AccessibilityNodeInfo>, remainingDepth: Int, owned: Boolean) {
-            for (child in nodes) {
-                if (snippets.size >= DESCENDANT_LABEL_MAX_SNIPPETS) {
-                    if (owned) AndroidAccessibilityNodeHandle.safeRecycle(child)
-                    continue
-                }
-                val own = extractOwnLabel(child)
-                if (own.isNotEmpty() && own !in snippets) {
-                    snippets.add(own)
-                }
-                if (remainingDepth > 1 && snippets.size < DESCENDANT_LABEL_MAX_SNIPPETS) {
-                    val grandCount = try {
-                        child.childCount.coerceIn(0, MAX_NODES)
-                    } catch (_: Exception) {
-                        0
-                    }
-                    val grandChildren = ArrayList<AccessibilityNodeInfo>(grandCount)
-                    for (i in 0 until grandCount) {
-                        val gc = try {
-                            child.getChild(i)
-                        } catch (_: Exception) {
-                            null
-                        }
-                        if (gc != null) grandChildren.add(gc)
-                    }
-                    collectFrom(grandChildren, remainingDepth - 1, owned = true)
-                }
-                if (owned) {
-                    AndroidAccessibilityNodeHandle.safeRecycle(child)
-                }
-            }
+    private fun visitLabelOnly(
+        node: AccessibilityNodeInfo,
+        depth: Int,
+        labels: List<DescendantLabel>,
+        visited: WalkBudget,
+    ) {
+        if (!visited.enterLabel(node)) {
+            if (!visited.isActive(node)) AndroidAccessibilityNodeHandle.safeRecycle(node)
+            return
         }
-
-        collectFrom(directChildren, maxDepth, owned = false)
-        return cleanText(snippets.joinToString(" • "))
+        try {
+            if (labels.none { it.accepts(depth) }) return
+            val text = extractOwnLabel(node)
+            for (ancestor in labels) ancestor.visit(depth, text)
+            if (labels.none { it.accepts(depth + 1) }) return
+            val count = try {
+                node.childCount.coerceIn(0, MAX_NODES)
+            } catch (_: Exception) {
+                return
+            }
+            for (i in 0 until count) {
+                if (visited.labelsExhausted || labels.none { it.accepts(depth + 1) }) break
+                val child = try {
+                    node.getChild(i)
+                } catch (_: Exception) {
+                    null
+                }
+                if (child != null) visitLabelOnly(child, depth + 1, labels, visited)
+            }
+        } finally {
+            visited.leave(node)
+            AndroidAccessibilityNodeHandle.safeRecycle(node)
+        }
     }
 
     internal fun cleanText(raw: CharSequence?): String {

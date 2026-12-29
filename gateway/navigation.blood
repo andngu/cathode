@@ -31,6 +31,7 @@ priv struct Node {
 priv struct Navigation {
     deadline: u64
     focus_only: bool = false
+    key_sent_at: Option<u64> = .None
     serial: u64 = 0
     ids: Vec<str> = []
     nodes: Vec<Node> = []
@@ -145,21 +146,25 @@ priv fn keep(node: NativeNode) -> bool {
     node.role != "container" && !node.role.ends_with("FrameLayout") && !node.label.trim().is_empty()
 }
 
-priv fn refresh(mut nav: Navigation, ms: u64) -> str needs { InspectionClient } {
-    let err = read_nodes(mut nav, ms, false)
-    if !err.is_empty() { return err }
-    std.json.encode(nav.nodes)
-}
-
 // Keep partial focus reads out of screen diffs. Every read still expires all prior refs.
-priv fn read_nodes(mut nav: Navigation, ms: u64, focus_only: bool) -> str needs { InspectionClient } {
+priv fn read_nodes(mut nav: Navigation, ms: u64, focus_only: bool) -> str needs { InspectionClient, std.sys.Clock } {
     if !nav.focus_only && !nav.nodes.is_empty() {
         nav.prev_nodes = nav.nodes.clone()
     }
     nav.nodes.clear()
     nav.ids.clear()
     nav.focus_only = focus_only
-    let raw = if focus_only { InspectionClient.get_focus(ms) } else { InspectionClient.get_tree(ms) }
+    // A tree request may reach the Bridge before Android reports the focus event.
+    let raw = if focus_only {
+        InspectionClient.get_focus(ms)
+    } else {
+        let recent = match nav.key_sent_at {
+            .Some(at) => std.sys.Clock.now() - at < 350_000_000u64,
+            .None => false,
+        }
+        nav.key_sent_at = .None
+        InspectionClient.get_tree(ms, recent)
+    }
     let nodes = std.json.decode<Vec<NativeNode>>(raw) ?? return failure("inspection_unavailable")
     for node in nodes {
         if keep(node) {
@@ -235,7 +240,7 @@ priv fn act(mut nav: Navigation, ref: str, click: bool) -> str needs { Inspectio
         if field(result, "ok").as_bool() == .Some(false) && focused {
             // A focus request can be accepted asynchronously. IDs change on refresh.
             let target = node.clone()
-            let _ = refresh(mut nav, remaining(nav.deadline))
+            let _ = read_nodes(mut nav, remaining(nav.deadline), false)
             let matches = 0u64
             let confirmed = false
             for candidate in nav.nodes {
@@ -262,18 +267,18 @@ priv fn wait_until(mut nav: Navigation, app: bool, query: str, timeout_ms: u64) 
             if !field(state, "error").is_null() { return state }
             if field(state, "connected").as_bool() == .Some(true) && field(state, "power").as_bool() == .Some(true) && field(state, "active_app").as_str() == .Some(query.clone()) { return state }
         } else {
-            let snapshot = refresh(mut nav, remaining(end))
-            if nav.nodes.is_empty() && snapshot != "[]" {
+            let err = read_nodes(mut nav, remaining(end), false)
+            if !err.is_empty() {
                 // Retry transient inspection blips during Android window transitions until the wait deadline.
-                if field(snapshot, "error").as_str() == .Some("inspection_unavailable") {
-                    last_err = snapshot
+                if field(err, "error").as_str() == .Some("inspection_unavailable") {
+                    last_err = err
                 } else {
-                    return snapshot
+                    return err
                 }
             } else {
                 last_err = ""
                 for node in nav.nodes {
-                    if node.label.contains(query) { return snapshot }
+                    if node.label.contains(query) { return std.json.encode(nav.nodes) }
                 }
             }
         }
@@ -293,19 +298,19 @@ priv fn wait_until_any_text(mut nav: Navigation, queries: Vec<str>, timeout_ms: 
     let end = std.num.min(nav.deadline, std.sys.Clock.now() + timeout_ms * 1_000_000)
     let last_err: str = ""
     while remaining(end) > 0 {
-        let snapshot = refresh(mut nav, remaining(end))
-        if nav.nodes.is_empty() && snapshot != "[]" {
-            if field(snapshot, "error").as_str() == .Some("inspection_unavailable") {
-                last_err = snapshot
+        let err = read_nodes(mut nav, remaining(end), false)
+        if !err.is_empty() {
+            if field(err, "error").as_str() == .Some("inspection_unavailable") {
+                last_err = err
             } else {
-                return snapshot
+                return err
             }
         } else {
             last_err = ""
             for node in nav.nodes {
                 for q in queries {
                     if node.label.contains(q) {
-                        return "{\"matched\":${std.json.encode(q)},\"nodes\":$snapshot}"
+                        return "{\"matched\":${std.json.encode(q)},\"nodes\":${std.json.encode(nav.nodes)}}"
                     }
                 }
             }
@@ -416,13 +421,13 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
         return wait_for_visual_change(mut nav, cap, percent)
     }
     if method == "diff" && a.is_empty() {
-        let raw = refresh(mut nav, ms)
-        if nav.nodes.is_empty() && raw != "[]" { return raw }
+        let err = read_nodes(mut nav, ms, false)
+        if !err.is_empty() { return err }
         return std.json.encode(format_diff(nav.prev_nodes, nav.nodes))
     }
     if method == "snapshot" && (a.is_empty() || (a.len() == 1 && a[0].is_object())) {
-        let raw = refresh(mut nav, ms)
-        if nav.nodes.is_empty() && raw != "[]" { return raw }
+        let err = read_nodes(mut nav, ms, false)
+        if !err.is_empty() { return err }
         if a.len() == 1 {
             let want_diff = (a[0].get("diff") ?? .Null).as_bool() == .Some(true)
             if want_diff {
@@ -433,7 +438,7 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
                 return std.json.encode(format_compact(nav.nodes))
             }
         }
-        return raw
+        return std.json.encode(nav.nodes)
     }
     if a.is_empty() || a.len() > 2 { return bad }
     let arg = a[0].as_str() ?? ""
@@ -452,7 +457,9 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
         let delay = if a.len() == 2 { a[1].as_u64() ?? return bad } else { 40u64 }
         if keys.is_empty() || keys.len() > 500 || delay > 5000 { return bad }
         if (keys.len() - 1) * delay >= ms { return failure("timeout") }
-        return RemoteClient.send_keys(keys, delay, ms)
+        let sent = RemoteClient.send_keys(keys, delay, ms)
+        if ok(sent) { nav.key_sent_at = .Some(std.sys.Clock.now()) }
+        return sent
     }
     if method == "wait_for_any_text" {
         let queries = std.json.decode<Vec<str>>(a[0].encode()) ?? return bad

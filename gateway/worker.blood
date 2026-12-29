@@ -118,7 +118,7 @@ priv fn run_eval(
         let screen_field = ""
         if err_str == "timeout" || err_str == "stale_ref" {
             if nav.focus_only || nav.nodes.is_empty() {
-                let _ = refresh(mut nav, 500u64)
+                let _ = read_nodes(mut nav, 500u64, false)
             }
             if !nav.nodes.is_empty() {
                 screen_field = ",\"screen\":${std.json.encode(format_compact(nav.nodes))}"
@@ -132,7 +132,7 @@ priv fn run_eval(
     if include_diff {
         let left = remaining(deadline)
         if left > 50u64 {
-            let _ = refresh(mut nav, std.num.min(left, 2_000u64))
+            let _ = read_nodes(mut nav, std.num.min(left, 2_000u64), false)
         }
         let diff_str = if nav.focus_only { "(screen unavailable)" } else { format_diff(prev_before, nav.nodes) }
         diff_field = ",\"diff\":${std.json.encode(diff_str)}"
