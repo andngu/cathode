@@ -175,11 +175,28 @@ Anything played for less than 30 seconds is left out. Some apps report the serie
 
 The history stays on this computer, in `~/.local/share/cathode/history.db`. Set `CATHODE_HISTORY=off` to stop recording, and delete the file to forget everything.
 
+## Sleep timers and bedtimes (`tv.set_timer`)
+
+A timer turns its TV off, once after some minutes or on a [cron schedule](https://en.wikipedia.org/wiki/Cron) in this computer's local time:
+
+```lua
+tv.set_timer("sleep", {minutes=45})
+tv.set_timer("bedtime", {cron="0 23 * * 0-4"})  -- 11 PM, Sunday to Thursday
+```
+
+- `tv.timers()` lists the TV's timers. `tv_state` shows them too.
+- `tv.skip_timer("bedtime")` leaves out only the next run, for "not tonight".
+- `tv.cancel_timer("sleep")` removes a timer. Setting the same name again replaces it.
+
+A timer pauses what is playing and sends the SLEEP key. If the TV still reports that it is on 10 seconds later, it sends POWER. It never sends a key to a TV that is already off. When the TV can't be reached, the timer tries again for 5 minutes and then gives up until its next run.
+
+Timers are saved in `~/.config/cathode/timers.json` and survive a restart.
+
 ## Three tools
 
 All three take an optional `device`.
 
-- **tv_state** returns cached power, active app, volume, mute and connection state, and the names of saved macros. Disconnected values can be stale or null.
+- **tv_state** returns cached power, active app, volume, mute and connection state, the names of saved macros, and any off timers. Disconnected values can be stale or null.
 - **tv_eval** takes `code` (or `macro` to replay a saved local macro) and optional `args` (exposed as the global `args` table), `save_as` (save `code` to `~/.config/cathode/macros/<name>.lua` on success), `include_diff` (append a compact post-eval UI diff), and `timeout_ms` (default 10000, maximum 20000). It returns `result`, `logs` and `elapsed_ms`. Only one script can run at a time, across all TVs.
 - **tv_screenshot** takes optional `max_width` (default 1280, maximum 4096). It returns an MCP image. Protected video surfaces may appear black.
 
@@ -217,6 +234,8 @@ return {ok=false, reason="No clickable title"}
 | `tv.seek(ms)` | Seek the active media session to `ms` milliseconds |
 | `tv.find_quote(query, opts?)` | Search subtitles for a quote and return `{title, matches}` |
 | `tv.history(opts?)` | List what was [watched on this TV](#watch-history-tvhistory), newest first |
+| `tv.set_timer(name, opts)` | Turn this TV [off later](#sleep-timers-and-bedtimes-tvset_timer), with `{minutes=45}` or `{cron="0 23 * * *"}` |
+| `tv.timers()`, `tv.skip_timer(name)`, `tv.cancel_timer(name)` | List timers, leave out the next scheduled run, or remove one |
 | `tv.wait_for_app(package, ms)` | Return state when the active app matches |
 | `tv.wait_for_text(substring, ms)` | Return the pruned tree when a label contains the literal substring |
 | `tv.wait_for_any_text(list, ms?)` | Return `{matched, nodes}` when a label contains any literal substring in `list` |

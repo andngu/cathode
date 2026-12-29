@@ -59,13 +59,20 @@ cathode screenshot [--device <name>] [--max-width 1280] [-o /tmp/tv.jpg]
    cathode eval 'return tv.history({from="2026-12-27", to="2026-12-27"})'
    ```
 
-5. **Keep UI inspection compact and event-driven.**
+5. **Use `tv.set_timer(name, opts)` to turn the TV off later.**
+   The gateway runs timers in the background, so don't wait for them. `minutes` runs once, and `cron` repeats in local time. For "after this episode", work out the minutes from `tv.playback()`. For "not tonight", call `tv.skip_timer(name)`. `cathode state` lists the timers.
+   ```sh
+   cathode eval 'local p = tv.playback(); return tv.set_timer("sleep", {minutes=(p.durationMs - p.positionMs) / 60000})'
+   cathode eval 'return tv.set_timer("bedtime", {cron="0 23 * * *"})'
+   ```
+
+6. **Keep UI inspection compact and event-driven.**
    - Use `tv.snapshot({compact=true})` instead of dumping the full accessibility tree.
    - Use `tv.wait_for_any_text({"Play", "Resume", "Continue"}, 5000)` or `tv.wait_for_change(3000)` instead of `tv.sleep(...)` loops.
    - Use `cathode eval --diff '<lua>'` while exploring unfamiliar screens to see only what changed.
    - Refs expire on the next `tv.snapshot()` or when the script ends—refresh after navigation, and wrap inspection calls in `pcall` if you want a D-pad fallback when Bridge inspection is unavailable.
 
-6. **Save reusable flows locally with `--save-as`.**
+7. **Save reusable flows locally with `--save-as`.**
    Add a `-- args: key=description` comment on line 1 so `cathode state` advertises how to call the macro later:
    ```sh
    cathode eval --save-as open-youtube-search --args '{"query":"lo-fi"}' '
@@ -119,6 +126,9 @@ cathode eval --device bedroom --args "{\"pkg\":\"$PKG\",\"pos\":$POS}" '
 | `tv.seek(ms)` | Seek active media session to `ms` milliseconds |
 | `tv.find_quote(query, opts?)` | Search subtitles and return `{title, matches}`. Each match has `start_ms`, `end_ms`, `text` and `score` |
 | `tv.history(opts?)` | What was watched on this TV, newest first (`title`, `package`, `started_at`, `ended_at`, `position_ms`, `duration_ms`, `watched_ms`). Options: `title`, `from` and `to` (local dates), `limit` |
+| `tv.set_timer(name, opts)` | Turn this TV off after `{minutes=n}`, or on a `{cron="0 23 * * *"}` schedule in local time. The same name replaces a timer |
+| `tv.skip_timer(name)` / `tv.cancel_timer(name)` | Leave out the next run of a schedule, or remove a timer |
+| `tv.timers()` | This TV's timers (`name`, `next_at`, and `cron` when it repeats) |
 | `tv.snapshot({compact=true})` | Compact line-per-node summary of visible UI tree |
 | `tv.diff()` | Compact diff since previous snapshot |
 | `tv.focus(ref)` / `tv.click(ref)` | Focus or click a node from the latest snapshot |

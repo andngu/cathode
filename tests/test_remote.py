@@ -2820,3 +2820,29 @@ def test_history_is_private_and_answers_from_lua(tmp_path: Path) -> None:
                 "position_ms": 90000, "duration_ms": 3000000, "watched_ms": 60000,
             }]
             assert len(gw.tv_eval("return tv.history()")["result"]) == 2
+
+
+def test_off_timer_survives_a_restart_and_never_toggles_power(tmp_path: Path) -> None:
+    with MockAndroidTV() as tv:
+        with _pair_and_start(tmp_path, tv) as gw:
+            sess = tv.wait_for_api_ready()
+            gw.wait_state(lambda s: s["connected"] and s["power"])
+            assert "timers" not in gw.tv_state()
+            gw.tv_eval('return tv.set_timer("bedtime", {cron="0 23 * * *"})')
+            gw.tv_eval('return tv.set_timer("sleep", {minutes=0.08})')
+            assert [t["name"] for t in gw.tv_state()["timers"]] == ["bedtime", "sleep"]
+        assert not _pressed(sess, RemoteKeyCode.KEYCODE_SLEEP)
+
+        with _CathodeGateway(cert_dir=tmp_path / "certs", mock_tv=tv, tmp_home=tmp_path) as gw:
+            sess = tv.wait_for_api_ready(min_session_index=2)
+            sess.wait_for_messages(
+                lambda ms: any(m.remote_key_inject.key_code == RemoteKeyCode.KEYCODE_SLEEP for m in ms), timeout=12
+            )
+            tv.send_power(sess, False)
+            deadline = time.monotonic() + 5
+            while len(gw.tv_state()["timers"]) == 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert [t["name"] for t in gw.tv_state()["timers"]] == ["bedtime"]
+            assert not _pressed(sess, RemoteKeyCode.KEYCODE_POWER)
+            assert gw.tv_eval('return tv.cancel_timer("bedtime")')["result"] == {"ok": True}
+            assert "timers" not in gw.tv_state()

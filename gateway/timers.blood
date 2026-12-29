@@ -1,0 +1,260 @@
+/// Timers that turn a TV off: once after some minutes, or on a cron schedule in local time.
+///
+/// They run unattended, so they lean towards doing nothing. A timer first checks that the TV is on,
+/// it gives up when it can't act within `TIMER_GRACE_MS`, and it presses the POWER toggle only while
+/// the TV still reports that it is on.
+namespace cathode
+
+priv const TIMER_GRACE_MS: i64 = 300_000
+priv const TIMER_MAX_MINUTES: f64 = 1_440.0
+priv const TIMER_MAX_COUNT: u64 = 32
+// How long a TV gets to report that it is off after each key.
+priv const TURN_OFF_WAIT_MS: u64 = 10_000
+// Longer than any script may run.
+priv const TIMER_GATE_WAIT_MS: u64 = 25_000
+
+/// A timer without `cron` runs once. Skipping a run only moves `next_ms`.
+@derive(std.Json, Eq)
+priv struct Timer {
+    device: str
+    name: str
+    cron: str = ""
+    next_ms: i64
+}
+
+/// Every TV's timers, mirrored in `timers.json`. An empty `path` means they can't be stored.
+priv struct TimerBook {
+    path: str
+    timers: Vec<Timer> = []
+}
+
+priv fn resolve_timers_path() -> str needs { std.sys.Env } {
+    let base = resolve_config_base_dir()
+    if base.is_empty() { "" } else { "$base/cathode/timers.json" }
+}
+
+/// Reads the saved timers. A file that can't be read is kept, and timers stay off.
+priv fn load_timer_book(path: str) -> TimerBook needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        if path.is_empty() || !std.sys.Fs.exists(path)? { return TimerBook { path: path.clone() } }
+        TimerBook { path: path.clone(), timers: std.json.decode<Vec<Timer>>(std.sys.Fs.read_text(path)?)? }
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("cathode: can't read $path. Timers are off until it is fixed or deleted.")
+            TimerBook { path: "" }
+        }
+    }
+}
+
+/// Replaces the timers once they are safely stored.
+priv fn store_timers(mut book: TimerBook, timers: Vec<Timer>) -> bool needs { std.sys.Fs } {
+    if book.path.is_empty() { return false }
+    let bytes = std.bytes.of_str(std.json.encode(timers))
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(book.path)?)?
+        std.sys.Fs.write_atomic(book.path, bytes.view_of())?
+    } catch {
+        std.NotFound { .. } | std.sys.IoError { .. } => return false,
+    }
+    book.timers = timers.clone()
+    true
+}
+
+/// The first run after `after_ms`, following the local clock through daylight saving changes.
+priv fn next_run(cron: str, after_ms: i64) -> Option<i64> needs { std.sys.Clock } {
+    let plan = schedule.CronSchedule.parse(cron) ?? return .None
+    let next = plan.next_after_with_offset(
+        after_ms * 1_000_000,
+        { ns => (std.sys.Clock.zone_offset(std.time.Timestamp { ns }) ?? 0).to_i32() },
+        .ShiftForward,
+        .First,
+    ) ?? return .None
+    .Some(next / 1_000_000)
+}
+
+priv fn timer_json(timer: Timer) -> str needs { std.sys.Clock } {
+    let cron = if timer.cron.is_empty() { "" } else { ",\"cron\":${std.json.encode(timer.cron)}" }
+    "{\"name\":${std.json.encode(timer.name)},\"next_at\":${std.json.encode(local_time_text(timer.next_ms))}$cron}"
+}
+
+priv fn list_timers(book: std.sync.Shared<std.sync.Mutex<TimerBook>>, device: str) -> str needs { std.sys.Clock } {
+    let timers = std.sync.Shared.with_mutex(book) { b => b.timers.clone() }
+    let items: Vec<str> = []
+    for timer in timers {
+        if timer.device == device { items.push(timer_json(timer)) }
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// Reads `(name, {minutes=30})` or `(name, {cron="0 23 * * *"})`.
+priv fn parse_timer(device: str, a: Vec<std.json.Value>, now: i64) -> Result<Timer, str> needs { std.sys.Clock } {
+    let bad: Result<Timer, str> = .Err("invalid_arguments")
+    if a.len() != 2 || !a[1].is_object() { return bad }
+    let name = a[0].as_str() ?? return bad
+    if !is_valid_macro_name(name) { return bad }
+    let minutes = a[1].get("minutes") ?? .Null
+    let cron = a[1].get("cron") ?? .Null
+    if minutes.is_null() == cron.is_null() { return bad }
+    if !cron.is_null() {
+        let text = cron.as_str() ?? return bad
+        let next_ms = next_run(text, now) ?? return .Err("invalid_cron")
+        return .Ok(Timer { device: device.clone(), name, cron: text, next_ms })
+    }
+    let count = match minutes.as_f64() {
+        .Some(v) => v,
+        .None => (minutes.as_i64() ?? return bad).to_f64(),
+    }
+    if !(count > 0.0 && count <= TIMER_MAX_MINUTES) { return bad }
+    .Ok(Timer { device: device.clone(), name, next_ms: now + (count * 60_000.0).to_i64() })
+}
+
+/// Adds a timer, or replaces the one with the same name.
+priv fn set_timer(book: std.sync.Shared<std.sync.Mutex<TimerBook>>, device: str, a: Vec<std.json.Value>) -> str
+    needs { std.sys.Clock, std.sys.Fs } {
+    let timer = match parse_timer(device, a, wall_ms()) {
+        .Ok(t) => t,
+        .Err(reason) => return failure(reason),
+    }
+    let stored = std.sync.Shared.with_mutex(book) { mut b =>
+        let kept = without_timer(b.timers, device, timer.name)
+        if kept.len() >= TIMER_MAX_COUNT { return failure("too_many_timers") }
+        kept.push(timer.clone())
+        if store_timers(mut b, kept) { "" } else { failure("timers_unavailable") }
+    }
+    if stored.is_empty() { timer_json(timer) } else { stored }
+}
+
+priv fn find_timer(timers: Vec<Timer>, device: str, name: str) -> Option<Timer> {
+    for timer in timers {
+        if timer.device == device && timer.name == name { return .Some(timer.clone()) }
+    }
+    .None
+}
+
+priv fn without_timer(timers: Vec<Timer>, device: str, name: str) -> Vec<Timer> {
+    let kept: Vec<Timer> = []
+    for timer in timers {
+        if timer.device != device || timer.name != name { kept.push(timer.clone()) }
+    }
+    kept
+}
+
+/// Leaves out the next run of a repeating timer.
+priv fn skip_timer(book: std.sync.Shared<std.sync.Mutex<TimerBook>>, device: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } {
+    std.sync.Shared.with_mutex(book) { mut b =>
+        let timer = find_timer(b.timers, device, name) ?? return failure("timer_not_found")
+        if timer.cron.is_empty() { return failure("timer_does_not_repeat") }
+        timer.next_ms = next_run(timer.cron, timer.next_ms) ?? return failure("invalid_cron")
+        let timers = without_timer(b.timers, device, name)
+        timers.push(timer.clone())
+        if store_timers(mut b, timers) { timer_json(timer) } else { failure("timers_unavailable") }
+    }
+}
+
+priv fn cancel_timer(book: std.sync.Shared<std.sync.Mutex<TimerBook>>, device: str, name: str) -> str
+    needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(book) { mut b =>
+        if find_timer(b.timers, device, name) is .None { return failure("timer_not_found") }
+        if store_timers(mut b, without_timer(b.timers, device, name)) { r#"{"ok":true}"# } else { failure("timers_unavailable") }
+    }
+}
+
+/// Moves a finished timer to its next run, or removes it. A timer changed meanwhile is left alone.
+priv fn finish_timer(book: std.sync.Shared<std.sync.Mutex<TimerBook>>, done: Timer, now: i64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    std.sync.Shared.with_mutex(book) { mut b =>
+        if find_timer(b.timers, done.device, done.name) != .Some(done.clone()) { return }
+        let timers = without_timer(b.timers, done.device, done.name)
+        if next_run(done.cron, now) is .Some(next_ms) {
+            timers.push(Timer { device: done.device.clone(), name: done.name.clone(), cron: done.cron.clone(), next_ms })
+        }
+        if !store_timers(mut b, timers) {
+            // Never run it twice, even when the disk is full.
+            b.timers = timers.clone()
+            std.sys.Stdio.eprintln("cathode: can't save ${b.path}")
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TurnOff {
+    AlreadyOff
+    TurnedOff
+    /// Nothing was pressed. Trying again is safe.
+    Unreachable
+    /// The keys were sent, but the TV still doesn't report that it is off.
+    NoEffect
+}
+
+priv fn reports_power(on: bool) -> bool needs { RemoteClient } {
+    let state = RemoteClient.get_state(1_000)
+    field(state, "connected").as_bool() == .Some(true) && field(state, "power").as_bool() == .Some(on)
+}
+
+/// Waits for the TV to report that it is off. Going to sleep can also drop the connection.
+priv fn wait_power_off(ms: u64) -> bool needs { RemoteClient, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while !reports_power(false) {
+        if remaining(end) == 0 || !pause_ms(200) { return false }
+    }
+    true
+}
+
+/// Pauses what is playing, so its place is kept, and turns the TV off.
+priv fn turn_off() -> TurnOff needs { RemoteClient, InspectionClient, std.sys.Clock } {
+    if reports_power(false) { return .AlreadyOff }
+    if field(RemoteClient.get_state(1_000), "connected").as_bool() != .Some(true) { return .Unreachable }
+    if field(InspectionClient.playback(2_000), "playing").as_bool() == .Some(true) {
+        let _ = RemoteClient.send_keys(["MEDIA_PAUSE"], 40, 1_000)
+        let _ = pause_ms(500)
+    }
+    if !ok(RemoteClient.send_keys(["SLEEP"], 40, 1_000)) { return .Unreachable }
+    if wait_power_off(TURN_OFF_WAIT_MS) { return .TurnedOff }
+    // Some TVs ignore SLEEP. POWER is a toggle, so it needs a TV that still says it is on.
+    if std.tasks.scope_cancelled() || !reports_power(true) { return .NoEffect }
+    let _ = RemoteClient.send_keys(["POWER"], 40, 1_000)
+    if wait_power_off(TURN_OFF_WAIT_MS) { .TurnedOff } else { .NoEffect }
+}
+
+/// Runs one due timer. Returns `false` to try again on the next tick.
+priv fn run_timer(book: std.sync.Shared<std.sync.Mutex<TimerBook>>, timer: Timer, now: i64) -> bool
+    needs { RemoteClient, InspectionClient, EvalGate, std.sys.Clock, std.sys.Stdio } {
+    let label = "${timer.device}: timer \"${timer.name}\""
+    if now - timer.next_ms > TIMER_GRACE_MS {
+        std.sys.Stdio.eprintln("cathode: $label was missed")
+        return true
+    }
+    // Wait for a running script, so their keys don't mix.
+    let end = std.sys.Clock.now() + TIMER_GATE_WAIT_MS * 1_000_000
+    while !EvalGate.try_acquire() {
+        if remaining(end) == 0 || !pause_ms(100) { return false }
+    }
+    defer EvalGate.release()
+    // The script may have changed or cancelled it.
+    let current = std.sync.Shared.with_mutex(book) { b => find_timer(b.timers, timer.device, timer.name) }
+    if current != .Some(timer.clone()) { return true }
+    let result = turn_off()
+    if result is .Unreachable { return false }
+    std.sys.Stdio.eprintln("cathode: $label finished ($result)")
+    true
+}
+
+/// Runs due timers until the gateway stops.
+priv fn run_timers(tvs: Vec<TvDevice>, book: std.sync.Shared<std.sync.Mutex<TimerBook>>)
+    needs { atv.Tls, http.Client, EvalGate, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        std.tasks.sleep(std.time.millis(1_000)) ?? return
+        let timers = std.sync.Shared.with_mutex(book) { b => b.timers.clone() }
+        for timer in timers {
+            if wall_ms() < timer.next_ms { continue }
+            // Timers of a TV that is no longer configured stay until it returns.
+            let i = device_index(tvs, timer.device) ?? continue
+            let done = provide { NativeRemote(tvs[i].session), DirectInspection(tvs[i].direct, tvs[i].events) } {
+                run_timer(book, timer, wall_ms())
+            }
+            if std.tasks.scope_cancelled() { return }
+            if done { finish_timer(book, timer, wall_ms()) }
+        }
+    }
+}

@@ -168,9 +168,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
             let store = std.sync.Shared.new_mutex(Store { path: history_path })
             defer std.sync.Shared.release_mutex(move store)
+            let book = std.sync.Shared.new_mutex(load_timer_book(resolve_timers_path()))
+            defer std.sync.Shared.release_mutex(move book)
             scope {
                 let bg = fork { run_devices(devices, store) }
-                let status = serve(gateway, signals, devices, fleet_device_names(fleet), store)
+                let status = serve(gateway, signals, devices, fleet_device_names(fleet), store, book)
                 stop_devices(devices)
                 bg.join_ok()
                 status

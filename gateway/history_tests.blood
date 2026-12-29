@@ -24,7 +24,9 @@ priv fn watch_for(
 
 priv fn history_of(store: std.sync.Shared<std.sync.Mutex<Store>>, device: str, opts: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let args = std.json.decode<Vec<std.json.Value>>(opts) ?? []
-    provide { TvMemoryLive(store, device) } { TvMemory.history(args) }
+    let book = std.sync.Shared.new_mutex(TimerBook { path: "" })
+    defer std.sync.Shared.release_mutex(move book)
+    provide { TvMemoryLive(store, book, device) } { TvMemory.history(args) }
 }
 
 priv fn count_plays(store: std.sync.Shared<std.sync.Mutex<Store>>, opts: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {

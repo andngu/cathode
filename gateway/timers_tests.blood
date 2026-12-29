@@ -1,0 +1,148 @@
+namespace cathode
+
+// 2026-12-27T20:00:00Z.
+priv const TIMER_TEST_NOW: i64 = 1_798_401_600_000
+
+priv struct TimerTv {
+    connected: bool = true
+    power: bool = true
+    playing: bool = false
+    obeys_sleep: bool = true
+    keys: Vec<str> = []
+}
+
+priv layer TimerTvLive(tv: std.sync.Shared<std.sync.Mutex<TimerTv>>): RemoteClient, InspectionClient {
+    fn get_state(_ms: u64) -> str {
+        std.sync.Shared.with_mutex(tv) { t => "{\"connected\":${t.connected},\"power\":${t.power}}" }
+    }
+    fn launch(_target: str, _ms: u64) -> str { failure("unexpected") }
+    fn send_keys(keys: Vec<str>, _delay_ms: u64, _ms: u64) -> str {
+        std.sync.Shared.with_mutex(tv) { mut t =>
+            for key in keys {
+                t.keys.push(key.clone())
+                if key == "MEDIA_PAUSE" { t.playing = false }
+                if key == "SLEEP" && t.obeys_sleep { t.power = false }
+                if key == "POWER" { t.power = !t.power }
+            }
+            r#"{"ok":true}"#
+        }
+    }
+    fn send_text(_text: str, _submit: bool, _ms: u64) -> str { failure("unexpected") }
+    fn get_tree(_ms: u64) -> str { failure("unexpected") }
+    fn perform_action(_id: str, _action: str, _ms: u64) -> str { failure("unexpected") }
+    fn set_progress(_id: str, _value: f64, _ms: u64) -> str { failure("unexpected") }
+    fn launch_app(_target: str, _ms: u64) -> str { failure("unexpected") }
+    fn playback(_ms: u64) -> str {
+        std.sync.Shared.with_mutex(tv) { t => "{\"available\":true,\"playing\":${t.playing}}" }
+    }
+    fn seek(_position_ms: u64, _ms: u64) -> str { failure("unexpected") }
+    fn screenshot(_width: u64, _ms: u64) -> str { failure("unexpected") }
+    fn subscribe_events(_ms: u64) -> bool { false }
+    fn wait_for_change(_ms: u64, _settle_ms: u64) -> bool { false }
+}
+
+/// Turns off a simulated TV, and returns the outcome with the keys it received.
+priv fn try_turn_off(move start: TimerTv) -> (TurnOff, str) {
+    let tv = std.sync.Shared.new_mutex(move start)
+    defer std.sync.Shared.release_mutex(move tv)
+    let result = provide { std.sys.Clock.Test, TimerTvLive(tv) } { turn_off() }
+    let keys = std.sync.Shared.with_mutex(tv) { t => std.text.join(t.keys, " ") }
+    (result, keys)
+}
+
+test "timers: turning off pauses first and never turns a TV on" {
+    assert try_turn_off(TimerTv { playing: true }) == (TurnOff.TurnedOff, "MEDIA_PAUSE SLEEP")
+    assert try_turn_off(TimerTv {}) == (TurnOff.TurnedOff, "SLEEP")
+    assert try_turn_off(TimerTv { obeys_sleep: false }) == (TurnOff.TurnedOff, "SLEEP POWER")
+    assert try_turn_off(TimerTv { power: false }) == (TurnOff.AlreadyOff, "")
+    assert try_turn_off(TimerTv { connected: false }) == (TurnOff.Unreachable, "")
+}
+
+test "timers: a late or changed timer presses nothing" {
+    let tv = std.sync.Shared.new_mutex(TimerTv {})
+    defer std.sync.Shared.release_mutex(move tv)
+    let due = Timer { device: "den", name: "sleep", next_ms: TIMER_TEST_NOW }
+    let book = std.sync.Shared.new_mutex(TimerBook { path: "", timers: [due.clone()] })
+    defer std.sync.Shared.release_mutex(move book)
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, EvalGateLive, TimerTvLive(tv) } {
+        assert run_timer(book, due, TIMER_TEST_NOW + TIMER_GRACE_MS + 1)
+        // Someone asked for more time while the timer waited for its turn.
+        std.sync.Shared.with_mutex(book) { mut b => b.timers[0].next_ms += 600_000 }
+        assert run_timer(book, due, TIMER_TEST_NOW)
+        assert std.sync.Shared.with_mutex(tv) { t => t.keys.is_empty() }
+        std.sync.Shared.with_mutex(book) { mut b => b.timers[0].next_ms -= 600_000 }
+        assert run_timer(book, due, TIMER_TEST_NOW)
+        assert std.sync.Shared.with_mutex(tv) { t => t.keys.len() } == 1
+        // The gate is free again.
+        assert EvalGate.try_acquire()
+    }
+}
+
+test "timers: set, replace, skip, cancel and reload" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cathode-timers")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = std.path.join(dir.path(), "cathode/timers.json")
+        let book = std.sync.Shared.new_mutex(load_timer_book(path))
+        defer std.sync.Shared.release_mutex(move book)
+        let nightly = std.json.decode<Vec<std.json.Value>>(r#"["bedtime",{"cron":"0 23 * * *"}]"#)?
+        let soon = std.json.decode<Vec<std.json.Value>>(r#"["sleep",{"minutes":45}]"#)?
+        assert list_timers(book, "den") == "[]"
+        assert set_timer(book, "den", nightly).contains(r#""cron":"0 23 * * *""#)
+        assert set_timer(book, "den", soon).contains(r#""name":"sleep""#)
+        assert set_timer(book, "den", soon).contains(r#""name":"sleep""#)
+        assert set_timer(book, "bedroom", soon).contains(r#""name":"sleep""#)
+        assert load_timer_book(path).timers.len() == 3
+
+        let before = find_timer(load_timer_book(path).timers, "den", "bedtime").get()?
+        assert skip_timer(book, "den", "bedtime").contains("next_at")
+        let after = find_timer(load_timer_book(path).timers, "den", "bedtime").get()?
+        assert after.next_ms - before.next_ms >= 23 * 3_600_000
+        assert skip_timer(book, "den", "sleep") == failure("timer_does_not_repeat")
+
+        assert cancel_timer(book, "den", "sleep") == r#"{"ok":true}"#
+        assert cancel_timer(book, "den", "sleep") == failure("timer_not_found")
+        assert find_timer(load_timer_book(path).timers, "bedroom", "sleep") is .Some(_)
+
+        // A finished bedtime comes back, a finished sleep timer doesn't.
+        for timer in load_timer_book(path).timers { finish_timer(book, timer, timer.next_ms) }
+        let left = load_timer_book(path).timers
+        assert left.len() == 1 && left[0].name == "bedtime"
+        assert left[0].next_ms > after.next_ms
+
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("{oops").view_of())?
+        let broken = std.sync.Shared.new_mutex(load_timer_book(path))
+        defer std.sync.Shared.release_mutex(move broken)
+        assert set_timer(broken, "den", soon) == failure("timers_unavailable")
+        assert std.sys.Fs.read_text(path)? == "{oops"
+    }
+}
+
+test "timers: rejects unclear requests" {
+    provide { std.sys.Clock.Fixed } {
+        let cases = [
+            (r#"["a",{}]"#, "invalid_arguments"),
+            (r#"["a",{"minutes":5,"cron":"0 23 * * *"}]"#, "invalid_arguments"),
+            (r#"["a",{"minutes":0}]"#, "invalid_arguments"),
+            (r#"["a",{"minutes":1441}]"#, "invalid_arguments"),
+            (r#"["a",{"minutes":"5"}]"#, "invalid_arguments"),
+            (r#"["a b",{"minutes":5}]"#, "invalid_arguments"),
+            (r#"[{"minutes":5}]"#, "invalid_arguments"),
+            (r#"["a",{"cron":"tonight"}]"#, "invalid_cron"),
+        ]
+        for (args, reason) in cases {
+            let a = std.json.decode<Vec<std.json.Value>>(args)?
+            assert parse_timer("den", a, TIMER_TEST_NOW) is .Err(r) && r == reason
+        }
+    }
+}
+
+test "timers: bedtime follows the local clock when it changes" {
+    provide { PacificClock } {
+        // The clocks go forward in the night of 2026-03-08.
+        let first = next_run("0 23 * * *", parse_when("2026-03-07", false).get()?).get()?
+        let second = next_run("0 23 * * *", first).get()?
+        assert local_time_text(first) == "2026-03-07T23:00:00-08:00"
+        assert local_time_text(second) == "2026-03-08T23:00:00-07:00"
+    }
+}
