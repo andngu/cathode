@@ -2539,7 +2539,7 @@ def test_background_task_replies_first_and_returns_its_result(tmp_path: Path) ->
 )
 def test_cancelling_a_task_stops_its_script(tmp_path: Path, code: str) -> None:
     with MockAndroidTV() as tv, _pair_and_start(tmp_path, tv) as gw:
-        session = tv.wait_for_api_ready(min_session_index=0)
+        session = tv.wait_for_api_ready()
         gw.wait_state(lambda s: s["connected"])
         running = _start_task(gw, code)
         queued = _start_task(gw, 'tv.keys({"HOME"})')
@@ -2550,10 +2550,7 @@ def test_cancelling_a_task_stops_its_script(tmp_path: Path, code: str) -> None:
 
         # The evaluation slot is free again long before the script would have ended.
         assert _wait_task(gw, _start_task(gw, "return 7"), timeout=1.0)["status"] == "completed"
-        assert not any(
-            m.HasField("remote_key_inject") and m.remote_key_inject.key_code == RemoteKeyCode.KEYCODE_HOME
-            for m in session.received_messages
-        )
+        assert not _pressed(session, RemoteKeyCode.KEYCODE_HOME)
 
 
 def test_shutdown_stops_a_running_task(tmp_path: Path) -> None:
@@ -2564,3 +2561,55 @@ def test_shutdown_stops_a_running_task(tmp_path: Path) -> None:
         gw.proc.terminate()
         assert gw.proc.wait(timeout=5) == 0
         assert time.monotonic() - started < 3
+
+
+def _pressed(session: Any, code: int) -> bool:
+    return any(
+        m.HasField("remote_key_inject") and m.remote_key_inject.key_code == code
+        for m in session.received_messages
+    )
+
+
+def test_device_argument_controls_the_named_tv(tmp_path: Path) -> None:
+    certs = tmp_path / ".config" / "cathode" / "certs"
+    with MockAndroidTV(initial_app="living.app") as living, MockAndroidTV(initial_app="bedroom.app") as bedroom:
+        devices = {"kitchen": {"host": LOOPBACK, "api_port": _free_loopback_port()}}
+        for name, tv in (("living", living), ("bedroom", bedroom)):
+            result, _ = _run_cathode_pair(
+                cert_dir=certs / name, mock_tv=tv, tmp_home=tmp_path, pin_provider=lambda s: s.pin
+            )
+            assert result.returncode == 0, result.stderr
+            devices[name] = {"host": LOOPBACK, "api_port": tv.api_port}
+        fleet = tmp_path / "devices.json"
+        fleet.write_text(json.dumps({"default": "living", "devices": devices}))
+
+        with _CathodeGateway(
+            cert_dir=certs, mock_tv=living, tmp_home=tmp_path, CATHODE_DEVICES_FILE=str(fleet)
+        ) as gw:
+            sessions = {
+                "living": living.wait_for_api_ready(),
+                "bedroom": bedroom.wait_for_api_ready(),
+            }
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                states = {n: gw.tool("tv_state", device=n)["structuredContent"] for n in sessions}
+                if all(s["connected"] and s["active_app"] for s in states.values()):
+                    break
+                time.sleep(0.05)
+            assert states["living"]["active_app"] == "living.app"
+            assert states["bedroom"]["active_app"] == "bedroom.app"
+            assert states["bedroom"]["devices"] == ["bedroom", "kitchen", "living"]
+
+            gw.tool("tv_eval", device="bedroom", code='return tv.keys({"HOME"})')
+            sessions["bedroom"].wait_for_messages(
+                lambda ms: any(m.remote_key_inject.key_code == RemoteKeyCode.KEYCODE_HOME for m in ms), timeout=2
+            )
+            gw.tool("tv_eval", code='return tv.keys({"DPAD_UP"})')
+            sessions["living"].wait_for_messages(
+                lambda ms: any(m.remote_key_inject.key_code == RemoteKeyCode.KEYCODE_DPAD_UP for m in ms), timeout=2
+            )
+            assert not _pressed(sessions["living"], RemoteKeyCode.KEYCODE_HOME)
+            assert not _pressed(sessions["bedroom"], RemoteKeyCode.KEYCODE_DPAD_UP)
+
+            unpaired = gw.rpc("tools/call", {"name": "tv_state", "arguments": {"device": "kitchen"}})
+            assert unpaired["isError"] and unpaired["content"][0]["text"] == "device_not_paired"

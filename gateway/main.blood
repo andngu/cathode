@@ -106,7 +106,6 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
         }
         let fleet = load_fleet_config()
-        let device_names = fleet_device_names(fleet)
         let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) ?? return 1
         defer { let _ = try std.sys.Signals.close(move signals) }
         provide {
@@ -124,14 +123,6 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 std.sys.Stdio.eprintln("Set CATHODE_TV_HOST to a private IPv4 address and check the TV port and certificate directory.")
                 return 1
             }
-            let pin = Vec.filled<u8>(32, 0)
-            if atv.Tls.load(cfg.dir, mut pin.slice_mut(0, 32)) != 1 {
-                std.sys.Stdio.eprintln("Missing paired client identity or peer.sha256. Run cathode pair first.")
-                return 1
-            }
-            cfg.pin = move pin
-            let session = atv.open_session()
-            defer std.sync.Shared.release_mutex(move session)
             let direct = match fleet_default {
                 .Some(dev) => {
                     if !dev.inspection_url.is_empty() {
@@ -145,22 +136,32 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             if direct.url.is_empty() {
                 std.sys.Stdio.eprintln("Direct inspection unavailable. Check CATHODE_INSPECTION_URL and CATHODE_INSPECTION_TOKEN.")
             }
-            provide { NativeRemote(session) } {
-                scope {
-                    let bg = fork { atv.supervise(session, cfg) }
-                    let events = std.sync.Shared.new_mutex(BridgeEvents {})
-                    defer std.sync.Shared.release_mutex(move events)
-                    let status = scope {
-                        let ws = fork { watch_events(events, direct) }
-                        let result = provide { DirectInspection(direct, events) } { serve(gateway, signals, device_names) }
-                        std.sync.Shared.with_mutex(events) { mut state => state.stop = true }
-                        ws.join_ok()
-                        result
-                    }
-                    atv.shutdown(session)
-                    bg.join_ok()
-                    status
+            let default_name = match fleet_default {
+                .Some(dev) => dev.name.clone(),
+                .None => "default",
+            }
+            // The default TV comes first, so an omitted device selects it.
+            let devices: Vec<TvDevice> = [open_device(default_name, cfg, direct)]
+            defer close_devices(move devices)
+            if !devices[0u64].paired {
+                std.sys.Stdio.eprintln("Missing paired client identity or peer.sha256. Run cathode pair first.")
+                return 1
+            }
+            for entry in fleet.devices {
+                if entry.name == default_name { continue }
+                let .Some(remote) = device_to_atv_config(entry, false) else { continue }
+                let tv = open_device(entry.name, remote, device_to_direct_config(entry))
+                if !tv.paired {
+                    std.sys.Stdio.eprintln("cathode: \"${entry.name}\" is not paired. Run cathode pair --device ${entry.name}.")
                 }
+                devices.push(move tv)
+            }
+            scope {
+                let bg = fork { run_devices(devices) }
+                let status = serve(gateway, signals, devices, fleet_device_names(fleet))
+                stop_devices(devices)
+                bg.join_ok()
+                status
             }
         }
     }
