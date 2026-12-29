@@ -883,7 +883,8 @@ priv fn handle_mcp_post(
 }
 
 priv layer GatewayWorker: http.WorkerHandler needs { TvBackend, EvalGate, SubscriptionBus, TaskStore } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if open_listen_stream(meta.conn_id, req.body_bytes()) is .Some(stream) { return stream }
         let version = parse_mcp_protocol_header(req) ?? "2025-11-25"
         http.Outcome.Reply(handle_mcp_post(req.body_bytes(), version, GATEWAY_MAX_BODY_BYTES))
     }
@@ -947,7 +948,8 @@ priv layer GatewayExchange(cfg: GatewayConfig): http.Exchange needs { TvBackend,
         http.Outcome.Reply(move resp)
     }
 
-    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        SubscriptionBus.open_stream(meta.conn_id)
         let st: u16 = head.status
         if (try http.ResponseHead.with_header(move head, "X-Content-Type-Options", "nosniff")) is .Ok(h1) {
             head = move h1
@@ -972,6 +974,7 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, tvs: Vec<TvDev
     std.sys.Fs,
     std.sys.Env,
     http.Client,
+    http.SseHub,
     atv.Tls,
     std.sys.Process,
     std.tasks.Tasks,
@@ -1012,7 +1015,6 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, tvs: Vec<TvDev
         EvalGateLive,
         GatewayExchange(cfg),
         http.Ticker.None,
-        http.SseHub.None,
         GatewayWorker,
         http.PipeLane.None,
     } {

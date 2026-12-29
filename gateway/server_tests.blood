@@ -797,7 +797,7 @@ test "mcp extensions: MCP Apps (ui://), subscriptions/listen, and MCP Tasks (202
     defer std.sync.Shared.release_mutex(move tasks)
     let queue = std.sync.Channel.new<TaskJob>(1u64)
     defer std.sync.Channel.release(move queue)
-    provide { EvalGateLive, ServerTestBackend, SubscriptionBusLive(bus), TaskStoreLive(tasks, queue), GatewayExchange(cfg) } {
+    provide { http.SseHub.None, EvalGateLive, ServerTestBackend, SubscriptionBusLive(bus), TaskStoreLive(tasks, queue), GatewayExchange(cfg) } {
         let srv = http.TestServer.new(gateway_http_config())?
 
         // 1. initialize advertises skills, ui (MCP Apps), and tasks extensions.
