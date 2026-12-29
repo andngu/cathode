@@ -91,7 +91,7 @@ priv fn inject_skills_capability(payload: str) -> str {
         if payload[i..i + m] == needle {
             let prefix = payload[0u64..i + m].clone()
             let suffix = payload[i + m..n].clone()
-            let ext = "\"extensions\":{\"io.modelcontextprotocol/skills\":{\"directoryRead\":false}}"
+            let ext = "\"extensions\":{\"io.modelcontextprotocol/skills\":{\"directoryRead\":false},\"io.modelcontextprotocol/ui\":{\"mimeTypes\":[\"text/html;profile=mcp-app\"]},\"io.modelcontextprotocol/tasks\":{\"requests\":{\"tools\":{\"call\":{}}}}}"
             let sep = if !suffix.is_empty() && suffix.byte(0u64) != '}' { "," } else { "" }
             return "$prefix$ext$sep$suffix"
         }

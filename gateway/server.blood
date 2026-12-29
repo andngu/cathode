@@ -415,9 +415,14 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         name: "Saved TV Macros",
         mime_type: .Some("text/markdown"),
     }
+    let ui_remote_res = mcp.Resource {
+        uri: UI_REMOTE_URI.clone(),
+        name: "Cathode TV Remote UI",
+        mime_type: .Some(UI_REMOTE_MIME.clone()),
+    }
     mcp.Catalog.new(
         tools: [state_tool, eval_tool, shot_tool],
-        resources: .Static([skill_main_res, skill_macros_res]),
+        resources: .Static([skill_main_res, skill_macros_res, ui_remote_res]),
     )?
 }
 
@@ -612,7 +617,7 @@ priv fn handle_tv_state(arguments_raw: str) -> mcp.Tool.Result needs { TvBackend
     reply_structured_tool_json(raw, "tv_state")
 }
 
-priv fn handle_tv_eval(arguments_raw: str) -> mcp.Tool.Result needs { TvBackend, EvalGate } {
+priv fn handle_tv_eval(arguments_raw: str) -> mcp.Tool.Result needs { TvBackend, EvalGate, SubscriptionBus } {
     let doc = match try std.json.Doc.parse_with(arguments_raw, gateway_strict_json_options()) {
         .Ok(d) => d,
         .Err(_) => return mcp.Tool.Result.error("invalid tv_eval arguments"),
@@ -711,7 +716,9 @@ priv fn handle_tv_eval(arguments_raw: str) -> mcp.Tool.Result needs { TvBackend,
     let raw: str = TvBackend.eval(code, args_json, timeout_ms, include_diff)
     let result = reply_structured_tool_json(raw, "tv_eval")
     if !result.is_error() && save_as_opt is .Some(name) {
-        let _ = TvBackend.macro_save(name, code)
+        if TvBackend.macro_save(name, code) {
+            SubscriptionBus.notify_updated(SKILL_URI_MACROS)
+        }
     }
     result
 }
@@ -785,7 +792,7 @@ priv fn handle_tv_screenshot(arguments_raw: str) -> mcp.Tool.Result needs { TvBa
     }
 }
 
-priv fn dispatch_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { TvBackend, EvalGate } {
+priv fn dispatch_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { TvBackend, EvalGate, SubscriptionBus } {
     match call.name {
         "tv_state" => handle_tv_state(call.arguments_raw),
         "tv_eval" => handle_tv_eval(call.arguments_raw),
@@ -798,12 +805,18 @@ priv fn handle_mcp_post(
     body: [u8],
     handshake_version: str,
     max_body_bytes: u64,
-) -> http.Response needs { TvBackend, EvalGate } {
+) -> http.Response needs { TvBackend, EvalGate, SubscriptionBus, TaskStore } {
     if body.len() > max_body_bytes {
         return gateway_json_error_response(413u16, "request body exceeds maximum size")
     }
     if maybe_handle_skills_rpc(body) is .Some(skills_resp) {
         return skills_resp
+    }
+    if maybe_handle_subscriptions_listen(body) is .Some(sub_resp) {
+        return sub_resp
+    }
+    if maybe_handle_tasks_rpc(body) is .Some(task_resp) {
+        return task_resp
     }
     let session = match try new_gateway_mcp_session(max_body_bytes) {
         .Ok(s) => move s,
@@ -821,15 +834,21 @@ priv fn handle_mcp_post(
             let _ = session.reply_tool(call.id, move result)
         }
         .Some(.ReadResource(req)) => {
-            let macros = TvBackend.macro_list()
-            match skill_resource_content(req.uri, macros) {
-                .Some(text) => {
-                    let _ = session.reply_resource_contents(req.id, [
-                        .Text { uri: req.uri, mime_type: .Some("text/markdown"), text },
-                    ])
-                }
-                .None => {
-                    let _ = session.reply_error(req.id, mcp.resource_not_found(req.uri))
+            if req.uri == UI_REMOTE_URI {
+                let _ = session.reply_resource_contents(req.id, [
+                    .Text { uri: req.uri, mime_type: .Some(UI_REMOTE_MIME.clone()), text: UI_REMOTE_HTML.clone() },
+                ])
+            } else {
+                let macros = TvBackend.macro_list()
+                match skill_resource_content(req.uri, macros) {
+                    .Some(text) => {
+                        let _ = session.reply_resource_contents(req.id, [
+                            .Text { uri: req.uri, mime_type: .Some("text/markdown"), text },
+                        ])
+                    }
+                    .None => {
+                        let _ = session.reply_error(req.id, mcp.resource_not_found(req.uri))
+                    }
                 }
             }
         }
@@ -843,17 +862,20 @@ priv fn handle_mcp_post(
     if payload.contains("\"capabilities\":{") {
         payload = inject_skills_capability(payload)
     }
+    if payload.contains("\"name\":\"tv_state\",") {
+        payload = inject_mcp_app_tool_meta(payload)
+    }
     gateway_json_response(200u16, move payload)
 }
 
-priv layer GatewayWorker: http.WorkerHandler needs { TvBackend, EvalGate } {
+priv layer GatewayWorker: http.WorkerHandler needs { TvBackend, EvalGate, SubscriptionBus, TaskStore } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let version = parse_mcp_protocol_header(req) ?? "2025-11-25"
         http.Outcome.Reply(handle_mcp_post(req.body_bytes(), version, GATEWAY_MAX_BODY_BYTES))
     }
 }
 
-priv layer GatewayExchange(cfg: GatewayConfig): http.Exchange needs { TvBackend, EvalGate } {
+priv layer GatewayExchange(cfg: GatewayConfig): http.Exchange needs { TvBackend, EvalGate, SubscriptionBus, TaskStore } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(
             http.Method.Post,
@@ -965,9 +987,15 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, devices: Vec<s
     let sub_key = resolve_opensubtitles_key()
     let last_nodes = std.sync.Shared.new_mutex<Vec<Node>>([])
     defer std.sync.Shared.release_mutex(move last_nodes)
+    let sub_bus = std.sync.Shared.new_mutex(SubscriptionBusState {})
+    defer std.sync.Shared.release_mutex(move sub_bus)
+    let task_reg = std.sync.Shared.new_mutex(TaskRegistryState {})
+    defer std.sync.Shared.release_mutex(move task_reg)
 
     provide {
         SubtitleLookupLive(sub_dir, sub_key),
+        SubscriptionBusLive(sub_bus),
+        TaskStoreLive(task_reg),
         LiveTvBackend(macro_dir, last_nodes, devices),
         EvalGateLive,
         GatewayExchange(cfg),

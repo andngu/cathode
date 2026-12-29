@@ -1,0 +1,170 @@
+/// MCP Apps Extension (`io.modelcontextprotocol/ui`).
+///
+/// Serves an interactive TV Remote & Now Playing HTML widget (`ui://cathode/remote.html`)
+/// via `resources/read` with MIME type `text/html;profile=mcp-app`, and links it to `tv_state`
+/// via `_meta.ui.resourceUri`.
+namespace cathode
+
+priv const UI_REMOTE_URI: str = "ui://cathode/remote.html"
+priv const UI_REMOTE_MIME: str = "text/html;profile=mcp-app"
+
+priv const UI_REMOTE_HTML: str = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cathode TV Remote</title>
+<style>
+  :root { color-scheme: dark; --bg: #0f1117; --card: #181c26; --btn: #252b3b; --btn-hi: #354059; --accent: #6ee7b7; --text: #f1f5f9; --muted: #94a3b8; }
+  * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+  body { margin: 0; padding: 12px; background: var(--bg); color: var(--text); }
+  .panel { max-width: 340px; margin: 0 auto; background: var(--card); border-radius: 16px; padding: 14px; border: 1px solid #2a3142; }
+  .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .title { font-weight: 600; font-size: 14px; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: var(--accent); }
+  .meta { font-size: 12px; color: var(--muted); margin-bottom: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar-wrap { margin-bottom: 12px; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  .times { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+  .dpad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0; }
+  .row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px; }
+  button { background: var(--btn); color: var(--text); border: 1px solid #334155; border-radius: 10px; padding: 10px 6px; font-size: 13px; font-weight: 500; cursor: pointer; }
+  button:hover { background: var(--btn-hi); }
+  button.ok { background: #1f3a34; border-color: var(--accent); color: var(--accent); }
+  .empty { visibility: hidden; }
+  .status { margin-top: 8px; font-size: 11px; color: var(--muted); min-height: 14px; }
+</style>
+</head>
+<body>
+<div class="panel">
+  <div class="head">
+    <span class="title">Cathode TV Remote</span>
+    <span id="conn" class="pill">connecting</span>
+  </div>
+  <div id="now" class="meta">Waiting for TV state...</div>
+  <div class="bar-wrap">
+    <input id="seek" type="range" min="0" max="1000" value="0">
+    <div class="times"><span id="pos">0:00</span><span id="dur">0:00</span></div>
+  </div>
+  <div class="dpad">
+    <button class="empty" tabindex="-1"></button>
+    <button data-key="UP">▲</button>
+    <button class="empty" tabindex="-1"></button>
+    <button data-key="LEFT">◀</button>
+    <button class="ok" data-key="DPAD_CENTER">OK</button>
+    <button data-key="RIGHT">▶</button>
+    <button class="empty" tabindex="-1"></button>
+    <button data-key="DOWN">▼</button>
+    <button class="empty" tabindex="-1"></button>
+  </div>
+  <div class="row">
+    <button data-key="BACK">Back</button>
+    <button data-key="HOME">Home</button>
+    <button data-key="MEDIA_PLAY_PAUSE">⏯</button>
+    <button id="refresh">↻</button>
+  </div>
+  <div class="row">
+    <button data-key="VOLUME_DOWN">Vol −</button>
+    <button data-key="VOLUME_MUTE">Mute</button>
+    <button data-key="VOLUME_UP">Vol +</button>
+    <button data-key="POWER">Power</button>
+  </div>
+  <div id="status" class="status"></div>
+</div>
+<script>
+let rpcId = 1, durationMs = 0;
+const pending = new Map();
+function postRpc(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = rpcId++;
+    pending.set(id, { resolve, reject });
+    window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+  });
+}
+function fmt(ms) {
+  const s = Math.max(0, Math.floor((ms || 0) / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? (h + ":" + pad(m) + ":" + pad(r)) : (m + ":" + pad(r));
+}
+function applyState(st) {
+  if (!st || typeof st !== "object") return;
+  document.getElementById("conn").textContent = st.connected ? (st.power ? "on" : "standby") : "offline";
+  document.getElementById("now").textContent = st.active_app || "Idle";
+}
+function applyPlayback(pb) {
+  if (!pb || !pb.available) return;
+  durationMs = pb.durationMs || 0;
+  document.getElementById("now").textContent = (pb.title || pb.packageName || "Playing") + " (" + pb.state + ")";
+  document.getElementById("pos").textContent = fmt(pb.positionMs);
+  document.getElementById("dur").textContent = fmt(durationMs);
+  if (durationMs > 0) document.getElementById("seek").value = Math.round((pb.positionMs / durationMs) * 1000);
+}
+async function callTool(name, args) {
+  document.getElementById("status").textContent = "Running " + name + "...";
+  const res = await postRpc("tools/call", { name, arguments: args });
+  document.getElementById("status").textContent = "";
+  const txt = res && res.content && res.content[0] && res.content[0].text;
+  try { return txt ? JSON.parse(txt) : res; } catch { return res; }
+}
+async function refreshAll() {
+  try {
+    applyState(await callTool("tv_state", {}));
+    const pb = await callTool("tv_eval", { code: "return tv.playback()" });
+    if (pb && pb.result) applyPlayback(pb.result);
+  } catch (e) { document.getElementById("status").textContent = String(e); }
+}
+document.querySelectorAll("button[data-key]").forEach((btn) => {
+  btn.addEventListener("click", () => callTool("tv_eval", { code: 'tv.keys({"' + btn.dataset.key + '"}); return true' }));
+});
+document.getElementById("refresh").addEventListener("click", refreshAll);
+document.getElementById("seek").addEventListener("change", (ev) => {
+  if (durationMs <= 0) return;
+  const targetMs = Math.round((Number(ev.target.value) / 1000) * durationMs);
+  callTool("tv_eval", { code: "return tv.seek(" + targetMs + ")" }).then(refreshAll);
+});
+window.addEventListener("message", (ev) => {
+  const msg = ev.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  if (msg.id && pending.has(msg.id)) {
+    const { resolve, reject } = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.error) reject(msg.error.message || "rpc error"); else resolve(msg.result);
+  } else if (msg.method === "ui/notifications/tool-result" && msg.params) {
+    const sc = msg.params.structuredContent;
+    if (sc) applyState(sc);
+  }
+});
+</script>
+</body>
+</html>
+"""
+
+/// Injects `_meta.ui.resourceUri` onto `tv_state` in a `tools/list` JSON-RPC response.
+priv fn inject_mcp_app_tool_meta(payload: str) -> str {
+    let needle = "\"name\":\"tv_state\","
+    let n = payload.len()
+    let m = needle.len()
+    if n < m { return payload.clone() }
+    let i: u64 = 0u64
+    while i + m <= n {
+        if payload[i..i + m] == needle {
+            let prefix = payload[0u64..i + m].clone()
+            let suffix = payload[i + m..n].clone()
+            let meta = "\"_meta\":{\"ui\":{\"resourceUri\":${std.json.encode(UI_REMOTE_URI)}}},"
+            return "$prefix$meta$suffix"
+        }
+        i += 1u64
+    }
+    payload.clone()
+}
+
+test "mcp apps: remote HTML is self-contained and tool meta injects cleanly" {
+    assert UI_REMOTE_HTML.contains("window.parent.postMessage")
+    assert UI_REMOTE_HTML.contains("ui/notifications/tool-result")
+    assert UI_REMOTE_HTML.contains("tv.seek(")
+    let sample = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"tv_state","description":"state"}]}}"#
+    let enriched = inject_mcp_app_tool_meta(sample)
+    assert enriched.contains("\"_meta\":{\"ui\":{\"resourceUri\":\"ui://cathode/remote.html\"}}")
+}

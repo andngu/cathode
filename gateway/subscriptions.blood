@@ -1,0 +1,138 @@
+/// MCP 2026-07-28 `subscriptions/listen` resource update notifications.
+///
+/// Tracks a monotonic resource-update bus (bumped whenever local macros are saved/updated)
+/// and handles `subscriptions/listen` by emitting the required
+/// `notifications/subscriptions/acknowledged` frame followed by any observed
+/// `notifications/resources/updated` frames over `text/event-stream`.
+namespace cathode
+
+priv struct SubscriptionBusState {
+    version: u64 = 0u64
+    last_uri: str = ""
+}
+
+priv shareable service SubscriptionBus {
+    fn notify_updated(uri: str)
+    fn snapshot() -> (u64, str)
+}
+
+priv layer SubscriptionBusLive(
+    state: std.sync.Shared<std.sync.Mutex<SubscriptionBusState>>,
+): SubscriptionBus {
+    fn notify_updated(uri: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.version += 1u64
+            s.last_uri = uri.clone()
+        }
+    }
+
+    fn snapshot() -> (u64, str) {
+        std.sync.Shared.with_mutex(state) { s => (s.version, s.last_uri.clone()) }
+    }
+}
+
+priv layer SubscriptionBusNull: SubscriptionBus {
+    fn notify_updated(_uri: str) {}
+    fn snapshot() -> (u64, str) { (0u64, "") }
+}
+
+priv fn is_subscribable_uri(uri: str) -> bool {
+    uri == SKILL_URI_MAIN || uri == SKILL_URI_MACROS || uri == UI_REMOTE_URI
+}
+
+priv fn sse_response(move payload: str) -> http.Response {
+    http.Response {
+        status: 200u16,
+        content_type: "text/event-stream",
+        headers: "",
+        body: http.Body.Text(payload),
+    }
+}
+
+/// Handles MCP 2026-07-28 `subscriptions/listen` requests.
+/// Returns `.None` if `body` is not a `subscriptions/listen` JSON-RPC request.
+priv fn maybe_handle_subscriptions_listen(body: [u8]) -> Option<http.Response>
+    needs { SubscriptionBus } {
+    let text = (try std.bytes.to_str(body)).ok() ?? return .None
+    let doc = match try std.json.Doc.parse_with(text, gateway_strict_json_options()) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let method = match root.get("method") {
+        .Some(m) => match m.as_str() {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if method != "subscriptions/listen" {
+        return .None
+    }
+    let id_raw = match root.get("id") {
+        .Some(id_node) => (try std.bytes.to_str(id_node.raw_bytes())).ok() ?? "null",
+        .None => return .Some(http.Response.empty(202u16)),
+    }
+
+    let honored: Vec<str> = []
+    let resources_list_changed = false
+    if root.get("params") is .Some(p) && p.is_object() {
+        if p.get("notifications") is .Some(n) && n.is_object() {
+            if n.get("resourcesListChanged") is .Some(rlc) && rlc.as_bool() == .Some(true) {
+                resources_list_changed = true
+            }
+            if n.get("resourceSubscriptions") is .Some(arr) && arr.is_array() {
+                let len = arr.len()
+                for i in 0u64..len {
+                    if arr.at(i) is .Some(item) && item.as_str() is .Some(u) {
+                        if is_subscribable_uri(u) {
+                            honored.push(u)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ack = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$id_raw},\"notifications\":{\"resourcesListChanged\":$resources_list_changed,\"resourceSubscriptions\":${std.json.encode(honored)}}}}"
+    let stream = "data: $ack\n\n"
+
+    // Emit any pending resource update matching the honored subscriptions.
+    let (ver, last_uri) = SubscriptionBus.snapshot()
+    if ver > 0u64 && !last_uri.is_empty() {
+        let matched = for u in honored {
+            if u == last_uri { break true }
+        } else {
+            false
+        }
+        if matched {
+            let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":${std.json.encode(last_uri)},\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$id_raw}}}"
+            stream = "${stream}data: $note\n\n"
+        }
+    }
+
+    .Some(sse_response(move stream))
+}
+
+test "subscriptions/listen acknowledges supported URIs and emits resource updates" {
+    let bus = std.sync.Shared.new_mutex(SubscriptionBusState {})
+    defer std.sync.Shared.release_mutex(move bus)
+    provide { SubscriptionBusLive(bus) } {
+        SubscriptionBus.notify_updated(SKILL_URI_MACROS)
+        let req = r#"{"jsonrpc":"2.0","id":7,"method":"subscriptions/listen","params":{"notifications":{"resourcesListChanged":true,"resourceSubscriptions":["skill://cathode/references/macros.md","skill://unknown"]}}}"#
+        let resp = maybe_handle_subscriptions_listen(std.bytes.of_str(req).view_of())
+        let .Some(r) = move resp else { assert false; return }
+        assert r.status == 200u16
+        assert r.content_type == "text/event-stream"
+        let body = match r.body {
+            .Text(t) => t,
+            _ => "",
+        }
+        assert body.contains("notifications/subscriptions/acknowledged")
+        assert body.contains("\"io.modelcontextprotocol/subscriptionId\":7")
+        assert body.contains("skill://cathode/references/macros.md")
+        assert !body.contains("skill://unknown")
+        assert body.contains("notifications/resources/updated")
+    }
+}

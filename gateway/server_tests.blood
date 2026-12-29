@@ -58,7 +58,7 @@ priv layer ServerTestBackend: TvBackend, ServerTestSpy needs { EvalGate } {
         }
         if do_nested {
             // Re-enter handle_tv_eval while the outer EvalGate lock is still held.
-            let nested = provide { ServerTestUnreachableTv } {
+            let nested = provide { ServerTestUnreachableTv, SubscriptionBusNull } {
                 handle_tv_eval(r#"{"code":"return 2"}"#)
             }
             std.sync.Mutex.with<ServerTestBackendState, ()>(store) { mut st =>
@@ -267,7 +267,7 @@ test "config: CATHODE_PORT validates strict range 1..=65535" {
 test "http security: Origin, Bearer auth, Content-Type, Accept, routing, and body limit" {
     let cfg = server_test_config("100.100.10.5", "my-secret", 256u64)
     let http_cfg = gateway_http_config(256u64)
-    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+    provide { EvalGateLive, ServerTestBackend, SubscriptionBusNull, TaskStoreNull, GatewayExchange(cfg) } {
         let srv = http.TestServer.new(http_cfg)?
 
         // Missing auth -> 401 with WWW-Authenticate and security headers.
@@ -382,7 +382,7 @@ test "http security: Origin, Bearer auth, Content-Type, Accept, routing, and bod
 
 test "mcp stateless protocol: initialize, notifications 202, tools/list, modern 2026-07-28, errors" {
     let cfg = server_test_config()
-    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+    provide { EvalGateLive, ServerTestBackend, SubscriptionBusNull, TaskStoreNull, GatewayExchange(cfg) } {
         let srv = http.TestServer.new(gateway_http_config())?
 
         // Stateless handshake: initialize works repeatedly for independent clients.
@@ -476,7 +476,7 @@ test "mcp stateless protocol: initialize, notifications 202, tools/list, modern 
 
 test "tools: tv_state returns text + structuredContent, rejects extra args, propagates errors" {
     let cfg = server_test_config()
-    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+    provide { EvalGateLive, ServerTestBackend, SubscriptionBusNull, TaskStoreNull, GatewayExchange(cfg) } {
         let srv = http.TestServer.new(gateway_http_config())?
 
         // Success with empty arguments.
@@ -519,7 +519,7 @@ test "tools: tv_state returns text + structuredContent, rejects extra args, prop
 
 test "tools: tv_eval validates args, enforces timeout defaults/caps, returns structuredContent, and blocks concurrent evals" {
     let cfg = server_test_config()
-    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+    provide { EvalGateLive, ServerTestBackend, SubscriptionBusNull, TaskStoreNull, GatewayExchange(cfg) } {
         let srv = http.TestServer.new(gateway_http_config())?
 
         // Default timeout_ms = 10000.
@@ -611,7 +611,7 @@ test "tools: tv_eval validates args, enforces timeout defaults/caps, returns str
 
 test "tools: tv_screenshot defaults to 1280, returns image content, validates args, propagates errors" {
     let cfg = server_test_config()
-    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+    provide { EvalGateLive, ServerTestBackend, SubscriptionBusNull, TaskStoreNull, GatewayExchange(cfg) } {
         let srv = http.TestServer.new(gateway_http_config())?
 
         // Default max_width = 1280, image content only (no structuredContent).
@@ -671,7 +671,7 @@ test "tools: tv_screenshot defaults to 1280, returns image content, validates ar
 
 test "multi-tv: device argument validation and conditional devices list in tv_state" {
     let cfg = server_test_config()
-    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+    provide { EvalGateLive, ServerTestBackend, SubscriptionBusNull, TaskStoreNull, GatewayExchange(cfg) } {
         let srv = http.TestServer.new(gateway_http_config())?
 
         // Single-TV mode (empty device_list): no "devices" field in tv_state, "default" accepted, unknown rejected.
@@ -730,7 +730,7 @@ test "multi-tv: device argument validation and conditional devices list in tv_st
 
 test "skills over MCP (SEP-2640): capabilities, skills/list, skills/get, and resources/read" {
     let cfg = server_test_config()
-    provide { EvalGateLive, ServerTestBackend, GatewayExchange(cfg) } {
+    provide { EvalGateLive, ServerTestBackend, SubscriptionBusNull, TaskStoreNull, GatewayExchange(cfg) } {
         let srv = http.TestServer.new(gateway_http_config())?
 
         // 1. initialize advertises resources and io.modelcontextprotocol/skills extension.
@@ -780,5 +780,70 @@ test "skills over MCP (SEP-2640): capabilities, skills/list, skills/get, and res
         )
         assert read_macros.status == 200u16
         assert read_macros.body_text()?.contains("Saved Local Macros")
+    }
+}
+
+test "mcp extensions: MCP Apps (ui://), subscriptions/listen, and MCP Tasks (2026-07-28)" {
+    let cfg = server_test_config()
+    let bus = std.sync.Shared.new_mutex(SubscriptionBusState {})
+    defer std.sync.Shared.release_mutex(move bus)
+    let tasks = std.sync.Shared.new_mutex(TaskRegistryState {})
+    defer std.sync.Shared.release_mutex(move tasks)
+    provide { EvalGateLive, ServerTestBackend, SubscriptionBusLive(bus), TaskStoreLive(tasks), GatewayExchange(cfg) } {
+        let srv = http.TestServer.new(gateway_http_config())?
+
+        // 1. initialize advertises skills, ui (MCP Apps), and tasks extensions.
+        let init_resp = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#),
+        )
+        let init_body = init_resp.body_text()?
+        assert init_body.contains("\"io.modelcontextprotocol/ui\"")
+        assert init_body.contains("\"io.modelcontextprotocol/tasks\"")
+
+        // 2. tools/list links tv_state to ui://cathode/remote.html and resources/read serves HTML.
+        let tools_resp = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#),
+        )
+        assert tools_resp.body_text()?.contains("\"_meta\":{\"ui\":{\"resourceUri\":\"ui://cathode/remote.html\"}}")
+
+        let ui_resp = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://cathode/remote.html"}}"#),
+        )
+        assert ui_resp.status == 200u16
+        let ui_body = ui_resp.body_text()?
+        assert ui_body.contains("text/html;profile=mcp-app")
+        assert ui_body.contains("Cathode TV Remote")
+
+        // 3. Saving a macro notifies SubscriptionBus and subscriptions/listen emits SSE frames.
+        let _ = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tv_eval","arguments":{"code":"return 42","save_as":"demo_macro"}}}"#),
+        )
+        let sub_resp = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":5,"method":"subscriptions/listen","params":{"notifications":{"resourceSubscriptions":["skill://cathode/references/macros.md"]}}}"#),
+        )
+        assert sub_resp.status == 200u16
+        let sub_body = sub_resp.body_text()?
+        assert sub_body.contains("notifications/subscriptions/acknowledged")
+        assert sub_body.contains("notifications/resources/updated")
+
+        // 4. Task-augmented tools/call returns taskId, tasks/get returns inline result, tasks/cancel acknowledges.
+        let task_call = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"tv_eval","arguments":{"code":"return 42"},"task":{}}}"#),
+        )
+        assert task_call.status == 200u16
+        let tid = std.json.Doc.parse(task_call.body_text()?)?.root().get("result").get()?.get("taskId").get()?.as_str() ?? ""
+        assert tid == "cathode-task-1"
+
+        let task_get = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":7,"method":"tasks/get","params":{"taskId":"cathode-task-1"}}"#),
+        )
+        let tg_res = std.json.Doc.parse(task_get.body_text()?)?.root().get("result").get()?
+        assert tg_res.get("status").get()?.as_str() == .Some("completed")
+        assert tg_res.get("result").get()?.get("isError").get()?.as_bool() == .Some(false)
+
+        let task_cancel = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":8,"method":"tasks/cancel","params":{"taskId":"cathode-task-1"}}"#),
+        )
+        assert std.json.Doc.parse(task_cancel.body_text()?)?.root().get("result").get()?.get("resultType").get()?.as_str() == .Some("complete")
     }
 }

@@ -1,0 +1,254 @@
+/// MCP Tasks Extension (`io.modelcontextprotocol/tasks`, 2026-07-28).
+///
+/// Supports asynchronous execution for `tools/call` requests carrying `params.task` (or
+/// `params._meta["io.modelcontextprotocol/task"]`), plus `tasks/get` (returning both status
+/// and inline final result when completed) and cooperative `tasks/cancel`.
+namespace cathode
+
+priv const MAX_STORED_TASKS: u64 = 32u64
+
+priv struct TaskEntry {
+    task_id: str
+    status: str // "working" | "completed" | "failed" | "cancelled"
+    status_message: str
+    result_text: str
+    structured_json: str
+    is_error: bool
+    cancelled: bool
+}
+
+priv struct TaskRegistryState {
+    next_seq: u64 = 1u64
+    entries: Vec<TaskEntry> = []
+}
+
+priv shareable service TaskStore {
+    fn create(status_message: str) -> str
+    fn finish(task_id: str, ok: bool, result_text: str, structured_json: str)
+    fn cancel(task_id: str) -> bool
+    fn get_entry(task_id: str) -> Option<TaskEntry>
+}
+
+priv layer TaskStoreLive(
+    state: std.sync.Shared<std.sync.Mutex<TaskRegistryState>>,
+): TaskStore {
+    fn create(status_message: str) -> str {
+        std.sync.Shared.with_mutex(state) { mut reg =>
+            let seq = reg.next_seq
+            reg.next_seq += 1u64
+            let id = "cathode-task-$seq"
+            if reg.entries.len() >= MAX_STORED_TASKS {
+                let kept: Vec<TaskEntry> = []
+                for i in 1u64..reg.entries.len() {
+                    kept.push(reg.entries[i].clone())
+                }
+                reg.entries = move kept
+            }
+            reg.entries.push(TaskEntry {
+                task_id: id.clone(),
+                status: "working",
+                status_message: status_message.clone(),
+                result_text: "",
+                structured_json: "",
+                is_error: false,
+                cancelled: false,
+            })
+            id
+        }
+    }
+
+    fn finish(task_id: str, ok: bool, result_text: str, structured_json: str) {
+        std.sync.Shared.with_mutex(state) { mut reg =>
+            for i in 0u64..reg.entries.len() {
+                if reg.entries[i].task_id == task_id {
+                    if reg.entries[i].cancelled {
+                        return
+                    }
+                    reg.entries[i].status = if ok { "completed" } else { "failed" }
+                    reg.entries[i].status_message = if ok { "Completed." } else { "Failed." }
+                    reg.entries[i].result_text = result_text.clone()
+                    reg.entries[i].structured_json = structured_json.clone()
+                    reg.entries[i].is_error = !ok
+                    return
+                }
+            }
+        }
+    }
+
+    fn cancel(task_id: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut reg =>
+            for i in 0u64..reg.entries.len() {
+                if reg.entries[i].task_id == task_id {
+                    reg.entries[i].cancelled = true
+                    if reg.entries[i].status == "working" {
+                        reg.entries[i].status = "cancelled"
+                        reg.entries[i].status_message = "Cancelled by client."
+                    }
+                    return true
+                }
+            }
+            false
+        }
+    }
+
+    fn get_entry(task_id: str) -> Option<TaskEntry> {
+        std.sync.Shared.with_mutex(state) { reg =>
+            for i in 0u64..reg.entries.len() {
+                if reg.entries[i].task_id == task_id {
+                    return .Some(reg.entries[i].clone())
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv layer TaskStoreNull: TaskStore {
+    fn create(_status_message: str) -> str { "cathode-task-0" }
+    fn finish(_task_id: str, _ok: bool, _result_text: str, _structured_json: str) {}
+    fn cancel(_task_id: str) -> bool { false }
+    fn get_entry(_task_id: str) -> Option<TaskEntry> { .None }
+}
+
+priv fn format_task_get_result(entry: TaskEntry) -> str {
+    let base = "\"resultType\":\"complete\",\"taskId\":${std.json.encode(entry.task_id)},\"status\":${std.json.encode(entry.status)},\"statusMessage\":${std.json.encode(entry.status_message)},\"ttlMs\":300000,\"pollIntervalMs\":250"
+    if entry.status == "completed" || entry.status == "failed" {
+        let sc = if !entry.structured_json.is_empty() {
+            ",\"structuredContent\":${entry.structured_json}"
+        } else {
+            ""
+        }
+        let err_flag = if entry.is_error { "true" } else { "false" }
+        let res = "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(entry.result_text)}}],\"isError\":$err_flag$sc}"
+        return "{$base,\"result\":$res}"
+    }
+    "{$base}"
+}
+
+/// Handles `tasks/get`, `tasks/cancel`, and task-augmented `tools/call` (`params.task`).
+/// Returns `.None` if `body` is a normal non-task MCP request.
+priv fn maybe_handle_tasks_rpc(body: [u8]) -> Option<http.Response>
+    needs { TaskStore, TvBackend, EvalGate, SubscriptionBus } {
+    let text = (try std.bytes.to_str(body)).ok() ?? return .None
+    let doc = match try std.json.Doc.parse_with(text, gateway_strict_json_options()) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let method = match root.get("method") {
+        .Some(m) => match m.as_str() {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+
+    if method == "tasks/get" || method == "tasks/cancel" {
+        let id_raw = match root.get("id") {
+            .Some(id_node) => (try std.bytes.to_str(id_node.raw_bytes())).ok() ?? "null",
+            .None => return .Some(http.Response.empty(202u16)),
+        }
+        let tid_opt: Option<str> = match root.get("params") {
+            .Some(p) if p.is_object() => match p.get("taskId") {
+                .Some(t) => t.as_str(),
+                .None => .None,
+            },
+            _ => .None,
+        }
+        let .Some(tid) = tid_opt else {
+            let err = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"$method requires params.taskId\"}}"
+            return .Some(gateway_json_response(200u16, move err))
+        }
+        if method == "tasks/cancel" {
+            if !TaskStore.cancel(tid) {
+                let err = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"unknown taskId\"}}"
+                return .Some(gateway_json_response(200u16, move err))
+            }
+            let ack = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"resultType\":\"complete\"}}"
+            return .Some(gateway_json_response(200u16, move ack))
+        }
+        let .Some(entry) = TaskStore.get_entry(tid) else {
+            let err = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"unknown taskId\"}}"
+            return .Some(gateway_json_response(200u16, move err))
+        }
+        let res_obj = format_task_get_result(entry)
+        let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$res_obj}"
+        return .Some(gateway_json_response(200u16, move reply))
+    }
+
+    // Intercept task-augmented `tools/call` when `params.task` is present.
+    if method != "tools/call" { return .None }
+    let params = match root.get("params") {
+        .Some(p) if p.is_object() => p,
+        _ => return .None,
+    }
+    if params.get("task") is .None {
+        return .None
+    }
+    let id_raw = match root.get("id") {
+        .Some(id_node) => (try std.bytes.to_str(id_node.raw_bytes())).ok() ?? "null",
+        .None => return .Some(http.Response.empty(202u16)),
+    }
+    let tool_name = match params.get("name") {
+        .Some(n) => match n.as_str() {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let args_raw = match params.get("arguments") {
+        .Some(a) => (try std.bytes.to_str(a.raw_bytes())).ok() ?? "{}",
+        .None => "{}",
+    }
+    let task_id = TaskStore.create("Running $tool_name...")
+    let tool_res = match tool_name {
+        "tv_state" => handle_tv_state(args_raw),
+        "tv_eval" => handle_tv_eval(args_raw),
+        "tv_screenshot" => handle_tv_screenshot(args_raw),
+        _ => mcp.Tool.Result.error("unknown tool: $tool_name"),
+    }
+    let res_text = if !tool_res.content.is_empty() {
+        match tool_res.content[0] {
+            .Text(t) => t.clone(),
+            .Image { data_base64, mime_type } => "{\"mimeType\":${std.json.encode(mime_type)},\"bytes\":${data_base64.len()}}",
+            _ => "",
+        }
+    } else {
+        ""
+    }
+    let sc_json = match tool_res.structured {
+        .Some(obj) => obj.as_str().to_owned(),
+        .None => "",
+    }
+    TaskStore.finish(task_id, !tool_res.is_error(), res_text, sc_json)
+
+    let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"resultType\":\"working\",\"taskId\":${std.json.encode(task_id)},\"status\":\"working\",\"pollIntervalMs\":250,\"ttlMs\":300000}}"
+    .Some(gateway_json_response(200u16, move reply))
+}
+
+test "tasks: lifecycle create, get, finish, and cancel" {
+    let st = std.sync.Shared.new_mutex(TaskRegistryState {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { TaskStoreLive(st) } {
+        let tid = TaskStore.create("Running tv_eval...")
+        assert tid == "cathode-task-1"
+        let working = TaskStore.get_entry(tid)
+        assert working is .Some(w) && w.status == "working"
+
+        TaskStore.finish(tid, true, r#"{"result":42}"#, r#"{"result":42}"#)
+        let done = TaskStore.get_entry(tid)
+        assert done is .Some(d) && d.status == "completed" && !d.is_error
+        let formatted = format_task_get_result(done.get()?)
+        assert formatted.contains("\"status\":\"completed\"")
+        assert formatted.contains("\"structuredContent\":{\"result\":42}")
+
+        let tid2 = TaskStore.create("Running long wait...")
+        assert TaskStore.cancel(tid2)
+        let cancelled = TaskStore.get_entry(tid2)
+        assert cancelled is .Some(c) && c.status == "cancelled"
+        // Finishing a cancelled task preserves cancelled state.
+        TaskStore.finish(tid2, true, "ok", "")
+        assert TaskStore.get_entry(tid2) is .Some(c2) && c2.status == "cancelled"
+    }
+}
