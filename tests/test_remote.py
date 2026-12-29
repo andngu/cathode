@@ -2613,3 +2613,47 @@ def test_device_argument_controls_the_named_tv(tmp_path: Path) -> None:
 
             unpaired = gw.rpc("tools/call", {"name": "tv_state", "arguments": {"device": "kitchen"}})
             assert unpaired["isError"] and unpaired["content"][0]["text"] == "device_not_paired"
+
+
+async def test_bridge_requests_reuse_one_connection(tmp_path: Path) -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    transports = []
+
+    async def bridge(request):
+        if request.path == "/events":
+            raise web.HTTPNotFound()
+        transports.append(request.transport)
+        if request.path == "/tree":
+            return web.json_response([])
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    app.router.add_route("*", "/{route}", bridge)
+    directory = tmp_path / "certs"
+    async with TestServer(app) as server:
+        with MockAndroidTV() as tv:
+            result, _ = await asyncio.to_thread(
+                _run_cathode_pair,
+                cert_dir=directory, mock_tv=tv, tmp_home=tmp_path, pin_provider=lambda s: s.pin,
+            )
+            assert result.returncode == 0, result.stderr
+            with _CathodeGateway(
+                cert_dir=directory, mock_tv=tv, tmp_home=tmp_path,
+                CATHODE_INSPECTION_TOKEN=secrets.token_hex(32),
+                CATHODE_INSPECTION_URL=str(server.make_url("/")),
+            ) as gw:
+                for _ in range(2):
+                    await asyncio.to_thread(gw.tv_eval, "for i = 1, 5 do tv.snapshot() end return true")
+                assert len(transports) == 10
+                assert len(set(map(id, transports))) == 1
+
+                # The Bridge restarts or drops the idle connection. The next command must not
+                # fail, and must reach the TV exactly once.
+                transports[-1].close()
+                await asyncio.sleep(0.2)
+                out = await asyncio.to_thread(gw.tv_eval, "return tv.seek(1000)")
+                assert out["result"] == {"ok": True}
+                assert len(transports) == 11
+                assert transports[-1] is not transports[-2]
