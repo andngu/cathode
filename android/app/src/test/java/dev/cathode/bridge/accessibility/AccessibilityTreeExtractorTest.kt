@@ -7,6 +7,20 @@ import org.junit.Test
 
 class AccessibilityTreeExtractorTest {
     @Test
+    fun childReadsUseOneSuccessfulLookupAndRetryMissingOrRejectedBatches() {
+        var ordinary = 0
+        val fallback = { ordinary++; "direct" }
+        with(AccessibilityTreeExtractor) {
+            assertEquals("batch", readChild({ "batch" }, fallback))
+            assertEquals(0, ordinary)
+            assertEquals("direct", readChild({ null }, fallback))
+            assertEquals("direct", readChild({ error("unsupported") }, fallback))
+            assertEquals(2, ordinary)
+            assertEquals(null, readChild<String>({ null }, { error("gone") }))
+        }
+    }
+
+    @Test
     fun cyclesAreRejectedButRecycledSiblingsStillCountTowardsTheLimit() {
         val walk = AccessibilityTreeExtractor.WalkBudget()
         val root = Any()

@@ -1,6 +1,7 @@
 package dev.cathode.bridge.accessibility
 
 import android.graphics.Rect
+import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
 import dev.cathode.bridge.model.TreeNodeDto
 
@@ -88,6 +89,34 @@ object AccessibilityTreeExtractor {
         }
     }
 
+    // Android only batches a bounded number of descendants per request. On a
+    // cache miss beyond the root batch, fetch the next subtree in traversal order.
+    // Some providers reject prefetch or return null even for a valid child.
+    private fun childOf(node: AccessibilityNodeInfo, index: Int): AccessibilityNodeInfo? =
+        readChild(
+            prefetched = {
+                if (Build.VERSION.SDK_INT < 33) null else node.getChild(
+                    index,
+                    AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_DEPTH_FIRST or
+                        AccessibilityNodeInfo.FLAG_PREFETCH_UNINTERRUPTIBLE,
+                )
+            },
+            ordinary = { node.getChild(index) },
+        )
+
+    internal inline fun <T : Any> readChild(prefetched: () -> T?, ordinary: () -> T?): T? {
+        try {
+            prefetched()?.let { return it }
+        } catch (_: Exception) {
+            // Retry with the ordinary lookup below.
+        }
+        return try {
+            ordinary()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun traverse(
         node: AccessibilityNodeInfo,
         depth: Int,
@@ -114,18 +143,6 @@ object AccessibilityTreeExtractor {
             node.childCount.coerceIn(0, MAX_NODES)
         } catch (_: Exception) {
             0
-        }
-
-        val children = ArrayList<AccessibilityNodeInfo>(childCount)
-        for (i in 0 until childCount) {
-            val child = try {
-                node.getChild(i)
-            } catch (_: Exception) {
-                null
-            }
-            if (child != null) {
-                children.add(child)
-            }
         }
 
         val clickable = node.isClickable
@@ -175,8 +192,11 @@ object AccessibilityTreeExtractor {
         val index = collected.lastIndex
         val pending = if (needsChildLabel) DescendantLabel(depth) else null
         if (pending != null) labels.add(pending)
-        for (child in children) {
-            if (focusOnly) {
+        for (i in 0 until childCount) {
+            val labelOnly = focusOnly || depth >= MAX_DEPTH || collected.size >= MAX_NODES || visited.exhausted
+            if (labelOnly && (visited.labelsExhausted || labels.none { it.accepts(depth + 1) })) break
+            val child = childOf(node, i) ?: continue
+            if (labelOnly) {
                 visitLabelOnly(child, depth + 1, labels, visited)
                 continue
             }
@@ -237,11 +257,7 @@ object AccessibilityTreeExtractor {
             }
             for (i in 0 until count) {
                 if (visited.labelsExhausted || labels.none { it.accepts(depth + 1) }) break
-                val child = try {
-                    node.getChild(i)
-                } catch (_: Exception) {
-                    null
-                }
+                val child = childOf(node, i)
                 if (child != null) visitLabelOnly(child, depth + 1, labels, visited)
             }
         } finally {
