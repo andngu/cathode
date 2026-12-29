@@ -31,6 +31,7 @@ description: Control Android TV via Cathode MCP (single-turn Lua workflows, Medi
 - `tv.state()`, `tv.wake()`, `tv.launch(pkg_or_url)`
 - `tv.keys(list, delay_ms=40)` (max 500 keys), `tv.text(text, submit=false)`, `tv.sleep(ms)`
 - `tv.wait_for_change(ms=300, settle_ms=100)`, `tv.wait_for_app(pkg, ms?)`
+- `tv.mark_screen()` then `tv.wait_for_visual_change(ms=5000, min_percent=0.5)` -> `{changed, percent, area}` compares screenshots; use it when `tv.snapshot()` shows nothing useful
 - `tv.wait_for_text(substr, ms?)` -> flat node array; `tv.wait_for_any_text(list, ms?)` -> `{matched, nodes}`
 - `tv.snapshot(opts?)` (`{compact=true}` or `{diff=true}`), `tv.diff()`
 - `tv.focus(ref)`, `tv.click(ref)`, `tv.set_progress(ref, value)`

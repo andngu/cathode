@@ -24,6 +24,8 @@ tv = {
     wait_for_text = __cathode_tv_wait_for_text,
     wait_for_any_text = __cathode_tv_wait_for_any_text,
     wait_for_change = __cathode_tv_wait_for_change,
+    mark_screen = __cathode_tv_mark_screen,
+    wait_for_visual_change = __cathode_tv_wait_for_visual_change,
 }
 args = __cathode_args()
 __cathode_args = nil
@@ -45,6 +47,8 @@ __cathode_tv_wait_for_app = nil
 __cathode_tv_wait_for_text = nil
 __cathode_tv_wait_for_any_text = nil
 __cathode_tv_wait_for_change = nil
+__cathode_tv_mark_screen = nil
+__cathode_tv_wait_for_visual_change = nil
 """
 
 priv layer ArgsBootstrapHost(args_json: str, max_bytes: u64): lua.Host {

@@ -15,7 +15,7 @@ priv shareable service InspectionClient {
     fn launch_app(target: str, ms: u64) -> str
     fn playback(ms: u64) -> str
     fn seek(position_ms: u64, ms: u64) -> str
-    fn screenshot(width: u64) -> str
+    fn screenshot(width: u64, ms: u64) -> str
     fn subscribe_events(ms: u64) -> bool
     fn wait_for_change(ms: u64, settle_ms: u64) -> bool
 }

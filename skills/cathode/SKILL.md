@@ -120,6 +120,8 @@ cathode eval --device bedroom --args "{\"pkg\":\"$PKG\",\"pos\":$POS}" '
 | `tv.wait_for_text(sub, ms?)` | Wait until a label contains literal `sub` |
 | `tv.wait_for_any_text(list, ms?)` | Wait until a label contains any literal in `list` |
 | `tv.wait_for_change(ms?, settle_ms?)` | Wait for a Bridge UI event and settle window |
+| `tv.mark_screen()` | Remember the current picture. Call it before the keys whose effect you want to see |
+| `tv.wait_for_visual_change(ms?, min_percent?)` | Compare screenshots with the marked picture and return `{changed, percent, area}`, for apps that expose no useful UI tree. Playing video always counts as a change. |
 
 ## Security Reminder
 

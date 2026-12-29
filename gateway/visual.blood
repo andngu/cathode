@@ -1,0 +1,146 @@
+/// Waits for the picture on the TV to change, for apps whose accessibility tree is empty or never
+/// updates (games, video players and custom-drawn interfaces).
+///
+/// Compares small screenshots, so it needs no text or nodes. Android limits how often the screen
+/// can be captured, which makes this slower than `tv.wait_for_change()` where that works.
+namespace cathode
+
+priv const VISUAL_WIDTH: u64 = 320u64
+// A 16:9 frame at `VISUAL_WIDTH` has 57,600 pixels. Refuse anything far larger than was asked for.
+priv const VISUAL_MAX_PIXELS: u64 = 1_000_000u64
+// Ignores JPEG noise and slow fades of a few shades.
+priv const VISUAL_TOLERANCE: u8 = 24u8
+priv const VISUAL_DEFAULT_PERCENT: f64 = 0.5
+priv const VISUAL_PAUSE_MS: u64 = 350u64
+priv const VISUAL_MARK_MS: u64 = 3_000u64
+
+@derive(Copy, Eq, std.Json)
+priv struct VisualArea {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+/// `percent` is the share of the screen that differs. `area` bounds it, in percent of the screen.
+@derive(Copy, std.Json)
+priv struct VisualChange {
+    changed: bool
+    percent: f64
+    area: Option<VisualArea> = .None
+}
+
+priv fn percent_of(part: u64, whole: u64) -> f64 {
+    if whole == 0 { return 0.0 }
+    ((part * 10_000) / whole).to_f64() / 100.0
+}
+
+priv fn compare_screens(before: view image.Image, after: view image.Image, min_percent: f64) -> VisualChange {
+    let report = match try image.diff(before, after, image.DiffOptions.within(VISUAL_TOLERANCE)) {
+        .Ok(r) => r,
+        // The screen changed size, such as when it rotates.
+        .Err(_) => return VisualChange { changed: true, percent: 100.0 },
+    }
+    let percent = percent_of(report.mismatched, report.total_pixels())
+    let area: Option<VisualArea> = match report.dirty {
+        .Some(r) => .Some(VisualArea {
+            x: percent_of(r.x.to_u64(), report.w.to_u64()),
+            y: percent_of(r.y.to_u64(), report.h.to_u64()),
+            w: percent_of(r.w.to_u64(), report.w.to_u64()),
+            h: percent_of(r.h.to_u64(), report.h.to_u64()),
+        }),
+        .None => .None,
+    }
+    VisualChange { changed: report.mismatched > 0 && percent >= min_percent, percent, area }
+}
+
+priv fn capture_screen(ms: u64) -> Result<image.Image, str> needs { InspectionClient } {
+    let raw = InspectionClient.screenshot(VISUAL_WIDTH, ms)
+    if !field(raw, "error").is_null() { return .Err(raw) }
+    let bad = failure("invalid_screenshot")
+    let data = field(raw, "data").as_str() ?? return .Err(bad)
+    let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), .Standard)).ok() ?? return .Err(bad)
+    match try image.decode(bytes.view_of(), image.Caps { max_pixels: VISUAL_MAX_PIXELS }) {
+        .Ok(img) => .Ok(move img),
+        .Err(_) => .Err(bad),
+    }
+}
+
+/// Retries until `end`, because Android refuses captures that come too close together.
+priv fn capture_screen_by(end: u64) -> Result<image.Image, str> needs { InspectionClient, std.sys.Clock } {
+    let last = failure("timeout")
+    while remaining(end) > 0 {
+        match capture_screen(remaining(end)) {
+            .Ok(img) => return .Ok(move img),
+            // Running out of time must not hide an earlier, more useful error.
+            .Err(e) => { if e != failure("timeout") { last = e } },
+        }
+        if !pause_ms(std.num.min(remaining(end), VISUAL_PAUSE_MS)) { break }
+    }
+    .Err(last)
+}
+
+priv fn mark_screen(mut nav: Navigation) -> str needs { InspectionClient, std.sys.Clock } {
+    let end = std.num.min(nav.deadline, std.sys.Clock.now() + VISUAL_MARK_MS * 1_000_000)
+    match capture_screen_by(end) {
+        .Ok(img) => {
+            nav.screen = .Some(move img)
+            "true"
+        },
+        .Err(e) => e,
+    }
+}
+
+/// Compares against the marked screen, or against the screen at the time of the call. The screen
+/// that differs becomes the new mark, so calls can be chained.
+priv fn wait_for_visual_change(mut nav: Navigation, ms: u64, min_percent: f64) -> str
+    needs { InspectionClient, std.sys.Clock } {
+    let end = std.num.min(nav.deadline, std.sys.Clock.now() + ms * 1_000_000)
+    if nav.screen is .None {
+        match capture_screen_by(end) {
+            .Ok(img) => { nav.screen = .Some(move img) },
+            .Err(e) => return e,
+        }
+        if !pause_ms(std.num.min(remaining(end), VISUAL_PAUSE_MS)) { return failure("cancelled") }
+    }
+    let last = VisualChange { changed: false, percent: 0.0 }
+    // Returned if no comparison succeeds, because then the answer is unknown.
+    let last_err = failure("timeout")
+    let compared = false
+    while remaining(end) > 0 {
+        match capture_screen(remaining(end)) {
+            .Ok(img) => {
+                compared = true
+                if nav.screen is .Some(before) { last = compare_screens(before, img, min_percent) }
+                if last.changed {
+                    nav.screen = .Some(move img)
+                    return std.json.encode(last)
+                }
+            },
+            .Err(e) => { if e != failure("timeout") { last_err = e } },
+        }
+        if !pause_ms(std.num.min(remaining(end), VISUAL_PAUSE_MS)) { return failure("cancelled") }
+    }
+    if !compared { return last_err }
+    std.json.encode(last)
+}
+
+test "compare_screens ignores noise and reports where the screen changed" {
+    let before = image.Image { w: 100, h: 50, pixels: Vec.filled(100u64 * 50 * 4, 100u8) }
+    let noisy = image.Image { w: 100, h: 50, pixels: Vec.filled(100u64 * 50 * 4, 110u8) }
+    let quiet = compare_screens(before, noisy, 0.5)
+    assert !quiet.changed && quiet.percent == 0.0
+
+    let pixels: Vec<u8> = Vec.filled(100u64 * 50 * 4, 100u8)
+    for y in 10u64..20u64 {
+        for x in 50u64..75u64 { pixels[(y * 100 + x) * 4] = 255u8 }
+    }
+    let after = image.Image { w: 100, h: 50, pixels }
+    let hit = compare_screens(before, after, 0.5)
+    assert hit.changed && hit.percent == 5.0
+    assert hit.area == .Some(VisualArea { x: 50.0, y: 20.0, w: 25.0, h: 20.0 })
+    assert !compare_screens(before, after, 10.0).changed
+
+    let rotated = image.Image { w: 50, h: 100, pixels: Vec.filled(100u64 * 50 * 4, 100u8) }
+    assert compare_screens(before, rotated, 0.5).changed
+}
