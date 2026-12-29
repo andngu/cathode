@@ -14,6 +14,7 @@ priv struct ServerTestBackendState {
     priv nested_eval_reply_error: bool = false,
     priv trigger_reentrant_eval: bool = false,
     priv devices: Vec<str> = [],
+    priv last_device: str = "",
 }
 
 priv service ServerTestSpy {
@@ -26,13 +27,13 @@ priv service ServerTestSpy {
 }
 
 priv layer ServerTestUnreachableTv: TvBackend {
-    fn eval(_code: str, _args_json: str, _timeout_ms: u64, _include_diff: bool) -> str {
+    fn eval(_device: str, _code: str, _args_json: str, _timeout_ms: u64, _include_diff: bool) -> str {
         r#"{"error":"unexpected concurrent eval execution"}"#
     }
-    fn state() -> str {
+    fn state(_device: str) -> str {
         r#"{"error":"unexpected state call"}"#
     }
-    fn screenshot(_width: u64) -> str {
+    fn screenshot(_device: str, _width: u64) -> str {
         r#"{"error":"unexpected screenshot call"}"#
     }
     fn macro_load(_name: str) -> Option<str> { .None }
@@ -46,11 +47,12 @@ priv layer ServerTestBackend: TvBackend, ServerTestSpy needs { EvalGate } {
         ServerTestBackendState {},
     )
 
-    fn eval(code: str, _args_json: str, timeout_ms: u64, _include_diff: bool) -> str {
+    fn eval(device: str, code: str, _args_json: str, timeout_ms: u64, _include_diff: bool) -> str {
         let do_nested: bool = false
         let reply: str = ""
         std.sync.Mutex.with<ServerTestBackendState, ()>(store) { mut st =>
             st.eval_calls += 1u64
+            st.last_device = device.clone()
             st.last_eval_code = code.clone()
             st.last_eval_timeout = timeout_ms
             do_nested = st.trigger_reentrant_eval
@@ -68,9 +70,10 @@ priv layer ServerTestBackend: TvBackend, ServerTestSpy needs { EvalGate } {
         reply
     }
 
-    fn state() -> str {
+    fn state(device: str) -> str {
         std.sync.Mutex.with<ServerTestBackendState, str>(store) { mut st =>
             st.state_calls += 1u64
+            st.last_device = device.clone()
             st.state_reply.clone()
         }
     }
@@ -84,9 +87,10 @@ priv layer ServerTestBackend: TvBackend, ServerTestSpy needs { EvalGate } {
         }
     }
 
-    fn screenshot(width: u64) -> str {
+    fn screenshot(device: str, width: u64) -> str {
         std.sync.Mutex.with<ServerTestBackendState, str>(store) { mut st =>
             st.screenshot_calls += 1u64
+            st.last_device = device.clone()
             st.last_screenshot_width = width
             st.screenshot_reply.clone()
         }
@@ -107,6 +111,7 @@ priv layer ServerTestBackend: TvBackend, ServerTestSpy needs { EvalGate } {
                 nested_eval_reply_error: st.nested_eval_reply_error,
                 trigger_reentrant_eval: st.trigger_reentrant_eval,
                 devices: st.devices.clone(),
+                last_device: st.last_device.clone(),
             }
         }
     }
@@ -715,6 +720,7 @@ test "multi-tv: device argument validation and conditional devices list in tv_st
             server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"tv_eval","arguments":{"device":"bedroom","code":"return 1"}}}"#),
         )
         assert std.json.Doc.parse(multi_eval_ok.body_text()?)?.root().get("result").get()?.get("isError") is .None
+        assert ServerTestSpy.snapshot().last_device == "bedroom"
 
         let multi_shot_ok = srv.call(
             server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"tv_screenshot","arguments":{"device":"bedroom"}}}"#),

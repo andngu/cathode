@@ -1,0 +1,75 @@
+/// One runtime per configured TV: its own Remote v2 connection, event stream and saved screen, so
+/// a command for one TV can never reach another.
+namespace cathode
+
+priv struct TvDevice {
+    name: str
+    // False when the TV has no client identity yet. Only the default TV must be paired to start.
+    paired: bool
+    remote: atv.Config
+    direct: DirectConfig
+    session: std.sync.Shared<std.sync.Mutex<atv.Link>>
+    events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>
+    last_nodes: std.sync.Shared<std.sync.Mutex<Vec<Node>>>
+}
+
+priv fn open_device(name: str, remote: atv.Config, direct: DirectConfig) -> TvDevice needs { atv.Tls } {
+    let pin = Vec.filled<u8>(32, 0)
+    let paired = atv.Tls.load(remote.dir, mut pin.slice_mut(0, 32)) == 1
+    TvDevice {
+        name: name.clone(),
+        paired,
+        remote: atv.Config { host: remote.host.clone(), port: remote.port, dir: remote.dir.clone(), pin: move pin },
+        direct: direct.clone(),
+        session: atv.open_session(),
+        events: std.sync.Shared.new_mutex(BridgeEvents {}),
+        last_nodes: std.sync.Shared.new_mutex<Vec<Node>>([]),
+    }
+}
+
+priv fn close_devices(move devices: Vec<TvDevice>) {
+    for tv in move devices {
+        let TvDevice { session, events, last_nodes, .. } = move tv
+        std.sync.Shared.release_mutex(move session)
+        std.sync.Shared.release_mutex(move events)
+        std.sync.Shared.release_mutex(move last_nodes)
+    }
+}
+
+/// Finds a TV by name. An empty name, or `"default"` without a fleet file, is the first TV.
+priv fn device_index(devices: Vec<TvDevice>, name: str) -> Option<u64> {
+    if devices.is_empty() { return .None }
+    if name.is_empty() { return .Some(0u64) }
+    for i in 0u64..devices.len() {
+        if devices[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Keeps every paired TV connected until `stop_devices`.
+priv fn run_devices(devices: Vec<TvDevice>)
+    needs {
+        std.tasks.Tasks, atv.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll,
+        std.sys.Random, std.sys.TlsRoots,
+    } {
+    let n = devices.len()
+    if n == 0u64 { return }
+    let _ = std.tasks.for_n_bounded<bool>(n * 2u64, n * 2u64) { i =>
+        let k = i / 2u64
+        if devices[k].paired {
+            if i % 2u64 == 0u64 {
+                atv.supervise(devices[k].session, devices[k].remote)
+            } else {
+                watch_events(devices[k].events, devices[k].direct)
+            }
+        }
+        true
+    }
+}
+
+priv fn stop_devices(devices: Vec<TvDevice>) {
+    for i in 0u64..devices.len() {
+        std.sync.Shared.with_mutex(devices[i].events) { mut state => state.stop = true }
+        atv.shutdown(devices[i].session)
+    }
+}
