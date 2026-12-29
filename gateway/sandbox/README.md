@@ -16,6 +16,13 @@ pub fn cathode.sandbox.eval(
     config: Config = Config {},
 ) -> EvalResult needs { std.sys.Random, TvCallback } fails { Error }
 
+/// Like `eval`, with a JSON object exposed to the script as the global `args` table.
+pub fn cathode.sandbox.eval_with_args(
+    code: str,
+    args_json: str,
+    config: Config = Config {},
+) -> EvalResult needs { std.sys.Random, TvCallback } fails { Error }
+
 /// Convenience entrypoint taking a direct synchronous non-capturing function callback.
 pub fn cathode.sandbox.eval_fn(
     code: str,
@@ -24,6 +31,7 @@ pub fn cathode.sandbox.eval_fn(
 ) -> EvalResult needs { std.sys.Random } fails { Error }
 
 /// Deterministic/pre-seeded entrypoint taking an explicit SipHash key.
+/// `eval_with_key_and_args` also takes `args_json`.
 pub fn cathode.sandbox.eval_with_key(
     code: str,
     key: std.crypto.SipKey,
@@ -35,8 +43,7 @@ pub fn cathode.sandbox.eval_with_key(
 
 ```blood
 pub service TvCallback {
-    /// method:    one of "state", "launch", "keys", "text", "sleep",
-    ///            "snapshot", "click", "focus", "wait_for_app", "wait_for_text"
+    /// method:    one of TV_METHODS, such as "keys"
     /// args_json: RFC 8259 JSON array of positional Lua arguments, e.g. `[["DPAD_DOWN"],40]`
     /// returns:   RFC 8259 JSON value string, OR `{"error":"<message>"}` to raise a catchable
     ///            Lua host error (`ErrorKind.Host` when uncaught).
@@ -105,8 +112,7 @@ let out = provide { GatewayTv(rt.share()) } {
 
 ## Bound `tv.*` API & JSON Protocol
 
-All 10 PRD methods are bound on global `tv`:
-`tv.state`, `tv.launch`, `tv.keys`, `tv.text`, `tv.sleep`, `tv.snapshot`, `tv.click`, `tv.focus`, `tv.wait_for_app`, `tv.wait_for_text`.
+Every method in `TV_METHODS` ([`types.blood`](types.blood)) is bound on the global `tv`. The [main README](../../README.md#three-tools) describes each one.
 
 - **Arguments (`Lua -> JSON`):** Positional arguments serialize to a JSON array (`tv.state()` -> `"[]"`, `tv.keys({"HOME"}, 40)` -> `[["HOME"],40]`). Exact integers within `[-2^53+1, 2^53-1]` serialize without `.0`; `-0.0` normalizes to `0`.
 - **Tables (`Lua -> JSON`):** Non-empty tables with contiguous integer keys `1..N` serialize as JSON arrays in `1..N` order. Other non-empty tables require UTF-8 string keys and serialize as JSON objects with lexicographically sorted keys (deterministic despite randomized SipHash ordering). Empty Lua `{}` serializes as `{}` (standard `lua-cjson` convention).
@@ -122,7 +128,7 @@ All 10 PRD methods are bound on global `tv`:
 
 ## Known Limitations
 
-1. **External wall-clock timeout required:** `pkg/lua` enforces step/memory/depth/table budgets, not wall-clock time, and host callbacks (`tv.sleep`, `tv.wait_for_app`, `tv.wait_for_text`, network I/O) block synchronously. The parent gateway must enforce the PRD's 10s default / 20s max wall-clock timeout externally and cap blocking callbacks against the remaining deadline.
+1. **External wall-clock timeout required:** `pkg/lua` enforces step/memory/depth/table budgets, not wall-clock time, and host callbacks (`tv.sleep`, `tv.wait_for_app`, `tv.wait_for_text`, network I/O) block synchronously. The parent gateway must enforce the 10s default / 20s max wall-clock timeout externally and cap blocking callbacks against the remaining deadline.
 2. **Blood `fn(...)` vs capturing closures:** Blood forbids storing capturing closures in `layer` frames; therefore `eval_fn` accepts a non-capturing `fn(str, str) -> str`, while stateful/effectful gateway callbacks must wire via `pub service TvCallback` + `eval`.
 3. **Empty Lua table ambiguity:** Lua 5.1 has a single table type, so `{}` always encodes as JSON `{}` (not `[]`). Gateway handlers accepting array parameters (e.g. `tv.keys`) should accept `{}` as empty if scripts may pass `{}`.
 4. **Lua 5.1 / `pkg/lua` subset:** `pkg/lua` is marked *early* in Blood `v0.0.25`; coroutines, userdata, weak tables (`__mode`), and `__gc` finalizers are unsupported. `std.crypto.SipKey` is marked pre-alpha/unaudited in Blood `v0.0.25`.

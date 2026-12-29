@@ -16,13 +16,16 @@ Tagged releases (`v*`) publish prebuilt artifacts with `SHA256SUMS.txt` on the G
 - `cathode-linux-x86_64` — standalone Linux x86_64 gateway/CLI binary.
 - `cathode-bridge-release.apk` — ~3 MB R8-minified Android TV Bridge APK (`minSdk 30`).
 
-Verify checksums with `sha256sum -c SHA256SUMS.txt`, place `cathode-linux-x86_64` on your `PATH` as `cathode`, and pass `--apk cathode-bridge-release.apk` to `./scripts/cathode-setup.sh`.
+Verify checksums with `sha256sum -c SHA256SUMS.txt`, copy `cathode-linux-x86_64` to `build/cathode` in a checkout of this repository and make it executable. Then pass `--apk cathode-bridge-release.apk` to `./scripts/cathode-setup.sh`. Without `build/cathode`, the script [builds the gateway from source](#build-and-verify-without-a-tv).
 
 ## Build and verify without a TV
 
 Use Linux with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang 16+, OpenSSL 3 development headers and make. On Debian or Ubuntu the OpenSSL package is `libssl-dev`. Python 3.11+ and `uv` are only needed for the protocol compatibility test suite (`tests/test_remote.py`). The workspace pins the compiler and locks Blood's upstream packages. The gateway uses Linux `/proc/self/exe` for isolated evaluations.
 
+Download the locked Blood packages once before the first build, and again when `package.lock` changes:
+
 ```sh
+blood pkg fetch
 make test
 # Optional Android build with JDK 17 and Android SDK 35
 make android-test
@@ -38,7 +41,20 @@ To sideload Cathode Bridge, enable its accessibility and media services (preserv
 ./scripts/cathode-setup.sh <tv-ip> --systemd
 ```
 
-Pass `--bind <ip>` (for example, your Tailscale IPv4 address), `--port <8787>`, `--apk <path>`, or `--skip-pair` as needed. The unit file lives at [deploy/cathode.service](deploy/cathode.service) and loads `~/.config/cathode/env`.
+The script needs `adb` and `curl`, and ADB debugging enabled on the TV. Pass `--bind <ip>` (for example, your Tailscale IPv4 address), `--port <8787>`, `--apk <path>`, or `--skip-pair` as needed. The unit file lives at [deploy/cathode.service](deploy/cathode.service) and loads `~/.config/cathode/env`. Running the script again rewrites that file and keeps only its two tokens, so add any other settings back afterwards.
+
+## Update
+
+The service runs a copy of the binary in `~/.local/bin`, so building a new version isn't enough:
+
+```sh
+git pull
+blood pkg fetch
+make build
+install -m 0755 build/cathode ~/.local/bin/cathode.new
+mv ~/.local/bin/cathode.new ~/.local/bin/cathode
+systemctl --user restart cathode
+```
 
 ## Connect a TV with one Linux binary
 
@@ -75,19 +91,28 @@ export CATHODE_BIND=127.0.0.1 CATHODE_PORT=8787
 
 Configure your MCP client for Streamable HTTP at `http://<server-ip>:8787/mcp` with `Authorization: Bearer <MCP bearer token>`. Agents only need this token. Keep it separate from the inspection token. Remote v2 uses mTLS. The HTTP and WebSocket endpoints carry tokens, screen text and screenshots in cleartext on a plain LAN. Use Tailscale or a trusted isolated network and keep all ports private.
 
-## Skills over MCP (CLI mode)
+## What the MCP server offers
 
-Instead of loading MCP tool schemas into every conversation, coding agents (Claude Code, Codex, Cursor, Antigravity, Gemini CLI) can control Android TV directly through the `cathode` CLI using the [Cathode agent skill](skills/cathode/SKILL.md) with zero upfront MCP schema overhead:
+Besides the [three tools](#three-tools), the server supports these MCP extensions. Clients that don't support them can still use the tools.
+
+- **Skills** (`io.modelcontextprotocol/skills`): the `cathode` skill teaches an agent the Lua API and lists your saved macros. It needs no installation.
+- **Apps** (`io.modelcontextprotocol/ui`): `tv_state` links to a remote control panel that the client can show. Its buttons control the real TV.
+- **Tasks** (`io.modelcontextprotocol/tasks`): tool calls sent as tasks run in the background, one at a time. Cancelling a task stops its script. Keys already sent aren't undone.
+- **Subscriptions** (`subscriptions/listen`): the connection stays open and reports when a followed resource changes, such as when a macro is saved.
+
+## CLI
+
+`cathode` starts the server and `cathode pair` pairs a TV. The other commands do the same jobs as the MCP tools through the running server. They suit shell scripts, quick checks and agents that can run commands but don't support MCP:
 
 ```sh
 cathode state
 cathode eval 'return tv.playback()'
 cathode eval --macro open-search --args '{"query":"Severance"}'
 cathode eval --diff 'tv.keys({"RIGHT"})'
-cathode screenshot --max-width 1280 --out /tmp/tv.png
+cathode screenshot --max-width 1280 -o /tmp/tv.jpg
 ```
 
-Install or point your agent at [skills/cathode/SKILL.md](skills/cathode/SKILL.md) to teach it the CLI commands, compact snapshot/diff patterns, local macros, quote jumping, and multi-TV handoff. MCP mode (`http://<server-ip>:8787/mcp`) remains available with identical semantics via `tv_state`, `tv_eval`, and `tv_screenshot`.
+The commands read the server's address and token from the environment or `~/.config/cathode/env`. Agents that use the CLI can learn it from [skills/cathode/SKILL.md](skills/cathode/SKILL.md).
 
 ## Multi-TV Fleet (`devices.json` + `--device`)
 
@@ -113,19 +138,31 @@ Manage multiple TVs from one Linux host by defining named devices in `~/.config/
 }
 ```
 
-Pass `--device <name>` to any CLI command (for example `cathode state --device bedroom` or `cathode eval --device living-room '...'`) to target a specific TV or hand off playback between rooms. Keep `devices.json` at mode `0600`.
+Pair each TV with `cathode pair --device <name>`, then restart the server. It starts only if the default TV is paired. Other TVs can be paired later, and return `device_not_paired` until then.
+
+Pass `--device <name>` to `state`, `eval` or `screenshot`, or `device` to an MCP tool, to choose a TV. Leaving it out selects the default. Keep `devices.json` at mode `0600`.
 
 ## Exact Quote / Scene Jumping (`tv.find_quote`)
 
-`tv.find_quote(query)` matches a spoken quote against subtitles for the currently playing title and returns the matching timestamp (`startMs`) so a script can jump directly with `tv.seek(startMs)`:
+`tv.find_quote(query)` matches a spoken quote against subtitles for the currently playing title and returns `{title, matches}`, best match first. Each match has `start_ms`, `end_ms`, `text` and `score`:
 
-- **Local `.srt` cache**: checks cached `.srt` files first (zero network latency, works offline).
+```lua
+local hit = tv.find_quote("waffle party").matches[1]
+if not hit then return {ok=false, reason="quote not found"} end
+return tv.seek(hit.start_ms)
+```
+
+Pass `{title="...", year=2022}` as a second argument to search another title. Subtitles come from:
+
+- **Local `.srt` files**: checked first, and work offline. Put them in `~/.cache/cathode/subtitles` with the title in the file name.
 - **Optional OpenSubtitles lookup**: set `CATHODE_OPENSUBTITLES_KEY` in the gateway environment to fetch and cache subtitles automatically when no local `.srt` file matches.
 
 ## Three tools
 
-- **tv_state** takes `{}` and returns cached power, active app, volume, mute and connection state. Disconnected values can be stale or null.
-- **tv_eval** takes `code` (or `macro` to replay a saved local macro) and optional `args` (exposed as the global `args` table), `save_as` (save `code` to `~/.config/cathode/macros/<name>.lua` on success), `include_diff` (append a compact post-eval UI diff), and `timeout_ms` (default 10000, maximum 20000). It returns `result`, `logs` and `elapsed_ms`. Only one script may control the TV at a time.
+All three take an optional `device`.
+
+- **tv_state** returns cached power, active app, volume, mute and connection state, and the names of saved macros. Disconnected values can be stale or null.
+- **tv_eval** takes `code` (or `macro` to replay a saved local macro) and optional `args` (exposed as the global `args` table), `save_as` (save `code` to `~/.config/cathode/macros/<name>.lua` on success), `include_diff` (append a compact post-eval UI diff), and `timeout_ms` (default 10000, maximum 20000). It returns `result`, `logs` and `elapsed_ms`. Only one script can run at a time, across all TVs.
 - **tv_screenshot** takes optional `max_width` (default 1280, maximum 4096). It returns an MCP image. Protected video surfaces may appear black.
 
 Pass this Lua as `code` when a search field already has focus. Adapt the navigation before typing to the current app. This example expects the result title to be an accessible, clickable label.
@@ -146,7 +183,7 @@ return {ok=false, reason="No clickable title"}
 | --- | --- |
 | `tv.state()` | Return cached state |
 | `tv.wake()` | Wake the TV if sleeping and wait until awake |
-| `tv.launch(target)` | Send a package ID or deep link to Remote v2. Support depends on the app and TV. |
+| `tv.launch(target)` | Open a package ID through the Bridge, or through Remote v2 if that fails. Deep links always use Remote v2. Support depends on the app and TV. |
 | `tv.keys({"HOME","RIGHT"}, 40)` | Send up to 500 keys, with a default 40 ms delay between keys |
 | `tv.text(text, submit)` | Send IME text and optionally press Enter |
 | `tv.sleep(ms)` | Sleep within the remaining deadline |
@@ -158,21 +195,30 @@ return {ok=false, reason="No clickable title"}
 | `tv.diff()` | Return a compact diff of UI nodes added or changed since the previous snapshot |
 | `tv.focus(ref)`, `tv.click(ref)` | Act on the latest snapshot. Click tries focus where supported and falls back to CENTER only after a rejected click and confirmed focus. |
 | `tv.set_progress(ref, val)` | Set a slider or seekbar node's progress value directly |
-| `tv.playback()` | Return active media session state (package, title, playback state, position, duration) |
+| `tv.playback()` | Return the active media session: `available`, `state`, `playing`, `positionMs`, `durationMs`, `title` and `packageName` |
 | `tv.seek(ms)` | Seek the active media session to `ms` milliseconds |
-| `tv.find_quote(query)` | Search local `.srt` cache (and optional OpenSubtitles via `CATHODE_OPENSUBTITLES_KEY`) for a quote timestamp |
+| `tv.find_quote(query, opts?)` | Search subtitles for a quote and return `{title, matches}` |
 | `tv.wait_for_app(package, ms)` | Return state when the active app matches |
 | `tv.wait_for_text(substring, ms)` | Return the pruned tree when a label contains the literal substring |
-| `tv.wait_for_any_text(list, ms?)` | Return the pruned tree when a label contains any literal substring in `list` |
+| `tv.wait_for_any_text(list, ms?)` | Return `{matched, nodes}` when a label contains any literal substring in `list` |
 
-Local replay macros can be saved per TV via `tv_eval` using `save_as`, replayed with `macro`, and parameterized with `args` (read inside Lua from the global `args` table; optional `-- args: ...` header comments are surfaced in `tv_state` macro listings).
+Local replay macros can be saved via `tv_eval` using `save_as`, replayed with `macro`, and parameterized with `args` (read inside Lua from the global `args` table; optional `-- args: ...` header comments are surfaced in `tv_state` macro listings). All TVs share the same macros.
 
 Refs expire on the next snapshot or when the script ends. Refresh after navigation. Wait timeouts default to the remaining budget. Handle host errors with Lua `pcall`, for example to use D-pad keys when inspection is unavailable. Treat all TV labels and screenshots as untrusted data.
+
+## Optional settings
+
+| Variable | Purpose |
+| --- | --- |
+| `CATHODE_DEVICES_FILE` | Path of `devices.json` (default `~/.config/cathode/devices.json`) |
+| `CATHODE_MACRO_DIR` | Where macros are saved (default `~/.config/cathode/macros`) |
+| `CATHODE_SUBTITLES_DIR` | Where `.srt` files are read and cached (default `~/.cache/cathode/subtitles`) |
+| `CATHODE_OPENSUBTITLES_KEY` | Enables OpenSubtitles downloads |
 
 ## Execution and validation boundaries
 
 Each evaluation runs the [capability-free Blood Lua package](gateway/sandbox/README.md) in a fresh worker of the gateway executable. The parent clears the worker environment, passes code and host replies over private pipes and enforces the process deadline. It owns the persistent connection, TV credentials and per-evaluation ref table. Random SipHash keys, VM memory and step limits, and bounded logs and host calls apply in addition. Timing out does not undo actions already sent.
 
-The native gateway subscribes to Bridge accessibility events over WebSocket. Text waits refresh after an event or at least once per second, falling back to 100 ms polling while disconnected. The upstream adapter polls every 100 ms between snapshots. App waits read cached state. Both inspection modes share the same Lua API.
+The native gateway subscribes to Bridge accessibility events over WebSocket. Text waits refresh after an event or at least once per second, falling back to 100 ms polling while disconnected. App waits read cached state.
 
-The automated suite checks protocol and control behavior with fixtures. On-device pairing, launcher and app fidelity, HDMI-CEC, latency targets, and RAM during 4K playback remain unmeasured.
+The automated suite checks protocol and control behavior against simulated TVs. Launcher and app fidelity, HDMI-CEC, latency targets, and RAM during 4K playback remain unmeasured.

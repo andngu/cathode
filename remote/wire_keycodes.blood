@@ -1,5 +1,5 @@
 /// Full Android TV RemoteKeyCode table (from androidtvremote2==0.3.3) plus
-/// Cathode sidecar shorthand aliases, matched case-insensitively.
+/// Cathode's shorthand aliases, matched case-insensitively.
 namespace atv
 
 priv fn alias_keycode(upper: str) -> Option<i32> {
@@ -336,7 +336,7 @@ priv fn canonical_keycode(short: str) -> Option<i32> {
 }
 
 /// Resolves a key name (canonical `KEYCODE_*`, unprefixed enum suffix, or Cathode
-/// sidecar alias) case-insensitively to its `RemoteKeyCode` integer value.
+/// shorthand alias) case-insensitively to its `RemoteKeyCode` integer value.
 /// Returns `.None` for unknown names and `KEYCODE_UNKNOWN`.
 pub fn keycode(name: str) -> Option<i32> {
     let trimmed = name.trim()

@@ -90,8 +90,7 @@ pub struct EvalResult {
 pub service TvCallback {
     /// Handle one synchronous `tv.<method>(...)` call.
     ///
-    /// - `method`: one of `"state"`, `"launch"`, `"keys"`, `"text"`, `"sleep"`,
-    ///   `"snapshot"`, `"click"`, `"focus"`, `"wait_for_app"`, `"wait_for_text"`.
+    /// - `method`: one of `TV_METHODS`, such as `"keys"`.
     /// - `args_json`: RFC 8259 JSON array of positional arguments (e.g. `["com.stremio.one"]`).
     /// - Returns: RFC 8259 JSON value string, or a JSON object `{"error":"<message>"}` to
     ///   raise a catchable Lua host error (`pcall` / `xpcall` can intercept it).

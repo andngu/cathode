@@ -33,6 +33,11 @@ jobs:
           test -n "${BLOOD_BIN}"
           echo "$(dirname "${BLOOD_BIN}")" >> "$GITHUB_PATH"
 
+      - name: Fetch locked Blood packages
+        run: |
+          blood pkg fetch
+          git diff --exit-code package.lock
+
       - name: Build Linux x86_64 gateway binary
         run: make build
 
@@ -41,7 +46,7 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
 
       - name: Install Android SDK 35
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
