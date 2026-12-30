@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cathode Launcher</string>
+    <string name="wordmark">CATHODE</string>
+    <string name="section_favorites">FAVORITES</string>
+    <string name="section_apps">APPS</string>
+    <string name="action_settings">Settings</string>
+    <string name="hint_controls">OK Open  ·  Hold OK or Menu to Pin</string>
+    <string name="badge_install">Install on Play Store</string>
+    <string name="label_spotify">Spotify</string>
+    <string name="cd_install_suffix">Install</string>
+</resources>

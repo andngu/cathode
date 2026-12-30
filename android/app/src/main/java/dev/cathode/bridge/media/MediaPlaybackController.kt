@@ -6,6 +6,8 @@ import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import dev.cathode.bridge.model.PlaybackStateDto
@@ -15,6 +17,100 @@ class MediaPlaybackController(
     private val elapsedRealtimeClock: () -> Long = { SystemClock.elapsedRealtime() },
 ) {
     private val listenerComponent = ComponentName(context, CathodeMediaListenerService::class.java)
+    private val listenerLock = Any()
+    private val callbackHandler = Handler(Looper.getMainLooper())
+    private var sessionsListener: MediaSessionManager.OnActiveSessionsChangedListener? = null
+    private val registeredCallbacks = ArrayList<Pair<MediaController, MediaController.Callback>>()
+    private var onPlaybackChanged: ((state: String, packageName: String?) -> Unit)? = null
+
+    fun startListening(onChanged: (state: String, packageName: String?) -> Unit) {
+        val manager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager ?: return
+        synchronized(listenerLock) {
+            stopListeningLocked(manager)
+            onPlaybackChanged = onChanged
+            val listener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+                synchronized(listenerLock) {
+                    if (onPlaybackChanged == null) return@OnActiveSessionsChangedListener
+                    replaceCallbacksLocked(controllers.orEmpty())
+                }
+                val best = selectBestController(controllers.orEmpty())
+                onChanged(mapState(best?.playbackState?.state), best?.packageName)
+            }
+            try {
+                manager.addOnActiveSessionsChangedListener(listener, listenerComponent, callbackHandler)
+                sessionsListener = listener
+                val initial = try {
+                    manager.getActiveSessions(listenerComponent)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                replaceCallbacksLocked(initial)
+            } catch (e: SecurityException) {
+                Log.d(TAG, "Notification listener access not granted for media events: ${e.message}")
+                sessionsListener = null
+                onPlaybackChanged = null
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to listen for active media sessions: ${e.message}")
+                sessionsListener = null
+                onPlaybackChanged = null
+            }
+        }
+    }
+
+    fun stopListening() {
+        val manager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+        synchronized(listenerLock) {
+            stopListeningLocked(manager)
+        }
+    }
+
+    private fun stopListeningLocked(manager: MediaSessionManager?) {
+        onPlaybackChanged = null
+        val listener = sessionsListener
+        sessionsListener = null
+        if (listener != null && manager != null) {
+            try {
+                manager.removeOnActiveSessionsChangedListener(listener)
+            } catch (_: Exception) {
+                // Already removed.
+            }
+        }
+        clearCallbacksLocked()
+    }
+
+    private fun clearCallbacksLocked() {
+        for ((controller, cb) in registeredCallbacks) {
+            try {
+                controller.unregisterCallback(cb)
+            } catch (_: Exception) {
+                // Session already destroyed.
+            }
+        }
+        registeredCallbacks.clear()
+    }
+
+    private fun replaceCallbacksLocked(controllers: List<MediaController>) {
+        clearCallbacksLocked()
+        val notify = onPlaybackChanged ?: return
+        for (controller in controllers) {
+            val pkg = controller.packageName
+            val cb = object : MediaController.Callback() {
+                override fun onPlaybackStateChanged(state: PlaybackState?) {
+                    notify(mapState(state?.state), pkg)
+                }
+
+                override fun onMetadataChanged(metadata: MediaMetadata?) {
+                    notify(mapState(controller.playbackState?.state), pkg)
+                }
+            }
+            try {
+                controller.registerCallback(cb, callbackHandler)
+                registeredCallbacks.add(controller to cb)
+            } catch (_: Exception) {
+                // Controller may have died between enumeration and registration.
+            }
+        }
+    }
 
     fun getPlaybackState(): PlaybackStateDto {
         val controllers = activeControllersOrNull() ?: return PlaybackStateDto(available = false)

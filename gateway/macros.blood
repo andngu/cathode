@@ -2,11 +2,31 @@
 ///
 /// Cathode ships zero built-in app macros; agents save and self-heal verified Lua scripts
 /// locally. Names are strictly restricted to `[a-z0-9][a-z0-9_-]{0,63}` to prevent
-/// path traversal.
+/// path traversal. Overwrites keep the previous revision in `<dir>/.history/<name>.prev.lua`
+/// and track run health in `<dir>/.meta/<name>.json`.
 namespace cathode
 
 priv const MAX_MACRO_BYTES: u64 = 65_536u64
 priv const MAX_MACRO_COUNT: u64 = 64u64
+priv const MAX_MACRO_ERROR_LEN: u64 = 200u64
+
+@derive(std.Json, Eq)
+priv struct MacroHealth {
+    runs: u64 = 0u64
+    successes: u64 = 0u64
+    failures: u64 = 0u64
+    consecutive_failures: u64 = 0u64
+    heal_count: u64 = 0u64
+    last_ok_ms: u64 = 0u64
+    last_error: str = ""
+}
+
+priv struct MacroSummary {
+    name: str
+    args_hint: str
+    health: MacroHealth
+    has_backup: bool
+}
 
 priv fn is_valid_macro_name(name: str) -> bool {
     let n = name.len()
@@ -49,6 +69,77 @@ priv fn macro_args_hint(code: str) -> str {
     raw.clone()
 }
 
+priv fn macro_backup_path(dir: str, name: str) -> str {
+    "$dir/.history/$name.prev.lua"
+}
+
+priv fn macro_meta_path(dir: str, name: str) -> str {
+    "$dir/.meta/$name.json"
+}
+
+priv fn truncate_macro_error(msg: str) -> str {
+    let clean = sanitize_label(msg)
+    if clean.len() <= MAX_MACRO_ERROR_LEN { return clean }
+    let cut = clean.floor_char_boundary(MAX_MACRO_ERROR_LEN)
+    clean[0u64..cut].clone()
+}
+
+priv fn macro_health_in(dir: str, name: str) -> MacroHealth needs { std.sys.Fs } {
+    if dir.is_empty() || !is_valid_macro_name(name) { return MacroHealth {} }
+    let text = try { std.sys.Fs.read_text(macro_meta_path(dir, name))? } catch {
+        std.sys.IoError { .. } => return MacroHealth {},
+        std.Malformed { .. } => return MacroHealth {},
+    }
+    std.json.decode<MacroHealth>(text) ?? MacroHealth {}
+}
+
+priv fn macro_save_health_in(dir: str, name: str, health: MacroHealth) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || !is_valid_macro_name(name) { return false }
+    let meta_dir = "$dir/.meta"
+    let _ = try { std.sys.Fs.make_dir_all(meta_dir)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let encoded = std.json.encode(health)
+    let bytes = std.bytes.of_str(encoded)
+    try {
+        std.sys.Fs.write_atomic(macro_meta_path(dir, name), bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn macro_has_backup_in(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || !is_valid_macro_name(name) { return false }
+    try { std.sys.Fs.exists(macro_backup_path(dir, name))? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn macro_load_backup_in(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() || !is_valid_macro_name(name) { return .None }
+    let text = try { std.sys.Fs.read_text(macro_backup_path(dir, name))? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if text.is_empty() || text.len() > MAX_MACRO_BYTES { return .None }
+    .Some(text)
+}
+
+priv fn macro_save_backup_in(dir: str, name: str, code: str) -> bool needs { std.sys.Fs } {
+    let hist_dir = "$dir/.history"
+    let _ = try { std.sys.Fs.make_dir_all(hist_dir)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let bytes = std.bytes.of_str(code)
+    try {
+        std.sys.Fs.write_atomic(macro_backup_path(dir, name), bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 priv fn macro_list_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
     if dir.is_empty() { return [] }
     let entries = try { std.sys.Fs.list(dir)? } catch {
@@ -74,6 +165,59 @@ priv fn macro_list_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
     names
 }
 
+priv fn macro_list_summaries_in(dir: str) -> Vec<MacroSummary> needs { std.sys.Fs } {
+    if dir.is_empty() { return [] }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let stems: Vec<str> = []
+    for entry in entries {
+        let file_name = entry.name.clone()
+        if !file_name.ends_with(".lua") || file_name.len() <= 4u64 { continue }
+        let stem = file_name[0u64..file_name.len() - 4u64].clone()
+        if is_valid_macro_name(stem) {
+            stems.push(stem)
+        }
+    }
+    stems.sort()
+    let out: Vec<MacroSummary> = []
+    for stem in stems {
+        let hint = match macro_load_in(dir, stem) {
+            .Some(code) => macro_args_hint(code),
+            .None => "",
+        }
+        let health = macro_health_in(dir, stem)
+        let has_backup = macro_has_backup_in(dir, stem)
+        out.push(MacroSummary {
+            name: stem.clone(),
+            args_hint: hint,
+            health,
+            has_backup,
+        })
+    }
+    out
+}
+
+priv fn macro_status_lines_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let summaries = macro_list_summaries_in(dir)
+    let lines: Vec<str> = []
+    for s in summaries {
+        let sig = if s.args_hint.is_empty() { s.name.clone() } else { "${s.name}(${s.args_hint})" }
+        let status = if s.health.consecutive_failures > 0u64 {
+            let err_note = if s.health.last_error.is_empty() { "" } else { ", last: ${s.health.last_error}" }
+            " — [degraded: ${s.health.consecutive_failures} consecutive fail(s)$err_note]"
+        } else if s.health.runs > 0u64 {
+            let healed = if s.health.heal_count > 0u64 { ", healed ${s.health.heal_count}x" } else { "" }
+            " — ${s.health.successes}/${s.health.runs} ok$healed"
+        } else {
+            ""
+        }
+        let backup = if s.has_backup { " (backup available)" } else { "" }
+        lines.push("`$sig`$status$backup")
+    }
+    lines
+}
+
 priv fn macro_load_in(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
     if dir.is_empty() || !is_valid_macro_name(name) { return .None }
     let path = "$dir/$name.lua"
@@ -92,11 +236,15 @@ priv fn macro_save_in(dir: str, name: str, code: str) -> bool needs { std.sys.Fs
         std.sys.IoError { .. } => return false,
     }
     let path = "$dir/$name.lua"
-    let already = try { std.sys.Fs.exists(path)? } catch {
-        std.sys.IoError { .. } => false,
-    }
+    let existing = macro_load_in(dir, name)
+    let already = existing is .Some(_)
     if !already && macro_list_in(dir).len() >= MAX_MACRO_COUNT {
         return false
+    }
+    if existing is .Some(prev_code) && prev_code != code {
+        if !macro_save_backup_in(dir, name, prev_code) {
+            return false
+        }
     }
     let bytes = std.bytes.of_str(code)
     try {
@@ -105,6 +253,57 @@ priv fn macro_save_in(dir: str, name: str, code: str) -> bool needs { std.sys.Fs
     } catch {
         std.sys.IoError { .. } => false,
     }
+}
+
+priv fn macro_record_run_in(dir: str, name: str, succeeded: bool, err_msg: str, now_ms: u64) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || !is_valid_macro_name(name) { return false }
+    let h = macro_health_in(dir, name)
+    h.runs += 1u64
+    if succeeded {
+        h.successes += 1u64
+        h.consecutive_failures = 0u64
+        h.last_ok_ms = now_ms
+        h.last_error = ""
+    } else {
+        h.failures += 1u64
+        h.consecutive_failures += 1u64
+        h.last_error = truncate_macro_error(err_msg)
+    }
+    macro_save_health_in(dir, name, h)
+}
+
+priv fn macro_record_heal_in(dir: str, name: str, now_ms: u64) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || !is_valid_macro_name(name) { return false }
+    let h = macro_health_in(dir, name)
+    h.heal_count += 1u64
+    h.consecutive_failures = 0u64
+    h.last_ok_ms = now_ms
+    h.last_error = ""
+    macro_save_health_in(dir, name, h)
+}
+
+priv fn macro_rollback_in(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || !is_valid_macro_name(name) { return false }
+    let .Some(prev_code) = macro_load_backup_in(dir, name) else {
+        return false
+    }
+    let current = macro_load_in(dir, name)
+    let bytes = std.bytes.of_str(prev_code)
+    let restored = try {
+        std.sys.Fs.write_atomic("$dir/$name.lua", bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !restored { return false }
+    if current is .Some(curr_code) && curr_code != prev_code {
+        let _ = macro_save_backup_in(dir, name, curr_code)
+    }
+    let h = macro_health_in(dir, name)
+    h.consecutive_failures = 0u64
+    h.last_error = ""
+    let _ = macro_save_health_in(dir, name, h)
+    true
 }
 
 test "macro name validation blocks traversal and invalid characters" {
@@ -120,4 +319,41 @@ test "macro name validation blocks traversal and invalid characters" {
     assert !is_valid_macro_name("sub/dir")
     assert macro_args_hint("-- args: query, year?\nreturn true") == "query, year?"
     assert macro_args_hint("return true") == ""
+}
+
+test "macro backup, health tracking, heal, and rollback work cleanly" {
+    let dir = "/tmp/cathode-macro-health-test"
+    provide { std.sys.SystemFs } {
+        let _ = remove_test_dir(dir)
+        assert macro_save_in(dir, "demo", "-- args: q\nreturn 1")
+        assert !macro_has_backup_in(dir, "demo")
+        assert !macro_rollback_in(dir, "demo")
+
+        assert macro_record_run_in(dir, "demo", true, "", 1000u64)
+        assert macro_record_run_in(dir, "demo", false, "stream_not_found", 2000u64)
+        let degraded = macro_health_in(dir, "demo")
+        assert degraded.runs == 2u64
+        assert degraded.successes == 1u64
+        assert degraded.failures == 1u64
+        assert degraded.consecutive_failures == 1u64
+        assert degraded.last_error == "stream_not_found"
+
+        let lines = macro_status_lines_in(dir)
+        assert lines.len() == 1u64
+        assert lines[0].contains("degraded")
+
+        assert macro_save_in(dir, "demo", "-- args: q\nreturn 2")
+        assert macro_has_backup_in(dir, "demo")
+        assert macro_record_heal_in(dir, "demo", 3000u64)
+        let healed = macro_health_in(dir, "demo")
+        assert healed.heal_count == 1u64
+        assert healed.consecutive_failures == 0u64
+        assert healed.last_error.is_empty()
+        assert macro_load_in(dir, "demo") == .Some("-- args: q\nreturn 2")
+
+        assert macro_rollback_in(dir, "demo")
+        assert macro_load_in(dir, "demo") == .Some("-- args: q\nreturn 1")
+        assert !macro_rollback_in(dir, "../escape")
+        let _ = remove_test_dir(dir)
+    }
 }

@@ -17,6 +17,8 @@ priv struct EvalPayload {
 
 // How soon a running script notices that its task was cancelled.
 priv const WORKER_READ_SLICE_NS: u64 = 50_000_000
+priv const MAX_TRACE_ENTRIES: u64 = 16u64
+priv const MAX_TRACE_ARGS_LEN: u64 = 64u64
 
 priv fn read_line(limit: u64) -> str needs { std.sys.Stdio } {
     let data = std.bytes.Bytes.new()
@@ -28,6 +30,32 @@ priv fn read_line(limit: u64) -> str needs { std.sys.Stdio } {
         }
     }
     ""
+}
+
+priv fn format_trace_entry(method: str, args_json: str, reply: str) -> str {
+    let short_args = if args_json.len() <= MAX_TRACE_ARGS_LEN {
+        sanitize_label(args_json)
+    } else {
+        let cut = args_json.floor_char_boundary(MAX_TRACE_ARGS_LEN)
+        "${sanitize_label(args_json[0u64..cut].clone())}..."
+    }
+    let err_opt = field(reply, "error").as_str()
+    let status = match err_opt {
+        .Some(e) if !e.is_empty() => "err:${sanitize_label(e)}",
+        _ => if field(reply, "ok").as_bool() == .Some(false) { "ok=false" } else { "ok" },
+    }
+    "$method($short_args) -> $status"
+}
+
+priv fn push_trace(mut trace: Vec<str>, entry: str) {
+    if trace.len() >= MAX_TRACE_ENTRIES {
+        let next: Vec<str> = []
+        for i in 1u64..trace.len() {
+            next.push(trace[i].clone())
+        }
+        trace = next
+    }
+    trace.push(entry.clone())
 }
 
 priv layer TvHost: cathode.sandbox.TvCallback needs { std.sys.Stdio } {
@@ -43,6 +71,7 @@ priv fn supervise_eval(
     code: str,
     args_json: str,
     mut nav: Navigation,
+    mut trace: Vec<str>,
 ) -> str
     needs { std.sys.Process, std.sys.Clock, RemoteClient, InspectionClient, SubtitleLookup, TvMemory }
     fails { std.sys.IoError } {
@@ -67,6 +96,7 @@ priv fn supervise_eval(
         if line.starts_with("=") { return line[1..line.len()].clone() }
         let call = std.json.decode<Invocation>(line) ?? return failure("worker_failed")
         let reply = dispatch(mut nav, call.method, call.args)
+        push_trace(mut trace, format_trace_entry(call.method, call.args, reply))
         proc.write_all("$reply\n")?
     }
 }
@@ -76,6 +106,7 @@ priv fn run_eval(
     args_json: str,
     timeout_ms: u64,
     include_diff: bool,
+    capture_full_context: bool,
     last_nodes: std.sync.Shared<std.sync.Mutex<Vec<Node>>>,
 ) -> str
     needs { std.sys.Process, std.sys.Clock, RemoteClient, InspectionClient, SubtitleLookup, TvMemory } {
@@ -85,12 +116,13 @@ priv fn run_eval(
     let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
     let prev_before = std.sync.Shared.with_mutex(last_nodes) { saved => saved.clone() }
     let nav = Navigation { deadline, prev_nodes: prev_before.clone() }
+    let trace: Vec<str> = []
     let cmd = std.sys.command("/proc/self/exe")
     cmd.env = .Some([])
     std.sys.arg(mut cmd, "--eval-worker")
     std.sys.timeout(mut cmd, timeout_ms * 1_000_000)
     let proc = std.sys.spawn_stdin(cmd) ?? return failure("worker_unavailable")
-    let reply = supervise_eval(mut proc, code, args_json, mut nav) catch {
+    let reply = supervise_eval(mut proc, code, args_json, mut nav, mut trace) catch {
         err => {
             proc.abort()
             return failure(if err.kind is .TimedOut { "timeout" } else { "worker_failed" })
@@ -115,8 +147,28 @@ priv fn run_eval(
         } else {
             ""
         }
+        let trace_field = if !trace.is_empty() {
+            ",\"trace\":${std.json.encode(trace)}"
+        } else {
+            ""
+        }
+        let active_app_field = ""
+        if capture_full_context {
+            let st = RemoteClient.get_state(500u64)
+            if field(st, "error").is_null() {
+                if field(st, "active_app").as_str() is .Some(app) && !app.is_empty() {
+                    active_app_field = ",\"active_app\":${std.json.encode(app)}"
+                }
+            }
+        }
         let screen_field = ""
-        if err_str == "timeout" || err_str == "stale_ref" {
+        if capture_full_context
+            || err_str == "timeout"
+            || err_str == "stale_ref"
+            || err_str == "focus_unconfirmed"
+            || err_str == "focus_ambiguous"
+            || err_str == "target_not_found"
+        {
             if nav.focus_only || nav.nodes.is_empty() {
                 let _ = read_nodes(mut nav, 500u64, false)
             }
@@ -124,7 +176,17 @@ priv fn run_eval(
                 screen_field = ",\"screen\":${std.json.encode(format_compact(nav.nodes))}"
             }
         }
-        return "{\"error\":${std.json.encode(err_str)},\"elapsed_ms\":${out.elapsed_ms}$logs_field$screen_field}"
+        let playback_field = ""
+        if capture_full_context || err_str == "playback_unconfirmed" {
+            let pb = InspectionClient.playback(500u64)
+            if field(pb, "error").is_null() {
+                if (try std.json.Doc.parse_with(pb, gateway_strict_json_options())) is .Ok(d) && d.root().is_object() {
+                    playback_field = ",\"playback\":$pb"
+                }
+            }
+        }
+        TvMemory.nav_flush()
+        return "{\"error\":${std.json.encode(err_str)},\"elapsed_ms\":${out.elapsed_ms}$logs_field$active_app_field$trace_field$screen_field$playback_field}"
     }
     let result = value.get("result") ?? return failure("worker_failed")
     let logs = value.get("logs") ?? return failure("worker_failed")
@@ -141,5 +203,6 @@ priv fn run_eval(
         let latest = nav.nodes.clone()
         std.sync.Shared.with_mutex(last_nodes) { mut saved => saved = latest.clone() }
     }
+    TvMemory.nav_flush()
     "{\"result\":${result.encode()},\"logs\":${logs.encode()},\"elapsed_ms\":${out.elapsed_ms}$diff_field}"
 }

@@ -143,4 +143,34 @@ class NodeRegistryTest {
         assertTrue(disabled.released)
         assertFalse(registry.performAction(snapshot[0].id, NodeAction.FOCUS))
     }
+
+    @Test
+    fun focusAndClickReturnsAtomicOutcomeAndHandlesEdgeCases() {
+        val registry = NodeRegistry()
+        val happy = FakeNodeHandle(isFocused = false, isFocusable = true, focusResult = true, clickResult = true)
+        val clickRejected = FakeNodeHandle(isFocused = false, isFocusable = true, focusResult = true, clickResult = false)
+        val detached = FakeNodeHandle(refreshResult = false)
+        val disabled = FakeNodeHandle(isEnabled = false)
+
+        val snapshot = registry.replaceSnapshot(
+            listOf(pending(happy), pending(clickRejected), pending(detached), pending(disabled)),
+        )
+
+        val okOutcome = registry.performActionDetailed(snapshot[0].id, NodeAction.FOCUS_AND_CLICK)
+        assertEquals(ActionOutcome(ok = true, focused = true), okOutcome)
+        assertEquals(1, happy.focusCalls)
+        assertEquals(1, happy.clickCalls)
+
+        val rejectedOutcome = registry.performActionDetailed(snapshot[1].id, NodeAction.FOCUS_AND_CLICK)
+        assertEquals(ActionOutcome(ok = false, focused = true), rejectedOutcome)
+        assertEquals(1, clickRejected.focusCalls)
+        assertEquals(1, clickRejected.clickCalls)
+
+        assertEquals(ActionOutcome(ok = false, focused = null), registry.performActionDetailed(snapshot[2].id, NodeAction.FOCUS_AND_CLICK))
+        assertTrue(detached.released)
+
+        assertEquals(ActionOutcome(ok = false, focused = false), registry.performActionDetailed(snapshot[3].id, NodeAction.FOCUS_AND_CLICK))
+        assertEquals(0, disabled.focusCalls)
+        assertEquals(0, disabled.clickCalls)
+    }
 }

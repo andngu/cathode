@@ -18,6 +18,7 @@ priv struct CliEndpoint {
 @derive(Eq)
 priv struct CliStateArgs {
     device: str = "",
+    include_screen: bool = false,
 }
 
 @derive(Eq)
@@ -57,7 +58,7 @@ priv fn cli_help_text() -> str {
     b.push_str("  (no args)                 Start the Cathode MCP HTTP daemon\n")
     b.push_str("  pair [--device <name>]    Pair with an Android TV over TLS\n")
     b.push_str("  doctor [--device <name>]  Check Remote, power, Bridge, focus and media without sending keys\n")
-    b.push_str("  state [--device <name>]   Read cached TV state as compact JSON\n")
+    b.push_str("  state [--device <name>] [--screen]  Read cached TV state (add playback/focus/screen)\n")
     b.push_str("  eval [options] [<code>]   Run a Lua script or saved macro (reads stdin if omitted)\n")
     b.push_str("      --device <name>       Target TV device name\n")
     b.push_str("      --macro <name>        Replay a saved local Lua macro\n")
@@ -69,6 +70,13 @@ priv fn cli_help_text() -> str {
     b.push_str("      --device <name>       Target TV device name\n")
     b.push_str("      --max-width <n>       Maximum width in pixels (1..4096, default 1280)\n")
     b.push_str("      -o <file>             Write decoded image bytes to file\n")
+    b.push_str("  macro <subcommand>        Manage saved local macros\n")
+    b.push_str("      list                  List macros with health and backup status\n")
+    b.push_str("      show <name>           Print a saved macro source\n")
+    b.push_str("      rollback <name>       Restore the previous revision of a macro\n")
+    b.push_str("  graph <subcommand>        Inspect or clear the learned navigation graph\n")
+    b.push_str("      show [app]            Show learned screens and verified transitions\n")
+    b.push_str("      clear [app]           Clear learned graph (all apps or one package)\n")
     b.push_str("  help, --help, -h          Show this help message\n")
     b.push_str("\nTry without a TV from a checkout: uv run tests/demo.py doctor\n")
     b.into_str_lossy()
@@ -227,6 +235,9 @@ priv fn cli_parse_state_args(args: Vec<str>) -> Result<CliStateArgs, str> {
             }
             out.device = args[i + 1u64].clone()
             i += 2u64
+        } else if args[i] == "--screen" && args[0] == "state" {
+            out.include_screen = true
+            i += 1u64
         } else {
             return .Err("unknown option for ${args[0]}: ${args[i]}")
         }
@@ -333,10 +344,20 @@ priv fn cli_build_mcp_call_body(tool_name: str, arguments_json: str) -> str {
 }
 
 priv fn cli_build_state_arguments(parsed: CliStateArgs) -> str {
-    if parsed.device.is_empty() {
-        return "{}"
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_byte('{')
+    let first: bool = true
+    if !parsed.device.is_empty() {
+        buf.push_str("\"device\":")
+        std.json.push_str(mut buf, parsed.device)
+        first = false
     }
-    "{\"device\":${std.json.encode(parsed.device)}}"
+    if parsed.include_screen {
+        if !first { buf.push_byte(',') }
+        buf.push_str("\"include_screen\":true")
+    }
+    buf.push_byte('}')
+    buf.into_str_lossy()
 }
 
 priv fn cli_build_eval_arguments(parsed: CliEvalArgs) -> str {
@@ -733,6 +754,99 @@ priv fn cli_run_screenshot(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs
     0u8
 }
 
+priv fn cli_run_macro(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("cathode macro: usage: cathode macro <list|show|rollback> [name]")
+        return 2u8
+    }
+    let dir = resolve_macro_dir()
+    if dir.is_empty() {
+        std.sys.Stdio.eprintln("cathode macro: could not determine macro directory")
+        return 1u8
+    }
+    let sub = args[1u64].clone()
+    if sub == "list" {
+        if args.len() != 2u64 {
+            std.sys.Stdio.eprintln("cathode macro list: unexpected arguments")
+            return 2u8
+        }
+        let lines = macro_status_lines_in(dir)
+        if lines.is_empty() {
+            std.sys.Stdio.write_out("(no saved macros)\n")?
+        } else {
+            for line in lines {
+                std.sys.Stdio.write_out("$line\n")?
+            }
+        }
+        return 0u8
+    }
+    if sub == "show" || sub == "rollback" {
+        if args.len() != 3u64 {
+            std.sys.Stdio.eprintln("cathode macro $sub: requires <name>")
+            return 2u8
+        }
+        let name = args[2u64].clone()
+        if !is_valid_macro_name(name) {
+            std.sys.Stdio.eprintln("cathode macro $sub: invalid macro name \"$name\"")
+            return 2u8
+        }
+        if sub == "show" {
+            let .Some(src) = macro_load_in(dir, name) else {
+                std.sys.Stdio.eprintln("cathode macro show: macro \"$name\" not found")
+                return 1u8
+            }
+            std.sys.Stdio.write_out(src)?
+            if !src.ends_with("\n") {
+                std.sys.Stdio.write_out("\n")?
+            }
+            return 0u8
+        }
+        if !macro_rollback_in(dir, name) {
+            std.sys.Stdio.eprintln("cathode macro rollback: no backup available for \"$name\"")
+            return 1u8
+        }
+        std.sys.Stdio.write_out("rolled back $name\n")?
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("cathode macro: unknown subcommand \"$sub\"")
+    2u8
+}
+
+priv fn cli_run_graph(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("cathode graph: usage: cathode graph <show|clear> [app]")
+        return 2u8
+    }
+    let path = resolve_navgraph_path()
+    if path.is_empty() {
+        std.sys.Stdio.eprintln("cathode graph: navigation graph is disabled")
+        return 1u8
+    }
+    let sub = args[1u64].clone()
+    let app = if args.len() >= 3u64 { args[2u64].clone() } else { "*" }
+    if args.len() > 3u64 {
+        std.sys.Stdio.eprintln("cathode graph $sub: unexpected arguments")
+        return 2u8
+    }
+    let store = load_navgraph_store(path)
+    if sub == "show" {
+        let text = navgraph_format_text(store.data, app)
+        std.sys.Stdio.write_out(text)?
+        if !text.ends_with("\n") {
+            std.sys.Stdio.write_out("\n")?
+        }
+        return 0u8
+    }
+    if sub == "clear" {
+        let _ = clear_navgraph_in(mut store, app)
+        let scope = if app == "*" { "all apps" } else { app }
+        std.sys.Stdio.write_out("cleared navigation graph for $scope\n")?
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("cathode graph: unknown subcommand \"$sub\"")
+    2u8
+}
+
 test "cli: env file parser handles comments, export, and quotes" {
     let raw = "# Cathode config\nexport CATHODE_TOKEN=\"tok_123\"\nCATHODE_BIND='127.0.0.1'\nCATHODE_PORT=9000\n\nINVALID_LINE\n"
     let pairs = cli_parse_env_file(raw)
@@ -745,7 +859,12 @@ test "cli: env file parser handles comments, export, and quotes" {
 test "cli: argument parsers validate state, eval, screenshot, and pair flags" {
     let st = cli_parse_state_args(["state", "--device", "living_room"]).ok().get()?
     assert st.device == "living_room"
+    assert !st.include_screen
     assert cli_build_state_arguments(st) == r#"{"device":"living_room"}"#
+    let st_scr = cli_parse_state_args(["state", "--device", "living_room", "--screen"]).ok().get()?
+    assert st_scr.include_screen
+    assert cli_build_state_arguments(st_scr) == r#"{"device":"living_room","include_screen":true}"#
+    assert cli_parse_state_args(["doctor", "--screen"]) is .Err(_)
     assert cli_parse_state_args(["state", "--device"]) is .Err(_)
     assert cli_parse_state_args(["state", "--bogus"]) is .Err(_)
 

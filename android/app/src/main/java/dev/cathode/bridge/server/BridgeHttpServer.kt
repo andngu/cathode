@@ -1,5 +1,6 @@
 package dev.cathode.bridge.server
 
+import dev.cathode.bridge.accessibility.IntentLauncher
 import dev.cathode.bridge.accessibility.ScreenshotCapturer
 import dev.cathode.bridge.accessibility.ScreenshotOutcome
 import dev.cathode.bridge.config.BindAddressResult
@@ -8,7 +9,10 @@ import dev.cathode.bridge.config.TokenGenerator
 import dev.cathode.bridge.model.AccessibilityBridgeEvent
 import dev.cathode.bridge.model.ActionRequestDto
 import dev.cathode.bridge.model.ActionResponseDto
+import dev.cathode.bridge.model.AppInfoDto
 import dev.cathode.bridge.model.ErrorResponseDto
+import dev.cathode.bridge.model.IntentRequestDto
+import dev.cathode.bridge.model.IntentResponseDto
 import dev.cathode.bridge.model.LaunchRequestDto
 import dev.cathode.bridge.model.NodeAction
 import dev.cathode.bridge.model.PlaybackStateDto
@@ -53,7 +57,12 @@ import java.util.concurrent.atomic.AtomicInteger
 interface BridgeBackend {
     suspend fun getTree(focusOnly: Boolean, afterKey: Boolean): List<TreeNodeDto>
     suspend fun performAction(id: String, action: NodeAction, value: Float? = null): Boolean
+    suspend fun performActionDetailed(id: String, action: NodeAction, value: Float? = null): ActionResponseDto =
+        ActionResponseDto(ok = performAction(id, action, value))
     suspend fun launchApp(target: String): Boolean
+    suspend fun getApps(includeAll: Boolean): List<AppInfoDto> = emptyList()
+    suspend fun launchIntent(request: IntentRequestDto): IntentResponseDto =
+        IntentResponseDto(ok = false, error = "action_unsupported")
     suspend fun captureScreenshot(maxWidth: Int?): ScreenshotOutcome
     suspend fun getPlayback(): PlaybackStateDto
     suspend fun seekTo(positionMs: Long): Boolean
@@ -73,6 +82,7 @@ fun Application.configureBridgeModule(
     tokenProvider: () -> String?,
     maxWsClients: Int = BridgeHttpServer.MAX_WS_CLIENTS,
     onWsClientCountChanged: (Int) -> Unit = {},
+    bridgePackageName: String = BridgeHttpServer.DEFAULT_BRIDGE_PACKAGE,
 ) {
     val activeWsClients = AtomicInteger(0)
 
@@ -140,8 +150,8 @@ fun Application.configureBridgeModule(
                 return@post
             }
 
-            val ok = backend.performAction(nodeId, action, request.value)
-            call.respond(HttpStatusCode.OK, ActionResponseDto(ok = ok))
+            val outcome = backend.performActionDetailed(nodeId, action, request.value)
+            call.respond(HttpStatusCode.OK, outcome)
         }
 
         post("/launch") {
@@ -172,6 +182,41 @@ fun Application.configureBridgeModule(
 
             val ok = backend.launchApp(target)
             call.respond(HttpStatusCode.OK, ActionResponseDto(ok = ok))
+        }
+
+        get("/apps") {
+            val includeAll = call.request.queryParameters["all"] == "true"
+            call.respond(HttpStatusCode.OK, backend.getApps(includeAll))
+        }
+
+        post("/intent") {
+            val rawBody = try {
+                call.receiveText()
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, IntentResponseDto(ok = false, error = "invalid_request"))
+                return@post
+            }
+
+            if (rawBody.length > BridgeHttpServer.MAX_ACTION_BODY_BYTES) {
+                call.respond(HttpStatusCode.PayloadTooLarge, IntentResponseDto(ok = false, error = "payload_too_large"))
+                return@post
+            }
+
+            val request = try {
+                BridgeJson.instance.decodeFromString<IntentRequestDto>(rawBody)
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, IntentResponseDto(ok = false, error = "invalid_request"))
+                return@post
+            }
+
+            val validation = IntentLauncher.validateRequest(request, bridgePackageName)
+            if (validation is IntentLauncher.ValidationResult.Invalid) {
+                call.respond(HttpStatusCode.BadRequest, IntentResponseDto(ok = false, error = validation.error))
+                return@post
+            }
+
+            val outcome = backend.launchIntent(request)
+            call.respond(HttpStatusCode.OK, outcome)
         }
 
         get("/playback") {
@@ -306,6 +351,7 @@ class BridgeHttpServer(
     private val backend: BridgeBackend,
     private val tokenProvider: () -> String?,
     private val onWsClientCountChanged: (Int) -> Unit = {},
+    private val bridgePackageName: String = DEFAULT_BRIDGE_PACKAGE,
 ) {
     @Volatile
     private var engine: ApplicationEngine? = null
@@ -341,6 +387,7 @@ class BridgeHttpServer(
                 backend = backend,
                 tokenProvider = tokenProvider,
                 onWsClientCountChanged = onWsClientCountChanged,
+                bridgePackageName = bridgePackageName,
             )
         }
         server.start(wait = false)
@@ -363,6 +410,7 @@ class BridgeHttpServer(
     fun isRunning(): Boolean = engine != null
 
     companion object {
+        const val DEFAULT_BRIDGE_PACKAGE = "dev.cathode.bridge"
         const val MAX_WS_CLIENTS = 8
         const val WS_PER_CLIENT_BUFFER = 32
         const val MAX_ACTION_BODY_BYTES = 4 * 1024

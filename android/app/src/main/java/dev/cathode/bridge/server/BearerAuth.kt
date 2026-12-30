@@ -15,6 +15,13 @@ object BearerAuth {
 
     private const val BEARER_PREFIX = "bearer "
 
+    private class CachedExpected(val token: String, val digest: ByteArray)
+
+    @Volatile
+    private var cachedExpected: CachedExpected? = null
+
+    private val sha256Local = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+
     /**
      * Extracts the token from an HTTP Authorization header using the Bearer scheme.
      * Returns null for missing headers, other schemes, or tokens with surrounding whitespace.
@@ -37,17 +44,26 @@ object BearerAuth {
      * Fails closed whenever the expected token is missing or invalid.
      */
     fun isAuthorized(authorizationHeader: String?, expectedToken: String?): Boolean {
-        if (expectedToken == null || TokenGenerator.validate(expectedToken) != null) {
-            return false
+        if (expectedToken == null) return false
+        val cached = cachedExpected
+        val expectedDigest = if (cached != null && cached.token == expectedToken) {
+            cached.digest
+        } else {
+            if (TokenGenerator.validate(expectedToken) != null) return false
+            val computed = sha256(expectedToken)
+            cachedExpected = CachedExpected(expectedToken, computed)
+            computed
         }
         val provided = extractBearerToken(authorizationHeader) ?: return false
-        val expectedDigest = sha256(expectedToken)
         val providedDigest = sha256(provided)
         return MessageDigest.isEqual(expectedDigest, providedDigest)
     }
 
-    private fun sha256(value: String): ByteArray =
-        MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+    private fun sha256(value: String): ByteArray {
+        val md = sha256Local.get() ?: MessageDigest.getInstance("SHA-256")
+        md.reset()
+        return md.digest(value.toByteArray(Charsets.UTF_8))
+    }
 }
 
 /**

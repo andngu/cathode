@@ -969,9 +969,14 @@ priv layer SubtitleMockInspection(playback_json: str): InspectionClient {
     fn perform_action(_id: str, _action: str, _ms: u64) -> str { failure("action_unsupported") }
     fn set_progress(_id: str, _value: f64, _ms: u64) -> str { failure("action_unsupported") }
     fn launch_app(_target: str, _ms: u64) -> str { failure("action_unsupported") }
+    fn get_apps(_include_all: bool, _ms: u64) -> str { failure("action_unsupported") }
+    fn launch_intent(_payload: str, _ms: u64) -> str { failure("action_unsupported") }
     fn playback(_ms: u64) -> str { playback_json.clone() }
     fn seek(_position_ms: u64, _ms: u64) -> str { failure("action_unsupported") }
     fn screenshot(_width: u64, _ms: u64) -> str { failure("action_unsupported") }
+    fn events_online() -> bool { false }
+    fn event_seq(_kind: u8) -> u64 { 0u64 }
+    fn wait_event_since(_kind: u8, _since: u64, _ms: u64) -> bool { false }
     fn subscribe_events(_ms: u64) -> bool { false }
     fn wait_for_change(_ms: u64, _settle_ms: u64) -> bool { false }
 }

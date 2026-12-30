@@ -2406,12 +2406,14 @@ async def test_native_bridge_and_control_in_one_eval(tmp_path: Path, push: bool,
                 return web.json_response([])
             return web.json_response([dict(
                 id="g1-n0", label="Severance", role="Button", bounds=[1, 2, 10, 30],
-                visible=True, focused=confirmed and "focus" in calls, focusable=True, clickable=True,
+                visible=True, focused=confirmed and ("focus" in calls or "focus_and_click" in calls), focusable=True, clickable=True,
             )])
         if request.path == "/action":
             body = await request.json()
             assert body["id"] == "g1-n0"
             calls[-1] = body["action"]
+            if body["action"] == "focus_and_click":
+                return web.json_response({"ok": False, "focused": True})
             return web.json_response({"ok": body["action"] == "focus"})
         if request.path == "/screenshot":
             assert request.query["max_width"] == "720"
@@ -2446,11 +2448,14 @@ async def test_native_bridge_and_control_in_one_eval(tmp_path: Path, push: bool,
                                        for m in ms), timeout=2
                     )
                 else:
-                    assert out["isError"] and out["content"][0]["text"] == "focus_unconfirmed"
+                    err_text = out["content"][0]["text"]
+                    assert out["isError"] and err_text.startswith("focus_unconfirmed\n")
+                    assert "\ntrace: " in err_text and "\nscreen:\n" in err_text
+                    assert "Severance" in err_text
                     assert not _pressed(session, RemoteKeyCode.KEYCODE_DPAD_CENTER)
                 shot = await asyncio.to_thread(gw.tool, "tv_screenshot", max_width=720)
                 assert shot["content"][0]["data"] == "/9j/2Q=="
-                assert calls == ["/tree", "/tree", "focus", "click", "/tree", "/screenshot"]
+                assert calls == ["/tree", "/tree", "focus_and_click", "/tree", "/screenshot"]
             assert gw.proc.returncode == 0
 
 

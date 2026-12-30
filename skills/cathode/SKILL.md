@@ -12,8 +12,8 @@ If the `tv_state`, `tv_eval` and `tv_screenshot` MCP tools are available, use th
 All CLI commands accept `--device <name>` to target a specific TV from `~/.config/cathode/devices.json` (omitting it uses the default device or `CATHODE_*` env vars).
 
 ```sh
-# 1. Inspect cached TV state + discover saved local macros and their arg hints
-cathode state [--device <name>]
+# 1. Inspect cached TV state + saved macros (add --screen when awake for playback/focus/screen in one call)
+cathode state [--device <name>] [--screen]
 
 # 2. Run a sandboxed Lua script (returns JSON: result, logs, elapsed_ms)
 cathode eval [--device <name>] 'return tv.playback()'
@@ -27,18 +27,35 @@ cathode eval [--device <name>] --diff 'tv.keys({"RIGHT"})'
 # 5. Save a verified flow as a reusable local macro (~/.config/cathode/macros/<name>.lua)
 cathode eval [--device <name>] --save-as <name> --args '{"query":"Severance"}' '<lua>'
 
-# 6. Capture a screenshot (protected DRM video surfaces may appear black)
+# 6. Inspect or roll back saved macros (previous versions are kept in .history/)
+cathode macro list
+cathode macro show <name>
+cathode macro rollback <name>
+
+# 7. Inspect or clear the learned app navigation graph
+cathode graph show [app]
+cathode graph clear [app]
+
+# 8. Capture a screenshot (protected DRM video surfaces may appear black)
 cathode screenshot [--device <name>] [--max-width 1280] [-o /tmp/tv.jpg]
 ```
 
 ## Fast navigation
 
-When the next tile is known, use one eval such as `tv.keys({"RIGHT"})` followed immediately by `return tv.wait_for_focus("Stremio").label`. The focus check waits for an exact match and returns a fresh node. It expires earlier refs. Skip extra sleeps, change waits and full snapshots between those two calls. If focus is uncertain, inspect the screen before sending more input.
+When the next tile is known, use one eval such as `tv.keys({"RIGHT"})` followed immediately by `return tv.wait_for_focus("Stremio").label`. `tv.wait_for_focus(label, role_or_timeout?, timeout_ms?)` waits for an exact match and returns a fresh node. It expires earlier refs. Skip extra sleeps, change waits and full snapshots between those two calls. If focus is uncertain, inspect the screen before sending more input.
+
+## Direct deep links
+
+Use `tv.apps({all?=false})` to list installed apps and supported URI schemes (`nuvio`, `stremio`, `https`, `market`, `spotify`). Use `tv.deep_link(uri, {package?, action?, extras?, dry_run?, wait?, timeout_ms?, allow_power_toggle?})` to launch screens directly without walking menus. Use `dry_run = true` to inspect candidate packages safely.
+
+## Learned app navigation graph
+
+Cathode passively records verified screen transitions as you navigate. Use `tv.go_to(target, {app?, max_hops?, timeout_ms?, allow_power_toggle?})` to follow the shortest learned path with drift detection and 1-shot replanning, `tv.tag_screen(tag)` to alias the current screen, `tv.nav_map(app?)` to inspect learned screens and edges, and `cathode graph show|clear [app]` from the CLI.
 
 ## Verify the outcome
 
-Run `return tv.doctor()` in tv_eval or `cathode doctor` from the CLI. It reads power, Bridge access, focus and media status and refreshes refs. Connected means paired and linked, even while asleep. Cached app and power have no freshness timestamp. On `wake_unconfirmed` stop and check the TV. Never toggle POWER on ambiguous evidence.
-Check a fresh focused textbox before typing. If `focus_unconfirmed` follows a click, inspect again before selecting. A successful seek only confirms dispatch. Verify with `tv.wait_for_playback({title=p.title,packageName=p.packageName,playing=true,positionMs=target})` using the expected fields. Position tolerance is two seconds. Idle differs from unavailable media access.
+Run `return tv.doctor()` in tv_eval or `cathode doctor` from the CLI. It reads power, Bridge access, focus and media status and refreshes refs. Connected means paired and linked, even while asleep. Cached app and power have no freshness timestamp. On `wake_unconfirmed` stop and check the TV. Never toggle POWER implicitly; `tv.wake({allow_power_toggle=true})` is opt-in and only toggles POWER when Bridge confirms no active UI.
+Check a fresh focused textbox (`tv.wait_for_focus("Search","textbox",3000)`) before typing, and use `tv.wait_for_text(q, {exclude_role="textbox", clickable=true, timeout_ms=4000})` after submitting search so the input box itself never matches. If `focus_unconfirmed` follows a click, inspect again before selecting. A successful seek only confirms dispatch. Verify with `tv.wait_for_playback({title=p.title,packageName=p.packageName,playing=true,positionMs=target}, 15000)` using the expected fields. Position tolerance is two seconds. Idle differs from unavailable media access.
 
 ## Golden Workflow
 
@@ -130,21 +147,26 @@ cathode eval --device bedroom --timeout 20000 --args "$SESSION" '
 | `tv.doctor()` | Inspect readiness and focus without input. Refreshes refs. |
 | `tv.state()` | Cached power, app, volume, mute, connection state |
 | `tv.wake()` | Wake TV if sleeping and wait until awake |
+| `tv.open(pkg, ms?)` | Wake, skip launch if already in `pkg`, otherwise launch and wait for app |
 | `tv.launch(target)` | Requires connected Remote and confirmed wake. Verify foreground with `tv.wait_for_app`. |
+| `tv.focus_info()` | Fast single-node focused check via `GET /tree?focus=true` (returns node or `nil`) |
+| `tv.move_to(dir, label, opts?)` | Step `RIGHT`/`LEFT`/`UP`/`DOWN` via event-driven focus reads until `label` matches (`max_steps=12`, `exact=false`, `role?`, `click=false`) |
 | `tv.wait_for_focus(label, role?)` | Wait for a single focused exact match and return its fresh node |
 | `tv.keys(list, delay_ms?)` | Send up to 500 Android keycodes (default 40 ms delay) |
 | `tv.text(str, submit?)` | Send IME text and optionally press Enter |
 | `tv.playback()` | Active media session (`available`, `state`, `playing`, `positionMs`, `durationMs`, `title`, `packageName`) |
 | `tv.seek(ms)` | Request an absolute position in milliseconds |
-| `tv.wait_for_playback(expected)` | Match exact `state` (use `paused` for pause), title, packageName, playing or positionMs (±2 seconds) |
+| `tv.wait_for_playback(expected)` | Event-driven match for exact `state`, `title`, `packageName`, `playing`, or `positionMs` (±2s) |
 | `tv.find_quote(query, opts?)` | Search subtitles and return `{title, matches}`. Each match has `start_ms`, `end_ms`, `text` and `score` |
 | `tv.history(opts?)` | What was watched on this TV, newest first (`title`, `package`, `started_at`, `ended_at`, `position_ms`, `duration_ms`, `watched_ms`). Options: `title`, `from` and `to` (local dates), `limit` |
 | `tv.set_timer(name, opts)` | Turn this TV off after `{minutes=n}`, or on a `{cron="0 23 * * *"}` schedule in local time. The same name replaces a timer |
 | `tv.skip_timer(name)` / `tv.cancel_timer(name)` | Leave out the next run of a schedule, or remove a timer |
 | `tv.timers()` | This TV's timers (`name`, `next_at`, and `cron` when it repeats) |
-| `tv.snapshot({compact=true})` | Compact line-per-node summary of visible UI tree |
+| `tv.snapshot({compact=true})` | Compact line-per-node summary of visible UI tree (includes roles for interactive inputs) |
+| `tv.find(query, opts?)` | Filter nodes by text/role/flags (`exact`, `role`, `clickable`, `focusable`, `focused`, `nodes`) |
 | `tv.diff()` | Compact diff since previous snapshot |
-| `tv.focus(ref)` / `tv.click(ref)` | Focus or click a node from the latest snapshot |
+| `tv.focus(ref)` / `tv.click(ref)` | Focus or click a node from the latest snapshot (`click` uses atomic `focus_and_click` with legacy fallback) |
+| `tv.click_text(label, opts?)` | Wait for a matching visible node (`exact=false`, `role?`, `timeout_ms=2000`) and click it |
 | `tv.set_progress(ref, val)` | Set a slider/seekbar value directly |
 | `tv.wait_for_app(pkg, ms?)` | Wait until active app matches `pkg` |
 | `tv.wait_for_text(sub, ms?)` | Wait until a label contains literal `sub` |

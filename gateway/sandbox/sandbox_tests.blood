@@ -332,6 +332,10 @@ test "dangerous stdlibs and internal bootstrap globals are absent" {
             "__cathode_tv_text", "__cathode_tv_sleep", "__cathode_tv_snapshot",
             "__cathode_tv_click", "__cathode_tv_focus", "__cathode_tv_wait_for_app",
             "__cathode_tv_wait_for_text", "__cathode_tv_wait_for_focus",
+            "__cathode_tv_wait_for_playback", "__cathode_tv_focus_info",
+            "__cathode_tv_click_text", "__cathode_tv_move_to",
+            "__cathode_tv_apps", "__cathode_tv_deep_link",
+            "__cathode_tv_go_to", "__cathode_tv_nav_map", "__cathode_tv_tag_screen",
         }
         for _, name in ipairs(forbidden) do
             if _G[name] ~= nil then
@@ -580,4 +584,20 @@ test "xpcall cannot catch step limit errors" {
         )
     }
     assert res is .Err(e) && e.kind == .Limit
+}
+
+test "tv.find ranks exact and interactive matches first" {
+    let st = Shared.new_mutex(MockState.new())
+    defer Shared.release_mutex(move st)
+    let script = """
+        local hits = tv.find("severance", { nodes = {
+            { ref = "@e1", label = "Severance Trailer", role = "text", clickable = false, focusable = false, focused = false },
+            { ref = "@e2", label = "Severance", role = "button", clickable = true, focusable = true, focused = false },
+        }})
+        return { count = #hits, first = hits[1].ref }
+    """
+    let res = provide { MockTv(st) } {
+        eval_with_key(script, fixed_test_key())?
+    }
+    assert res.result_json == "{\"count\":2,\"first\":\"@e2\"}"
 }

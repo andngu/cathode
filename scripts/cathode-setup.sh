@@ -163,6 +163,11 @@ info "Enabling CathodeMediaListenerService"
 append_secure_setting enabled_notification_listeners "$MEDIA_LISTENER"
 "$ADB" -s "$ADB_SERIAL" shell cmd notification allow_listener "$MEDIA_LISTENER" >/dev/null 2>&1 || true
 
+# 5b. Keep Cathode Bridge exempt from idle Doze throttling
+info "Whitelisting Cathode Bridge from Doze"
+"$ADB" -s "$ADB_SERIAL" shell dumpsys deviceidle whitelist +dev.cathode.bridge >/dev/null 2>&1 || true
+"$ADB" -s "$ADB_SERIAL" shell appops set dev.cathode.bridge RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
+
 # 6. Prepare ~/.config/cathode/certs (0700) and ~/.config/cathode/env (0600)
 CONFIG_DIR="${HOME}/.config/cathode"
 CERT_DIR="${CONFIG_DIR}/certs"

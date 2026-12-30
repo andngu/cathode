@@ -41,9 +41,14 @@ priv layer InspectionHttp: InspectionClient needs { http.Client } {
     }
     fn set_progress(_id: str, _value: f64, _ms: u64) -> str { failure("action_unsupported") }
     fn launch_app(_target: str, _ms: u64) -> str { failure("action_unsupported") }
+    fn get_apps(_include_all: bool, _ms: u64) -> str { failure("action_unsupported") }
+    fn launch_intent(_payload: str, _ms: u64) -> str { failure("action_unsupported") }
     fn playback(_ms: u64) -> str { failure("action_unsupported") }
     fn seek(_position_ms: u64, _ms: u64) -> str { failure("action_unsupported") }
     fn screenshot(width: u64, _ms: u64) -> str { test_exchange("/screenshot?max_width=$width", "", 5000, "inspection_unavailable") }
+    fn events_online() -> bool { false }
+    fn event_seq(_kind: u8) -> u64 { 0u64 }
+    fn wait_event_since(_kind: u8, _since: u64, _ms: u64) -> bool { false }
     fn subscribe_events(ms: u64) -> bool { ok(test_exchange("/wait", "", ms, "inspection_unavailable")) }
     fn wait_for_change(ms: u64, _settle_ms: u64) -> bool { ok(test_exchange("/wait", "", ms, "inspection_unavailable")) }
 }
@@ -95,11 +100,28 @@ test "launch prefers direct bridge for package IDs and falls back to remote" {
         assert recorded.len() == 2
         assert recorded[0].url == "http://127.0.0.1:8788/state"
         assert recorded[1].url == "http://100.64.0.42:8765/launch"
-        // Deep links bypass Bridge /launch and go straight to RemoteClient.
+        // Deep links try Bridge /intent first and fall back to RemoteClient on unsupported/unavailable.
+        http.ClientStubCtrl.on_post("/intent", 501, r#"{"error":"action_unsupported"}"#)
         assert dispatch(mut nav, "launch", r#"["https://example.test/video"]"#) == r#"{"ok":true}"#
         let recorded2 = http.ClientStubCtrl.requests()
-        assert recorded2.len() == 4
-        assert recorded2[3].url == "http://127.0.0.1:8788/launch"
+        assert recorded2.len() == 5
+        assert recorded2[3].url == "http://100.64.0.42:8765/intent"
+        assert recorded2[4].url == "http://127.0.0.1:8788/launch"
+    }
+    // Deep link engine routes through Bridge /intent when supported.
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), DirectInspection(cfg, events), RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
+        http.ClientStubCtrl.on_get("/state", 200, r#"{"connected":true,"power":true,"active_app":"com.nuvio.tv"}"#)
+        http.ClientStubCtrl.on_post("/intent", 200, r#"{"ok":true,"resolvedPackage":"com.nuvio.tv","resolvedActivity":".MainActivity","candidates":["com.nuvio.tv","com.stremio.one"]}"#)
+        http.ClientStubCtrl.on_get("/apps", 200, r#"[{"packageName":"com.nuvio.tv","label":"Nuvio","leanback":true,"schemes":["nuvio","stremio"]}]"#)
+        let nav = Navigation { deadline: 1_000_000_000 }
+        let apps = dispatch(mut nav, "apps", "[]")
+        assert apps.contains("com.nuvio.tv")
+        let dry = dispatch(mut nav, "deep_link", r#"["stremio://search",{"dry_run":true}]"#)
+        assert ok(dry)
+        assert field(dry, "resolvedPackage").as_str() == .Some("com.nuvio.tv")
+        let live = dispatch(mut nav, "deep_link", r#"["nuvio://open",{"package":"com.nuvio.tv"}]"#)
+        assert ok(live)
+        assert field(live, "app_confirmed").as_bool() == .Some(true)
     }
     // Unconfigured Bridge falls back to RemoteClient for bare package IDs.
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), DirectInspection(DirectConfig {}, events), RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
@@ -336,5 +358,232 @@ test "focus waits accept a legacy full tree, expire refs, and reject ambiguous o
           {"id":"b","label":"Back","role":"button","visible":true,"focused":true,"clickable":true,"focusable":true,"bounds":[5,6,7,8]}
         ]"#)
         assert dispatch(mut nav, "wait_for_focus", r#"["Search"]"#) == failure("focus_ambiguous")
+    }
+}
+
+test "compact snapshot includes roles for interactive inputs and omits common roles" {
+    let tb = Node { ref: "@e1", label: "Search", role: "textbox", clickable: true, focusable: true, focused: true, bounds: [0, 0, 10, 10] }
+    let btn = Node { ref: "@e2", label: "Play", role: "button", clickable: true, focusable: true, focused: false, bounds: [0, 0, 10, 10] }
+    let out = format_compact([tb, btn])
+    assert out.contains("@e1* \"Search\" (textbox) [click]")
+    assert out.contains("@e2 \"Play\" [click]")
+    assert !out.contains("(button)")
+}
+
+test "focus_and_click uses one action call and falls back on action_unsupported" {
+    let events = std.sync.Shared.new_mutex(BridgeEvents {})
+    defer std.sync.Shared.release_mutex(move events)
+    let cfg = DirectConfig { url: "http://192.168.1.42:8765", token: "valid-token-1234567890" }
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), DirectInspection(cfg, events), RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
+        http.ClientStubCtrl.on_get("/tree", 200, DIRECT_TEST_TREE)
+        http.ClientStubCtrl.on_post("/action", 200, r#"{"ok":true,"focused":true}"#)
+        let nav = Navigation { deadline: 2_000_000_000u64 }
+        let _ = dispatch(mut nav, "snapshot", "[]")
+        assert ok(dispatch(mut nav, "click", r#"["@e1"]"#))
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1].body == http.ClientBody.Json { data: r#"{"id":"g1-n0","action":"focus_and_click"}"# }
+    }
+}
+
+test "focus_info, click_text, move_to, and wait_for_playback work cleanly" {
+    let events = std.sync.Shared.new_mutex(BridgeEvents {})
+    defer std.sync.Shared.release_mutex(move events)
+    let cfg = DirectConfig { url: "http://192.168.1.42:8765", token: "valid-token-1234567890" }
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), DirectInspection(cfg, events), DirectTestRemote, SubtitleLookupNull, TvMemoryNull } {
+        http.ClientStubCtrl.on_get("/tree", 200, DIRECT_TEST_TREE)
+        http.ClientStubCtrl.on_post("/action", 200, r#"{"ok":true,"focused":true}"#)
+        http.ClientStubCtrl.on_get("/playback", 200, r#"{"available":true,"state":"playing","playing":true,"title":"Dune","packageName":"com.nuvio.tv","positionMs":60000,"durationMs":300000}"#)
+        let nav = Navigation { deadline: 3_000_000_000u64 }
+
+        let fi = dispatch(mut nav, "focus_info", "[]")
+        assert field(fi, "label").as_str() == .Some("Search")
+
+        let ct = dispatch(mut nav, "click_text", r#"["youtube",{"exact":false}]"#)
+        assert field(ct, "ok").as_bool() == .Some(true)
+        assert (field(ct, "node").get("label") ?? .Null).as_str() == .Some("YouTube")
+
+        let mt = dispatch(mut nav, "move_to", r#"["RIGHT","Search"]"#)
+        assert field(mt, "ok").as_bool() == .Some(true)
+        assert field(mt, "steps").as_u64() == .Some(0u64)
+
+        assert dispatch(mut nav, "move_to", r#"["DIAGONAL","Search"]"#) == failure("invalid_arguments")
+
+        let pb = dispatch(mut nav, "wait_for_playback", r#"[{"title":"Dune","playing":true,"positionMs":61500}]"#)
+        assert field(pb, "state").as_str() == .Some("playing")
+        let pb_t = dispatch(mut nav, "wait_for_playback", r#"[{"playing":true},5000]"#)
+        assert field(pb_t, "state").as_str() == .Some("playing")
+        assert dispatch(mut nav, "wait_for_playback", "[{}]") == failure("missing_playback_expectation")
+        assert dispatch(mut nav, "wait_for_playback", r#"[{"playing":true},0]"#) == failure("invalid_arguments")
+    }
+}
+
+test "ergonomics: focus_info fallback, wait_for_focus timeout, exclude_role, and opt-in wake power toggle" {
+    let events = std.sync.Shared.new_mutex(BridgeEvents {})
+    defer std.sync.Shared.release_mutex(move events)
+    let cfg = DirectConfig { url: "http://192.168.1.42:8765", token: "valid-token-1234567890" }
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), DirectInspection(cfg, events), RemoteHttp, SubtitleLookupNull, TvMemoryNull } {
+        http.ClientStubCtrl.on_get("/tree?focus=true", 200, "[]")
+        http.ClientStubCtrl.on_get("/tree", 200, r#"[
+            {"id":"n1","label":"Habibi","role":"textbox","visible":true,"focused":false,"clickable":true,"focusable":true,"bounds":[0,0,100,40]},
+            {"id":"n2","label":"Love Is Blind, Habibi","role":"button","visible":true,"focused":true,"clickable":true,"focusable":true,"bounds":[0,60,300,200]}
+        ]"#)
+        let nav = Navigation { deadline: 5_000_000_000u64 }
+        // focus_info falls back to full tree when /tree?focus=true returns empty.
+        let fi = dispatch(mut nav, "focus_info", "[]")
+        assert field(fi, "label").as_str() == .Some("Love Is Blind, Habibi")
+        // wait_for_focus supports numeric 2nd arg and (label, role, timeout_ms) 3rd arg.
+        let wf2 = dispatch(mut nav, "wait_for_focus", r#"["Love Is Blind, Habibi", 1500]"#)
+        assert field(wf2, "label").as_str() == .Some("Love Is Blind, Habibi")
+        let wf3 = dispatch(mut nav, "wait_for_focus", r#"["Love Is Blind, Habibi", "button", 1500]"#)
+        assert field(wf3, "role").as_str() == .Some("button")
+        // wait_for_text and wait_for_any_text support exclude_role so search box is skipped.
+        let wt = dispatch(mut nav, "wait_for_text", r#"["Habibi",{"exclude_role":"textbox","clickable":true,"timeout_ms":500}]"#)
+        assert wt.contains("Love Is Blind, Habibi")
+        assert dispatch(mut nav, "wait_for_text", r#"["Habibi",{"role":"textbox","exclude_role":"textbox","timeout_ms":100}]"#) == failure("timeout")
+        let wat = dispatch(mut nav, "wait_for_any_text", r#"[["Habibi"],{"exclude_role":"textbox","timeout_ms":500}]"#)
+        assert field(wat, "matched").as_str() == .Some("Habibi")
+    }
+
+    // Opt-in wake({allow_power_toggle=true}) sends POWER only if Wakeup fails and Bridge is empty.
+    let st = std.sync.Shared.new_mutex(WakeMockState { power: false, ignores_wake: true })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()), InspectionHttp, WakeMockRemote(st), SubtitleLookupNull, TvMemoryNull } {
+        let nav = Navigation { deadline: 8_000_000_000u64 }
+        assert dispatch(mut nav, "wake", r#"[{"allow_power_toggle":true,"timeout_ms":500}]"#) == failure("wake_unconfirmed")
+    }
+    std.sync.Shared.with_mutex(st) { s =>
+        assert s.sent_keys.len() == 2u64
+        assert s.sent_keys[0] == "WAKEUP"
+        assert s.sent_keys[1] == "POWER"
+    }
+}
+
+priv struct GraphMockTvState {
+    screen: str = "home"
+    drift_search_to_alt: bool = false
+}
+
+priv layer GraphMockInspection(st: std.sync.Shared<std.sync.Mutex<GraphMockTvState>>): InspectionClient {
+    fn get_focus(_ms: u64) -> str { "[]" }
+    fn get_tree(_ms: u64, _after_key: bool) -> str {
+        let cur = std.sync.Shared.with_mutex(st) { s => s.screen.clone() }
+        if cur == "home" {
+            return r#"[
+                {"id":"h1","label":"Home","role":"button","visible":true,"focused":true,"clickable":true,"focusable":true,"bounds":[0,0,100,40]},
+                {"id":"h2","label":"Search","role":"button","visible":true,"focused":false,"clickable":true,"focusable":true,"bounds":[0,50,100,90]},
+                {"id":"h3","label":"Explore","role":"button","visible":true,"focused":false,"clickable":true,"focusable":true,"bounds":[0,100,100,140]}
+            ]"#
+        }
+        if cur == "search" {
+            return r#"[
+                {"id":"s1","label":"Search movies","role":"textbox","visible":true,"focused":true,"clickable":true,"focusable":true,"bounds":[0,0,200,40]},
+                {"id":"s2","label":"Filters","role":"button","visible":true,"focused":false,"clickable":true,"focusable":true,"bounds":[0,50,100,90]}
+            ]"#
+        }
+        if cur == "explore" {
+            return r#"[
+                {"id":"e1","label":"Explore Hub","role":"text","visible":true,"focused":false,"clickable":false,"focusable":false,"bounds":[0,0,200,40]},
+                {"id":"e2","label":"Filters","role":"button","visible":true,"focused":true,"clickable":true,"focusable":true,"bounds":[0,50,100,90]}
+            ]"#
+        }
+        r#"[
+            {"id":"f1","label":"Genres","role":"button","visible":true,"focused":true,"clickable":true,"focusable":true,"bounds":[0,0,100,40]},
+            {"id":"f2","label":"Year","role":"button","visible":true,"focused":false,"clickable":true,"focusable":true,"bounds":[0,50,100,90]}
+        ]"#
+    }
+    fn perform_action(id: str, action: str, _ms: u64) -> str {
+        if action != "click" && action != "focus_and_click" && action != "focus" {
+            return failure("action_unsupported")
+        }
+        if action == "focus" { return r#"{"ok":true}"# }
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if id == "h2" {
+                s.screen = if s.drift_search_to_alt { "explore" } else { "search" }
+            } else if id == "h3" {
+                s.screen = "explore"
+            } else if id == "s2" || id == "e2" {
+                s.screen = "filters"
+            }
+        }
+        r#"{"ok":true,"focused":true}"#
+    }
+    fn set_progress(_id: str, _value: f64, _ms: u64) -> str { failure("action_unsupported") }
+    fn launch_app(_target: str, _ms: u64) -> str { failure("action_unsupported") }
+    fn get_apps(_include_all: bool, _ms: u64) -> str { "[]" }
+    fn launch_intent(_payload: str, _ms: u64) -> str { failure("action_unsupported") }
+    fn playback(_ms: u64) -> str { failure("action_unsupported") }
+    fn seek(_position_ms: u64, _ms: u64) -> str { failure("action_unsupported") }
+    fn screenshot(_width: u64, _ms: u64) -> str { failure("action_unsupported") }
+    fn events_online() -> bool { false }
+    fn event_seq(_kind: u8) -> u64 { 0u64 }
+    fn wait_event_since(_kind: u8, _since: u64, _ms: u64) -> bool { false }
+    fn subscribe_events(_ms: u64) -> bool { false }
+    fn wait_for_change(_ms: u64, _settle_ms: u64) -> bool { true }
+}
+
+priv layer GraphMockRemote: RemoteClient {
+    fn get_state(_ms: u64) -> str { r#"{"connected":true,"power":true,"active_app":"com.nuvio.tv"}"# }
+    fn launch(_target: str, _ms: u64) -> str { r#"{"ok":true}"# }
+    fn send_keys(_keys: Vec<str>, _delay_ms: u64, _ms: u64) -> str { r#"{"ok":true}"# }
+    fn send_text(_text: str, _submit: bool, _ms: u64) -> str { r#"{"ok":true}"# }
+}
+
+test "navgraph integration: passive learning, tagging, go_to, drift detection, and replan" {
+    let tv_st = std.sync.Shared.new_mutex(GraphMockTvState {})
+    defer std.sync.Shared.release_mutex(move tv_st)
+    let hist = std.sync.Shared.new_mutex(Store { path: "" })
+    defer std.sync.Shared.release_mutex(move hist)
+    let book = std.sync.Shared.new_mutex(TimerBook { path: "" })
+    defer std.sync.Shared.release_mutex(move book)
+    let nav_graph = std.sync.Shared.new_mutex(NavGraphStore { path: "" })
+    defer std.sync.Shared.release_mutex(move nav_graph)
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Test,
+        GraphMockInspection(tv_st),
+        GraphMockRemote,
+        SubtitleLookupNull,
+        TvMemoryLive(hist, book, nav_graph, "living"),
+    } {
+        let nav = Navigation { deadline: 15_000_000_000u64 }
+        // 1. Passively learn Home -> Search -> Filters.
+        let _ = dispatch(mut nav, "state", "[]")
+        let _ = dispatch(mut nav, "snapshot", "[]")
+        assert ok(dispatch(mut nav, "click_text", r#"["Search",{"exact":true}]"#))
+        let _ = dispatch(mut nav, "snapshot", "[]")
+        assert ok(dispatch(mut nav, "click_text", r#"["Filters",{"exact":true}]"#))
+        let _ = dispatch(mut nav, "snapshot", "[]")
+        let tagged = dispatch(mut nav, "tag_screen", r#"["filters"]"#)
+        assert field(tagged, "app").as_str() == .Some("com.nuvio.tv")
+
+        // Also learn alternate route Home -> Explore -> Filters.
+        std.sync.Shared.with_mutex(tv_st) { mut s => s.screen = "home" }
+        let _ = dispatch(mut nav, "snapshot", "[]")
+        assert ok(dispatch(mut nav, "click_text", r#"["Explore",{"exact":true}]"#))
+        let _ = dispatch(mut nav, "snapshot", "[]")
+        assert ok(dispatch(mut nav, "click_text", r#"["Filters",{"exact":true}]"#))
+        let _ = dispatch(mut nav, "snapshot", "[]")
+
+        let map_json = dispatch(mut nav, "nav_map", r#"["com.nuvio.tv"]"#)
+        assert map_json.contains("filters")
+
+        // 2. go_to("filters") follows 2-hop learned path from Home.
+        std.sync.Shared.with_mutex(tv_st) { mut s => s.screen = "home" }
+        let nav2 = Navigation { deadline: 15_000_000_000u64 }
+        let res = dispatch(mut nav2, "go_to", r#"["filters"]"#)
+        assert field(res, "ok").as_bool() == .Some(true)
+        assert field(res, "hops").as_u64() == .Some(2u64)
+
+        // 3. Drift on Home -> Search (lands on Explore instead) triggers automatic 1-shot replan!
+        std.sync.Shared.with_mutex(tv_st) { mut s =>
+            s.screen = "home"
+            s.drift_search_to_alt = true
+        }
+        let nav3 = Navigation { deadline: 15_000_000_000u64 }
+        let res_drift = dispatch(mut nav3, "go_to", r#"["filters"]"#)
+        assert field(res_drift, "ok").as_bool() == .Some(true)
+        assert field(res_drift, "hops").as_u64() == .Some(2u64)
     }
 }

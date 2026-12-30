@@ -32,11 +32,16 @@ priv struct Navigation {
     deadline: u64
     focus_only: bool = false
     key_sent_at: Option<u64> = .None
+    key_event_seq: u64 = 0u64
+    key_focus_waited: bool = false
     serial: u64 = 0
     ids: Vec<str> = []
     nodes: Vec<Node> = []
     prev_nodes: Vec<Node> = []
     screen: Option<image.Image> = .None
+    last_app: str = ""
+    last_screen_id: str = ""
+    pending_nav: Option<PendingNavAction> = .None
 }
 
 priv fn sanitize_label(label: str) -> str {
@@ -69,7 +74,13 @@ priv fn format_node_compact(node: Node) -> str {
     if clean.is_empty() {
         return "${node.ref}$star (${node.role})$tag$range_tag"
     }
-    "${node.ref}$star \"$clean\"$tag$range_tag"
+    let show_role = node.role == "textbox"
+        || node.role == "slider"
+        || node.role == "switch"
+        || node.role == "checkbox"
+        || node.role == "radio"
+    let role_tag = if show_role { " (${node.role})" } else { "" }
+    "${node.ref}$star \"$clean\"$role_tag$tag$range_tag"
 }
 
 priv fn format_compact(nodes: Vec<Node>) -> str {
@@ -181,12 +192,30 @@ priv fn read_nodes(mut nav: Navigation, ms: u64, focus_only: bool) -> str needs 
     ""
 }
 
-priv fn wait_for_focus(mut nav: Navigation, label: str, role: str) -> str needs { InspectionClient, std.sys.Clock } {
-    let end = std.num.min(nav.deadline, std.sys.Clock.now() + 2_000_000_000u64)
+priv fn wait_for_focus(mut nav: Navigation, label: str, role: str, timeout_ms: u64) -> str needs { InspectionClient, std.sys.Clock } {
+    let end = std.num.min(nav.deadline, std.sys.Clock.now() + timeout_ms * 1_000_000)
     // Some custom accessibility providers only expose focus through their tree.
     // Also check the whole window before returning an editable target for typing.
     let narrow = role != "textbox"
+    // If a key was just sent, wait briefly for a focus/window push event so the
+    // first GET /tree?focus=true doesn't race ahead of Android input dispatch.
+    if !nav.key_focus_waited {
+        if nav.key_sent_at is .Some(at) {
+            nav.key_focus_waited = true
+            let now = std.sys.Clock.now()
+            if now >= at && now - at < 30_000_000u64
+                && InspectionClient.events_online()
+                && InspectionClient.event_seq(EVENT_FOCUS) == nav.key_event_seq
+            {
+                let pre_wait = std.num.min(remaining(end), 35u64)
+                if pre_wait > 0u64 {
+                    let _ = InspectionClient.wait_event_since(EVENT_FOCUS, nav.key_event_seq, pre_wait)
+                }
+            }
+        }
+    }
     while remaining(end) > 0 {
+        let pre_seq = InspectionClient.event_seq(EVENT_FOCUS)
         let error = read_nodes(mut nav, remaining(end), narrow)
         if !error.is_empty() { return error }
         let found: Option<Node> = .None
@@ -206,11 +235,286 @@ priv fn wait_for_focus(mut nav: Navigation, label: str, role: str) -> str needs 
         if found is .None { narrow = false }
         // Events are wakeups only. Re-read even on a lost event or an older Bridge.
         let interval = std.num.min(remaining(end), 50u64)
-        if interval > 0 && !InspectionClient.subscribe_events(interval) {
-            let _ = pause_ms(interval)
+        if interval > 0 {
+            if InspectionClient.events_online() {
+                let _ = InspectionClient.wait_event_since(EVENT_FOCUS, pre_seq, interval)
+            } else if !InspectionClient.subscribe_events(interval) {
+                let _ = pause_ms(interval)
+            }
         }
     }
     failure("focus_unconfirmed")
+}
+
+priv fn wait_for_playback(expected: std.json.Value, deadline: u64, timeout_ms: u64) -> str
+    needs { InspectionClient, std.sys.Clock } {
+    if !expected.is_object() { return failure("missing_playback_expectation") }
+    let doc = std.json.Doc.parse(expected.encode()) ?? return failure("missing_playback_expectation")
+    let root = doc.root()
+    let has_any = false
+    let expect_pos: Option<f64> = .None
+    let expect_playing: Option<bool> = .None
+    let expect_state: Option<str> = .None
+    let expect_title: Option<str> = .None
+    let expect_pkg: Option<str> = .None
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        has_any = true
+        if f.key_eq("positionMs") {
+            let p_val = match f.value.as_f64() {
+                .Some(v) => v,
+                .None => match f.value.as_i64() {
+                    .Some(i) => i.to_f64(),
+                    .None => return failure("invalid_position"),
+                },
+            }
+            if !(p_val >= 0.0) { return failure("invalid_position") }
+            expect_pos = .Some(p_val)
+        } else if f.key_eq("playing") {
+            let .Some(b) = f.value.as_bool() else { return failure("invalid_playing") }
+            expect_playing = .Some(b)
+        } else if f.key_eq("state") {
+            let .Some(s) = f.value.as_str() else { return failure("invalid_playback_state") }
+            if s != "playing" && s != "paused" && s != "buffering" && s != "stopped" && s != "idle" {
+                return failure("invalid_playback_state")
+            }
+            expect_state = .Some(s)
+        } else if f.key_eq("title") {
+            let .Some(s) = f.value.as_str() else { return failure("invalid_playback_expectation") }
+            if s.is_empty() { return failure("invalid_playback_expectation") }
+            expect_title = .Some(s)
+        } else if f.key_eq("packageName") {
+            let .Some(s) = f.value.as_str() else { return failure("invalid_playback_expectation") }
+            if s.is_empty() { return failure("invalid_playback_expectation") }
+            expect_pkg = .Some(s)
+        } else {
+            return failure("invalid_playback_expectation")
+        }
+    }
+    if !has_any { return failure("missing_playback_expectation") }
+    let end = std.num.min(deadline, std.sys.Clock.now() + timeout_ms * 1_000_000)
+    let attempts = 0u64
+    while remaining(end) > 0 && attempts < 500u64 {
+        attempts += 1u64
+        let pre_seq = InspectionClient.event_seq(EVENT_PLAYBACK)
+        let raw = InspectionClient.playback(remaining(end))
+        if !field(raw, "error").is_null() { return raw }
+        if field(raw, "available").as_bool() != .Some(true) {
+            return failure("media_access_unavailable")
+        }
+        let obs_state = field(raw, "state").as_str() ?? ""
+        let matched = obs_state != "idle" || expect_state == .Some("idle")
+        if matched && expect_state is .Some(want_state) && obs_state != want_state.clone() {
+            matched = false
+        }
+        if matched && expect_playing is .Some(want_playing) && field(raw, "playing").as_bool() != .Some(want_playing) {
+            matched = false
+        }
+        if matched && expect_title is .Some(want_title) && field(raw, "title").as_str() != .Some(want_title.clone()) {
+            matched = false
+        }
+        if matched && expect_pkg is .Some(want_pkg) && field(raw, "packageName").as_str() != .Some(want_pkg.clone()) {
+            matched = false
+        }
+        if matched && expect_pos is .Some(want_pos) {
+            let obs_pos_opt: Option<f64> = match field(raw, "positionMs").as_f64() {
+                .Some(v) => .Some(v),
+                .None => match field(raw, "positionMs").as_i64() {
+                    .Some(i) => .Some(i.to_f64()),
+                    .None => .None,
+                },
+            }
+            match obs_pos_opt {
+                .Some(obs_pos) => {
+                    let diff = if obs_pos >= want_pos { obs_pos - want_pos } else { want_pos - obs_pos }
+                    if diff > 2000.0 { matched = false }
+                }
+                .None => { matched = false }
+            }
+        }
+        if matched { return raw }
+        let rem = remaining(end)
+        if rem == 0 { break }
+        if InspectionClient.events_online() {
+            let _ = InspectionClient.wait_event_since(EVENT_PLAYBACK, pre_seq, std.num.min(rem, 75u64))
+        } else {
+            if !pause_ms(std.num.min(rem, 100u64)) { return failure("cancelled") }
+        }
+    }
+    failure("playback_unconfirmed")
+}
+
+priv fn node_matches(node: Node, query_lower: str, query_raw: str, exact: bool, role: str) -> bool {
+    if !role.is_empty() && node.role != role { return false }
+    if exact {
+        node.label == query_raw
+    } else {
+        std.text.lower(node.label).contains(query_lower)
+    }
+}
+
+priv fn pick_best_match(nodes: Vec<Node>, query_raw: str, exact: bool, role: str) -> Option<Node> {
+    let query_lower = if exact { "" } else { std.text.lower(query_raw) }
+    let best: Option<Node> = .None
+    let best_score = 0u8
+    for node in nodes {
+        if !node_matches(node, query_lower, query_raw, exact, role) { continue }
+        let score = 1u8
+        if node.label == query_raw { score += 4u8 }
+        if node.clickable { score += 2u8 }
+        if node.focusable || node.focused { score += 1u8 }
+        if score > best_score {
+            best_score = score
+            best = .Some(node.clone())
+        }
+    }
+    best
+}
+
+priv fn focus_info(mut nav: Navigation, ms: u64) -> str needs { InspectionClient, std.sys.Clock } {
+    match read_single_focused(mut nav, ms) {
+        .Ok(.Some(node)) => std.json.encode(node),
+        .Ok(.None) => "null",
+        .Err(e) => e,
+    }
+}
+
+priv fn node_signature(node: Node) -> str {
+    "${node.label}|${node.role}|${std.json.encode(node.bounds)}"
+}
+
+priv fn normalize_dpad_dir(raw: str) -> Option<str> {
+    if raw == "RIGHT" || raw == "DPAD_RIGHT" { return .Some("DPAD_RIGHT") }
+    if raw == "LEFT" || raw == "DPAD_LEFT" { return .Some("DPAD_LEFT") }
+    if raw == "UP" || raw == "DPAD_UP" { return .Some("DPAD_UP") }
+    if raw == "DOWN" || raw == "DPAD_DOWN" { return .Some("DPAD_DOWN") }
+    .None
+}
+
+priv fn click_text(mut nav: Navigation, label: str, exact: bool, role: str, timeout_ms: u64) -> str
+    needs { InspectionClient, RemoteClient, std.sys.Clock } {
+    let end = std.num.min(nav.deadline, std.sys.Clock.now() + timeout_ms * 1_000_000)
+    while remaining(end) > 0 {
+        let pre_seq = InspectionClient.event_seq(EVENT_ANY)
+        let err = read_nodes(mut nav, remaining(end), false)
+        if !err.is_empty() {
+            if field(err, "error").as_str() != .Some("inspection_unavailable") { return err }
+        } else if pick_best_match(nav.nodes, label, exact, role) is .Some(target) {
+            let click_res = act(mut nav, target.ref, true)
+            if !field(click_res, "error").is_null() { return click_res }
+            let ok_flag = field(click_res, "ok").as_bool() ?? false
+            return "{\"ok\":${if ok_flag { "true" } else { "false" }},\"node\":${std.json.encode(target)}}"
+        }
+        let interval = std.num.min(remaining(end), 75u64)
+        if interval == 0u64 { break }
+        if InspectionClient.events_online() {
+            let _ = InspectionClient.wait_event_since(EVENT_ANY, pre_seq, interval)
+        } else if !InspectionClient.subscribe_events(interval) {
+            if !pause_ms(interval) { return failure("cancelled") }
+        }
+    }
+    failure("target_not_found")
+}
+
+priv fn read_single_focused(mut nav: Navigation, ms: u64) -> Result<Option<Node>, str>
+    needs { InspectionClient, std.sys.Clock } {
+    let err = read_nodes(mut nav, ms, true)
+    if !err.is_empty() { return .Err(err) }
+    let found: Option<Node> = .None
+    for node in nav.nodes {
+        if node.focused {
+            if found is .Some(_) { return .Err(failure("focus_ambiguous")) }
+            found = .Some(node.clone())
+        }
+    }
+    if found is .Some(_) { return .Ok(found) }
+    // Fallback to full tree when Android reports no input focus directly.
+    let err2 = read_nodes(mut nav, ms, false)
+    if !err2.is_empty() { return .Err(err2) }
+    for node in nav.nodes {
+        if node.focused {
+            if found is .Some(_) { return .Err(failure("focus_ambiguous")) }
+            found = .Some(node.clone())
+        }
+    }
+    .Ok(found)
+}
+
+priv fn move_to(
+    mut nav: Navigation,
+    dir: str,
+    label: str,
+    max_steps: u64,
+    exact: bool,
+    role: str,
+    click: bool,
+) -> str needs { InspectionClient, RemoteClient, std.sys.Clock } {
+    let query_lower = if exact { "" } else { std.text.lower(label) }
+    let seen: Vec<str> = []
+    let unchanged = 0u64
+    let prev_sig = ""
+    let curr_opt = match read_single_focused(mut nav, remaining(nav.deadline)) {
+        .Ok(o) => o,
+        .Err(e) => return e,
+    }
+    if curr_opt is .Some(curr) {
+        if node_matches(curr, query_lower, label, exact, role) {
+            if click {
+                let res = act(mut nav, curr.ref, true)
+                if !field(res, "error").is_null() { return res }
+                let ok_flag = field(res, "ok").as_bool() ?? false
+                return "{\"ok\":${if ok_flag { "true" } else { "false" }},\"steps\":0,\"node\":${std.json.encode(curr)}}"
+            }
+            return "{\"ok\":true,\"steps\":0,\"node\":${std.json.encode(curr)}}"
+        }
+        prev_sig = node_signature(curr)
+        seen.push(prev_sig.clone())
+    }
+    for step in 1u64..(max_steps + 1u64) {
+        let rem = remaining(nav.deadline)
+        if rem == 0u64 { return failure("timeout") }
+        let pre_seq = InspectionClient.event_seq(EVENT_FOCUS)
+        let sent = RemoteClient.send_keys([dir.clone()], 40u64, rem)
+        if !ok(sent) { return sent }
+        nav.key_sent_at = .Some(std.sys.Clock.now())
+        nav.key_event_seq = pre_seq
+        nav.key_focus_waited = true
+        let wait_ms = std.num.min(remaining(nav.deadline), 120u64)
+        if wait_ms > 0u64 {
+            if InspectionClient.events_online() {
+                let _ = InspectionClient.wait_event_since(EVENT_FOCUS, pre_seq, wait_ms)
+            } else {
+                let _ = pause_ms(std.num.min(wait_ms, 50u64))
+            }
+        }
+        let next_opt = match read_single_focused(mut nav, remaining(nav.deadline)) {
+            .Ok(o) => o,
+            .Err(e) => return e,
+        }
+        let .Some(next_node) = next_opt else { continue }
+        if node_matches(next_node, query_lower, label, exact, role) {
+            if click {
+                let res = act(mut nav, next_node.ref, true)
+                if !field(res, "error").is_null() { return res }
+                let ok_flag = field(res, "ok").as_bool() ?? false
+                return "{\"ok\":${if ok_flag { "true" } else { "false" }},\"steps\":$step,\"node\":${std.json.encode(next_node)}}"
+            }
+            return "{\"ok\":true,\"steps\":$step,\"node\":${std.json.encode(next_node)}}"
+        }
+        let sig = node_signature(next_node)
+        if sig == prev_sig {
+            unchanged += 1u64
+            if unchanged >= 2u64 { return failure("target_not_found") }
+        } else {
+            unchanged = 0u64
+            for old_sig in seen {
+                if old_sig == sig { return failure("target_not_found") }
+            }
+            seen.push(sig.clone())
+            prev_sig = sig
+        }
+    }
+    failure("target_not_found")
 }
 
 priv fn field(raw: str, key: str) -> std.json.Value {
@@ -222,6 +526,215 @@ priv fn ok(raw: str) -> bool {
     field(raw, "ok").as_bool() ?? false
 }
 
+priv fn is_nav_key_name(k: str) -> bool {
+    k == "BACK" || k == "HOME" || k == "MENU"
+        || k == "UP" || k == "DOWN" || k == "LEFT" || k == "RIGHT"
+        || k == "DPAD_UP" || k == "DPAD_DOWN" || k == "DPAD_LEFT" || k == "DPAD_RIGHT"
+        || k == "DPAD_CENTER" || k == "ENTER"
+}
+
+priv fn remember_app_from_state(mut nav: Navigation, state_json: str) {
+    if field(state_json, "error").is_null() {
+        if field(state_json, "active_app").as_str() is .Some(app) && !app.is_empty() {
+            nav.last_app = app
+        }
+    }
+}
+
+priv fn record_pending_nav(mut nav: Navigation, action: NavAction) needs { std.sys.Clock } {
+    if nav.last_screen_id.is_empty() && action.kind != "deep_link" { return }
+    nav.pending_nav = .Some(PendingNavAction {
+        from_screen: nav.last_screen_id.clone(),
+        from_app: nav.last_app.clone(),
+        action: action.clone(),
+        started_ns: std.sys.Clock.now(),
+    })
+}
+
+priv fn observe_nav_if_ready(mut nav: Navigation) needs { RemoteClient, TvMemory, std.sys.Clock } {
+    if nav.focus_only || nav.nodes.is_empty() { return }
+    if nav.pending_nav is .None && (nav.last_app.is_empty() || !nav.last_screen_id.is_empty()) {
+        return
+    }
+    let st_ms = std.num.min(remaining(nav.deadline), 150u64)
+    if st_ms > 0u64 && nav.pending_nav is .Some(_) {
+        let st = RemoteClient.get_state(st_ms)
+        remember_app_from_state(mut nav, st)
+    }
+    if nav.last_app.is_empty() { return }
+    let pending = nav.pending_nav.clone()
+    nav.pending_nav = .None
+    let elapsed_ms = match pending {
+        .Some(p) => {
+            let now = std.sys.Clock.now()
+            if now >= p.started_ns { (now - p.started_ns) / 1_000_000u64 } else { 0u64 }
+        }
+        .None => 0u64,
+    }
+    let screen_id = TvMemory.nav_observe(nav.last_app, nav.nodes, pending, elapsed_ms)
+    if !screen_id.is_empty() {
+        nav.last_screen_id = screen_id
+    }
+}
+
+priv fn split_key_csv(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    let n = csv.len()
+    for i in 0u64..n {
+        if csv.byte(i) == ',' {
+            let part = csv[start..i].trim().clone()
+            if !part.is_empty() { out.push(part) }
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        let tail = csv[start..n].trim().clone()
+        if !tail.is_empty() { out.push(tail) }
+    }
+    out
+}
+
+priv fn go_to_target(
+    mut nav: Navigation,
+    target: str,
+    want_app: str,
+    max_hops: u64,
+    timeout_ms: u64,
+    allow_power_toggle: bool,
+) -> str needs { InspectionClient, RemoteClient, TvMemory, std.sys.Clock } {
+    if target.trim().is_empty() { return failure("invalid_arguments") }
+    let awake = ensure_awake(mut nav, allow_power_toggle, 1_500u64)
+    if !field(awake, "error").is_null() { return awake }
+    remember_app_from_state(mut nav, awake)
+    let end = std.num.min(nav.deadline, std.sys.Clock.now() + timeout_ms * 1_000_000u64)
+    let active_app = nav.last_app.clone()
+    let target_app = if !want_app.is_empty() { want_app.clone() } else { active_app.clone() }
+    if target_app.is_empty() { return failure("active_app_unknown") }
+
+    let steps: Vec<str> = []
+    if active_app != target_app {
+        let dl_raw = TvMemory.nav_deep_link(target_app, target)
+        let used_dl = false
+        if (try std.json.decode<NavEdge>(dl_raw)) is .Ok(dl_edge) {
+            let res = launch_deep_link(mut nav, dl_edge.action.value, .None, true)
+            if ok(res) {
+                used_dl = true
+                steps.push("deep_link(${dl_edge.action.value})")
+                nav.last_app = target_app.clone()
+            }
+        }
+        if !used_dl {
+            let l_ms = std.num.min(remaining(end), 3_000u64)
+            let direct = InspectionClient.launch_app(target_app, l_ms)
+            if !ok(direct) {
+                let err = field(direct, "error").as_str() ?? ""
+                if err == "inspection_unavailable" || err == "action_unsupported" || err == "not_found" {
+                    let fb = RemoteClient.launch(target_app, std.num.min(remaining(end), 3_000u64))
+                    if !ok(fb) { return fb }
+                } else {
+                    return direct
+                }
+            }
+            let waited = wait_until(mut nav, true, target_app, TextWaitOpts { timeout_ms: std.num.min(remaining(end), 5_000u64) })
+            if !field(waited, "error").is_null() { return waited }
+            nav.last_app = target_app.clone()
+            steps.push("open($target_app)")
+        }
+    }
+
+    let err = read_nodes(mut nav, std.num.min(remaining(end), 1_500u64), false)
+    if !err.is_empty() { return err }
+    nav.pending_nav = .None
+    let curr_screen = TvMemory.nav_observe(target_app, nav.nodes, .None, 0u64)
+    nav.last_screen_id = curr_screen.clone()
+
+    let plan_raw = TvMemory.nav_plan(target_app, curr_screen, target, max_hops, "")
+    let .Ok(init_plan) = try std.json.decode<Vec<NavEdge>>(plan_raw) else {
+        if nodes_match_target_now(nav.nodes, target) {
+            return "{\"ok\":true,\"hops\":0,\"already_there\":true,\"screen\":${std.json.encode(curr_screen)},\"steps\":${std.json.encode(steps)}}"
+        }
+        return "{\"ok\":false,\"reason\":\"no_learned_path\",\"app\":${std.json.encode(target_app)},\"current_screen\":${std.json.encode(curr_screen)},\"screen\":${std.json.encode(format_compact(nav.nodes))}}"
+    }
+    if init_plan.is_empty() {
+        return "{\"ok\":true,\"hops\":0,\"already_there\":true,\"screen\":${std.json.encode(curr_screen)},\"steps\":${std.json.encode(steps)}}"
+    }
+
+    let plan = init_plan
+    let plan_idx = 0u64
+    let executed_hops = 0u64
+    let replanned = false
+    while plan_idx < plan.len() && executed_hops < max_hops {
+        if remaining(end) == 0u64 { return failure("timeout") }
+        let edge = plan[plan_idx]
+        plan_idx += 1u64
+        executed_hops += 1u64
+        let step_t0 = std.sys.Clock.now()
+        let act_res = match edge.action.kind {
+            "click_text" => {
+                let r = click_text(mut nav, edge.action.value, true, edge.action.role, std.num.min(remaining(end), 1_500u64))
+                if !ok(r) && !edge.action.role.is_empty() {
+                    click_text(mut nav, edge.action.value, true, "", std.num.min(remaining(end), 1_000u64))
+                } else {
+                    r
+                }
+            }
+            "keys" => {
+                let ks = split_key_csv(edge.action.value)
+                if ks.is_empty() {
+                    failure("invalid_edge")
+                } else {
+                    RemoteClient.send_keys(ks, 40u64, std.num.min(remaining(end), 1_500u64))
+                }
+            }
+            "deep_link" => launch_deep_link(mut nav, edge.action.value, .None, true),
+            _ => failure("invalid_edge"),
+        }
+        let step_desc = "${edge.action.kind}(${edge.action.value})"
+        steps.push(step_desc.clone())
+        let wait_ms = std.num.min(remaining(end), 1_200u64)
+        if ok(act_res) && wait_ms > 0u64 {
+            if InspectionClient.events_online() {
+                let _ = InspectionClient.wait_for_change(wait_ms, std.num.min(wait_ms, 120u64))
+            } else {
+                let _ = pause_ms(std.num.min(wait_ms, 150u64))
+            }
+        }
+        let r_err = read_nodes(mut nav, std.num.min(remaining(end), 1_500u64), false)
+        if !r_err.is_empty() { return r_err }
+        nav.pending_nav = .None
+        let landed = TvMemory.nav_observe(target_app, nav.nodes, .None, 0u64)
+        if !landed.is_empty() {
+            nav.last_screen_id = landed.clone()
+        }
+        let step_ms = (std.sys.Clock.now() - step_t0) / 1_000_000u64
+        let goal_check = TvMemory.nav_plan(target_app, landed, target, 0u64, "")
+        let at_goal = goal_check == "[]" || (plan_idx == plan.len() && landed == edge.to_screen)
+        if ok(act_res) && (landed == edge.to_screen || at_goal) {
+            TvMemory.nav_feedback(edge.key, true, step_ms)
+            if at_goal {
+                return "{\"ok\":true,\"hops\":$executed_hops,\"screen\":${std.json.encode(landed)},\"steps\":${std.json.encode(steps)}}"
+            }
+            continue
+        }
+        TvMemory.nav_feedback(edge.key, false, step_ms)
+        if !replanned && !landed.is_empty() && executed_hops < max_hops {
+            replanned = true
+            let left_hops = max_hops - executed_hops
+            let alt_raw = TvMemory.nav_plan(target_app, landed, target, left_hops, edge.key)
+            if (try std.json.decode<Vec<NavEdge>>(alt_raw)) is .Ok(alt_plan) {
+                if !alt_plan.is_empty() {
+                    plan = alt_plan
+                    plan_idx = 0u64
+                    continue
+                }
+            }
+        }
+        return "{\"ok\":false,\"reason\":\"path_drifted\",\"failed_step\":${std.json.encode(step_desc)},\"landed_screen\":${std.json.encode(landed)},\"steps\":${std.json.encode(steps)},\"screen\":${std.json.encode(format_compact(nav.nodes))}}"
+    }
+    "{\"ok\":false,\"reason\":\"max_hops_exceeded\",\"screen\":${std.json.encode(nav.last_screen_id)},\"steps\":${std.json.encode(steps)}}"
+}
+
 priv fn act(mut nav: Navigation, ref: str, click: bool) -> str needs { InspectionClient, RemoteClient, std.sys.Clock } {
     for i in 0..nav.nodes.len() {
         let node = nav.nodes[i]
@@ -229,13 +742,34 @@ priv fn act(mut nav: Navigation, ref: str, click: bool) -> str needs { Inspectio
         let id = nav.ids[i]
         // A snapshot can be stale after a key press. Reconfirm before using CENTER.
         let focused = false
-        if !click || node.focused || node.focusable {
-            let result = InspectionClient.perform_action(id, "focus", remaining(nav.deadline))
-            let error = field(result, "error").as_str() ?? ""
-            if !click || (!error.is_empty() && error != "action_unsupported") { return result }
-            focused = ok(result)
+        let result = ""
+        let used_combined = false
+        if click && (node.focused || node.focusable) {
+            let combined = InspectionClient.perform_action(id, "focus_and_click", remaining(nav.deadline))
+            let c_err = field(combined, "error").as_str() ?? ""
+            if c_err != "inspection_unavailable" && c_err != "action_unsupported" {
+                if !c_err.is_empty() || ok(combined) {
+                    if ok(combined) && is_learnable_click_label(node.label) {
+                        record_pending_nav(mut nav, NavAction { kind: "click_text", value: node.label.clone(), role: node.role.clone() })
+                    }
+                    return combined
+                }
+                if field(combined, "focused").as_bool() is .Some(f) {
+                    used_combined = true
+                    focused = f
+                    result = combined
+                }
+            }
         }
-        let result = InspectionClient.perform_action(id, "click", remaining(nav.deadline))
+        if !used_combined {
+            if !click || node.focused || node.focusable {
+                let focus_res = InspectionClient.perform_action(id, "focus", remaining(nav.deadline))
+                let error = field(focus_res, "error").as_str() ?? ""
+                if !click || (!error.is_empty() && error != "action_unsupported") { return focus_res }
+                focused = ok(focus_res)
+            }
+            result = InspectionClient.perform_action(id, "click", remaining(nav.deadline))
+        }
         // Never press CENTER after a transport failure or an unconfirmed focus.
         if field(result, "ok").as_bool() == .Some(false) && focused {
             // A focus request can be accepted asynchronously. IDs change on refresh.
@@ -250,18 +784,77 @@ priv fn act(mut nav: Navigation, ref: str, click: bool) -> str needs { Inspectio
                 } else if candidate.focused { return failure("focus_unconfirmed") }
             }
             if matches != 1 || !confirmed || target.label.is_empty() { return failure("focus_unconfirmed") }
-            return RemoteClient.send_keys(["DPAD_CENTER"], 40, remaining(nav.deadline))
+            let sent = RemoteClient.send_keys(["DPAD_CENTER"], 40, remaining(nav.deadline))
+            if ok(sent) && is_learnable_click_label(target.label) {
+                record_pending_nav(mut nav, NavAction { kind: "click_text", value: target.label.clone(), role: target.role.clone() })
+            }
+            return sent
+        }
+        if click && ok(result) && is_learnable_click_label(node.label) {
+            record_pending_nav(mut nav, NavAction { kind: "click_text", value: node.label.clone(), role: node.role.clone() })
         }
         return result
     }
     failure("stale_ref")
 }
 
-priv fn wait_until(mut nav: Navigation, app: bool, query: str, timeout_ms: u64) -> str
+priv struct TextWaitOpts {
+    timeout_ms: u64
+    role: str = ""
+    exclude_role: str = ""
+    clickable: Option<bool> = .None
+    exact: bool = false
+}
+
+priv fn parse_text_wait_opts(val: std.json.Value, default_timeout: u64) -> Option<TextWaitOpts> {
+    if val.is_null() {
+        return .Some(TextWaitOpts { timeout_ms: default_timeout })
+    }
+    if val.as_u64() is .Some(t) {
+        if t == 0u64 || t > 20_000u64 { return .None }
+        return .Some(TextWaitOpts { timeout_ms: t })
+    }
+    if !val.is_object() { return .None }
+    let opts = TextWaitOpts { timeout_ms: default_timeout }
+    let doc = std.json.Doc.parse(val.encode()) ?? return .None
+    let it = doc.root().fields()
+    while it.next(doc.root()) is .Some(f) {
+        if f.key_eq("timeout_ms") {
+            let t = f.value.as_u64() ?? return .None
+            if t == 0u64 || t > 20_000u64 { return .None }
+            opts.timeout_ms = t
+        } else if f.key_eq("role") {
+            opts.role = f.value.as_str() ?? return .None
+        } else if f.key_eq("exclude_role") {
+            opts.exclude_role = f.value.as_str() ?? return .None
+        } else if f.key_eq("clickable") {
+            opts.clickable = .Some(f.value.as_bool() ?? return .None)
+        } else if f.key_eq("exact") {
+            opts.exact = f.value.as_bool() ?? return .None
+        } else {
+            return .None
+        }
+    }
+    .Some(opts)
+}
+
+priv fn node_matches_text_wait(node: Node, query: str, opts: TextWaitOpts) -> bool {
+    if !opts.role.is_empty() && node.role != opts.role { return false }
+    if !opts.exclude_role.is_empty() && node.role == opts.exclude_role { return false }
+    if opts.clickable is .Some(want_click) && node.clickable != want_click { return false }
+    if opts.exact {
+        node.label == query
+    } else {
+        node.label.contains(query)
+    }
+}
+
+priv fn wait_until(mut nav: Navigation, app: bool, query: str, opts: TextWaitOpts) -> str
     needs { InspectionClient, RemoteClient, std.sys.Clock } {
-    let end = std.num.min(nav.deadline, std.sys.Clock.now() + timeout_ms * 1_000_000)
+    let end = std.num.min(nav.deadline, std.sys.Clock.now() + opts.timeout_ms * 1_000_000)
     let last_err: str = ""
     while remaining(end) > 0 {
+        let pre_seq = if app { 0u64 } else { InspectionClient.event_seq(EVENT_ANY) }
         if app {
             let state = RemoteClient.get_state(remaining(end))
             if !field(state, "error").is_null() { return state }
@@ -278,26 +871,32 @@ priv fn wait_until(mut nav: Navigation, app: bool, query: str, timeout_ms: u64) 
             } else {
                 last_err = ""
                 for node in nav.nodes {
-                    if node.label.contains(query) { return std.json.encode(nav.nodes) }
+                    if node_matches_text_wait(node, query, opts) { return std.json.encode(nav.nodes) }
                 }
             }
         }
         // The inspection client blocks until an event or the appropriate poll interval.
         // Avoid a tight loop when the wait endpoint itself is down.
-        if app || !InspectionClient.subscribe_events(std.num.min(remaining(end), 75u64)) {
-            let pause = std.num.min(remaining(end), if app { 20u64 } else { 75u64 })
-            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        let rem = remaining(end)
+        if rem == 0 { break }
+        if app {
+            std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 20u64).to_i64()))
+        } else if InspectionClient.events_online() {
+            let _ = InspectionClient.wait_event_since(EVENT_ANY, pre_seq, std.num.min(rem, 75u64))
+        } else if !InspectionClient.subscribe_events(std.num.min(rem, 75u64)) {
+            std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 75u64).to_i64()))
         }
     }
     if !last_err.is_empty() { return last_err }
     failure("timeout")
 }
 
-priv fn wait_until_any_text(mut nav: Navigation, queries: Vec<str>, timeout_ms: u64) -> str
+priv fn wait_until_any_text(mut nav: Navigation, queries: Vec<str>, opts: TextWaitOpts) -> str
     needs { InspectionClient, std.sys.Clock } {
-    let end = std.num.min(nav.deadline, std.sys.Clock.now() + timeout_ms * 1_000_000)
+    let end = std.num.min(nav.deadline, std.sys.Clock.now() + opts.timeout_ms * 1_000_000)
     let last_err: str = ""
     while remaining(end) > 0 {
+        let pre_seq = InspectionClient.event_seq(EVENT_ANY)
         let err = read_nodes(mut nav, remaining(end), false)
         if !err.is_empty() {
             if field(err, "error").as_str() == .Some("inspection_unavailable") {
@@ -309,63 +908,99 @@ priv fn wait_until_any_text(mut nav: Navigation, queries: Vec<str>, timeout_ms: 
             last_err = ""
             for node in nav.nodes {
                 for q in queries {
-                    if node.label.contains(q) {
+                    if node_matches_text_wait(node, q, opts) {
                         return "{\"matched\":${std.json.encode(q)},\"nodes\":${std.json.encode(nav.nodes)}}"
                     }
                 }
             }
         }
-        if !InspectionClient.subscribe_events(std.num.min(remaining(end), 75u64)) {
-            let pause = std.num.min(remaining(end), 75u64)
-            std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        let rem = remaining(end)
+        if rem == 0 { break }
+        if InspectionClient.events_online() {
+            let _ = InspectionClient.wait_event_since(EVENT_ANY, pre_seq, std.num.min(rem, 75u64))
+        } else if !InspectionClient.subscribe_events(std.num.min(rem, 75u64)) {
+            std.sys.Clock.sleep(std.time.millis(std.num.min(rem, 75u64).to_i64()))
         }
     }
     if !last_err.is_empty() { return last_err }
     failure("timeout")
 }
 
-priv fn ensure_awake(deadline: u64) -> str needs { RemoteClient, std.sys.Clock } {
-    let ms = remaining(deadline)
+priv fn ensure_awake(
+    mut nav: Navigation,
+    allow_power_toggle: bool = false,
+    wake_timeout_ms: u64 = 1_500u64,
+) -> str needs { InspectionClient, RemoteClient, std.sys.Clock } {
+    let ms = remaining(nav.deadline)
     if ms == 0 { return failure("timeout") }
     let state = RemoteClient.get_state(ms)
     if !field(state, "error").is_null() { return state }
 
     if field(state, "connected").as_bool() != .Some(true) { return failure("remote_unavailable") }
     if field(state, "power").as_bool() == .Some(false) {
-        let rem = remaining(deadline)
+        let rem = remaining(nav.deadline)
         if rem == 0 { return failure("timeout") }
         let sent = RemoteClient.send_keys(["WAKEUP"], 40, rem)
         if !ok(sent) { return sent }
-        let end = std.num.min(deadline, std.sys.Clock.now() + 1_500u64 * 1_000_000)
+        let end = std.num.min(nav.deadline, std.sys.Clock.now() + wake_timeout_ms * 1_000_000)
         let attempts: u64 = 0
-        while remaining(end) > 0 && attempts < 10u64 {
+        while remaining(end) > 0 && attempts < 500u64 {
             attempts += 1
-            let pause = std.num.min(remaining(end), 150u64)
+            let pause = std.num.min(remaining(end), 20u64)
             std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
-            let poll_ms = remaining(deadline)
+            let poll_ms = remaining(nav.deadline)
             if poll_ms == 0 { break }
             state = RemoteClient.get_state(poll_ms)
             if !field(state, "error").is_null() { return state }
             if field(state, "power").as_bool() == .Some(true) { break }
         }
+        // Only press POWER when explicitly opted in AND Bridge independently confirms no active UI.
+        if allow_power_toggle
+            && field(state, "connected").as_bool() == .Some(true)
+            && field(state, "power").as_bool() == .Some(false)
+        {
+            let probe_ms = std.num.min(remaining(nav.deadline), 400u64)
+            if probe_ms > 0u64 {
+                let probe_err = read_nodes(mut nav, probe_ms, false)
+                if probe_err.is_empty() && !nav.nodes.is_empty() {
+                    return failure("wake_unconfirmed")
+                }
+            }
+            let p_rem = remaining(nav.deadline)
+            if p_rem == 0 { return failure("timeout") }
+            let p_sent = RemoteClient.send_keys(["POWER"], 40, p_rem)
+            if !ok(p_sent) { return p_sent }
+            let p_end = std.num.min(nav.deadline, std.sys.Clock.now() + 2_500u64 * 1_000_000)
+            let p_attempts: u64 = 0
+            while remaining(p_end) > 0 && p_attempts < 250u64 {
+                p_attempts += 1
+                let pause = std.num.min(remaining(p_end), 20u64)
+                std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+                let poll_ms = remaining(nav.deadline)
+                if poll_ms == 0 { break }
+                state = RemoteClient.get_state(poll_ms)
+                if !field(state, "error").is_null() { return state }
+                if field(state, "power").as_bool() == .Some(true) { break }
+            }
+        }
     }
 
-    // Remote state is cached. A POWER toggle here could turn a slow TV back off.
+    // Remote state is cached. Never toggle POWER implicitly.
     if field(state, "connected").as_bool() != .Some(true) || field(state, "power").as_bool() != .Some(true) {
         return failure("wake_unconfirmed")
     }
     if field(state, "active_app").as_str() == .Some(DREAMX_PKG) {
-        let rem = remaining(deadline)
+        let rem = remaining(nav.deadline)
         if rem == 0 { return failure("timeout") }
         let sent = RemoteClient.send_keys(["BACK", "HOME"], 200, rem)
         if !ok(sent) { return sent }
-        let end = std.num.min(deadline, std.sys.Clock.now() + 1_500u64 * 1_000_000)
+        let end = std.num.min(nav.deadline, std.sys.Clock.now() + 1_500u64 * 1_000_000)
         let attempts: u64 = 0
-        while remaining(end) > 0 && attempts < 10u64 {
+        while remaining(end) > 0 && attempts < 75u64 {
             attempts += 1
-            let pause = std.num.min(remaining(end), 150u64)
+            let pause = std.num.min(remaining(end), 20u64)
             std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
-            let poll_ms = remaining(deadline)
+            let poll_ms = remaining(nav.deadline)
             if poll_ms == 0 { break }
             state = RemoteClient.get_state(poll_ms)
             if !field(state, "error").is_null() { return state }
@@ -378,6 +1013,101 @@ priv fn ensure_awake(deadline: u64) -> str needs { RemoteClient, std.sys.Clock }
     state
 }
 
+priv fn launch_deep_link(
+    mut nav: Navigation,
+    uri: str,
+    opts_val: Option<std.json.Value>,
+    default_wait: bool,
+) -> str needs { InspectionClient, RemoteClient, std.sys.Clock } {
+    let pkg = ""
+    let action = "VIEW"
+    let extras_json = "{}"
+    let has_extras = false
+    let dry_run = false
+    let wait_app = default_wait
+    let timeout_ms = 5_000u64
+    let allow_power_toggle = false
+    if opts_val is .Some(ov) && !ov.is_null() {
+        if !ov.is_object() { return failure("invalid_arguments") }
+        let doc = std.json.Doc.parse(ov.encode()) ?? return failure("invalid_arguments")
+        let it = doc.root().fields()
+        while it.next(doc.root()) is .Some(f) {
+            if f.key_eq("package") {
+                pkg = f.value.as_str() ?? return failure("invalid_arguments")
+            } else if f.key_eq("action") {
+                action = f.value.as_str() ?? return failure("invalid_arguments")
+            } else if f.key_eq("extras") {
+                if !f.value.is_object() { return failure("invalid_arguments") }
+                let raw_ex = (try std.bytes.to_str(f.value.raw_bytes())).ok() ?? return failure("invalid_arguments")
+                extras_json = raw_ex
+                has_extras = extras_json != "{}"
+            } else if f.key_eq("dry_run") {
+                dry_run = f.value.as_bool() ?? return failure("invalid_arguments")
+            } else if f.key_eq("wait") {
+                wait_app = f.value.as_bool() ?? return failure("invalid_arguments")
+            } else if f.key_eq("timeout_ms") {
+                timeout_ms = f.value.as_u64() ?? return failure("invalid_arguments")
+                if timeout_ms == 0u64 || timeout_ms > 20_000u64 { return failure("invalid_arguments") }
+            } else if f.key_eq("allow_power_toggle") {
+                allow_power_toggle = f.value.as_bool() ?? return failure("invalid_arguments")
+            } else {
+                return failure("invalid_arguments")
+            }
+        }
+    }
+    if action == "VIEW" && uri.is_empty() { return failure("invalid_arguments") }
+    if !dry_run {
+        let awake = ensure_awake(mut nav, allow_power_toggle, 1_500u64)
+        if !field(awake, "error").is_null() { return awake }
+    }
+    let rem = remaining(nav.deadline)
+    if rem == 0u64 { return failure("timeout") }
+    let body = std.bytes.Bytes.with_capacity(uri.len() + pkg.len() + extras_json.len() + 96u64)
+    body.push_str("{\"action\":")
+    std.json.push_str(mut body, action)
+    if !uri.is_empty() {
+        body.push_str(",\"uri\":")
+        std.json.push_str(mut body, uri)
+    }
+    if !pkg.is_empty() {
+        body.push_str(",\"packageName\":")
+        std.json.push_str(mut body, pkg)
+    }
+    if has_extras {
+        body.push_str(",\"extras\":")
+        body.push_str(extras_json)
+    }
+    body.push_str(",\"dryRun\":")
+    body.push_str(if dry_run { "true" } else { "false" })
+    body.push_byte('}')
+    let resp = InspectionClient.launch_intent(body.into_str_lossy(), rem)
+    let err = field(resp, "error").as_str() ?? ""
+    if (err == "inspection_unavailable" || err == "action_unsupported")
+        && !dry_run
+        && !uri.is_empty()
+        && pkg.is_empty()
+        && !has_extras
+        && action == "VIEW"
+    {
+        return RemoteClient.launch(uri, remaining(nav.deadline))
+    }
+    if !dry_run && wait_app && ok(resp) && resp.ends_with("}") {
+        let resolved = field(resp, "resolvedPackage").as_str() ?? ""
+        if !resolved.is_empty() {
+            let w_ms = std.num.min(timeout_ms, remaining(nav.deadline))
+            let confirmed = if w_ms > 0u64 {
+                let w = wait_until(mut nav, true, resolved, TextWaitOpts { timeout_ms: w_ms })
+                field(w, "error").is_null()
+            } else {
+                false
+            }
+            let prefix = resp[0u64..resp.len() - 1u64].clone()
+            return "$prefix,\"app_confirmed\":${if confirmed { "true" } else { "false" }}}"
+        }
+    }
+    resp
+}
+
 priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
     needs { InspectionClient, RemoteClient, SubtitleLookup, TvMemory, std.sys.Clock } {
     let ms = remaining(nav.deadline)
@@ -386,15 +1116,215 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
     let a = std.json.decode<Vec<std.json.Value>>(args) ?? return bad
     if method == "wait_for_focus" {
         let invalid = failure("invalid_focus_target")
-        if a.is_empty() || a.len() > 2 { return invalid }
+        if a.is_empty() || a.len() > 3 { return invalid }
         let label = a[0].as_str() ?? return invalid
-        let role = if a.len() == 2 && !a[1].is_null() { a[1].as_str() ?? return invalid } else { "" }
-        if label.is_empty() || (a.len() == 2 && !a[1].is_null() && role.is_empty()) { return invalid }
-        return wait_for_focus(mut nav, label, role)
+        if label.is_empty() { return invalid }
+        let role = ""
+        let timeout_ms = 2_000u64
+        if a.len() == 2 && !a[1].is_null() {
+            if a[1].is_str() {
+                role = a[1].as_str() ?? return invalid
+                if role.is_empty() { return invalid }
+            } else if a[1].as_u64() is .Some(t) {
+                if t == 0u64 || t > 20_000u64 { return bad }
+                timeout_ms = t
+            } else {
+                return invalid
+            }
+        } else if a.len() == 3 {
+            if !a[1].is_null() {
+                role = a[1].as_str() ?? return invalid
+                if role.is_empty() { return invalid }
+            }
+            let t = a[2].as_u64() ?? return bad
+            if t == 0u64 || t > 20_000u64 { return bad }
+            timeout_ms = t
+        }
+        return wait_for_focus(mut nav, label, role, timeout_ms)
     }
-    if method == "state" && a.is_empty() { return RemoteClient.get_state(ms) }
-    if method == "wake" && a.is_empty() { return ensure_awake(nav.deadline) }
+    if method == "state" && a.is_empty() {
+        let st = RemoteClient.get_state(ms)
+        remember_app_from_state(mut nav, st)
+        return st
+    }
+    if method == "wake" {
+        if a.len() > 1 { return bad }
+        let allow_power_toggle = false
+        let wake_timeout_ms = 1_500u64
+        if a.len() == 1 && !a[0].is_null() {
+            if !a[0].is_object() { return bad }
+            let opts = std.json.Doc.parse(a[0].encode()) ?? return bad
+            let it = opts.root().fields()
+            while it.next(opts.root()) is .Some(f) {
+                if f.key_eq("allow_power_toggle") {
+                    allow_power_toggle = f.value.as_bool() ?? return bad
+                } else if f.key_eq("timeout_ms") {
+                    let t = f.value.as_u64() ?? return bad
+                    if t < 500u64 || t > 10_000u64 { return bad }
+                    wake_timeout_ms = t
+                } else {
+                    return bad
+                }
+            }
+        }
+        let st = ensure_awake(mut nav, allow_power_toggle, wake_timeout_ms)
+        remember_app_from_state(mut nav, st)
+        return st
+    }
+    if method == "go_to" {
+        if a.is_empty() || a.len() > 2 { return bad }
+        let target = a[0].as_str() ?? return bad
+        let want_app = ""
+        let max_hops = 5u64
+        let timeout_ms = 8_000u64
+        let allow_power_toggle = false
+        if a.len() == 2 && !a[1].is_null() {
+            if !a[1].is_object() { return bad }
+            let opts = std.json.Doc.parse(a[1].encode()) ?? return bad
+            let it = opts.root().fields()
+            while it.next(opts.root()) is .Some(f) {
+                if f.key_eq("app") {
+                    want_app = f.value.as_str() ?? return bad
+                } else if f.key_eq("max_hops") {
+                    max_hops = f.value.as_u64() ?? return bad
+                    if max_hops == 0u64 || max_hops > 8u64 { return bad }
+                } else if f.key_eq("timeout_ms") {
+                    timeout_ms = f.value.as_u64() ?? return bad
+                    if timeout_ms == 0u64 || timeout_ms > 20_000u64 { return bad }
+                } else if f.key_eq("allow_power_toggle") {
+                    allow_power_toggle = f.value.as_bool() ?? return bad
+                } else {
+                    return bad
+                }
+            }
+        }
+        return go_to_target(mut nav, target, want_app, max_hops, std.num.min(timeout_ms, ms), allow_power_toggle)
+    }
+    if method == "nav_map" {
+        if a.len() > 1 { return bad }
+        let app_filter = if a.len() == 1 && !a[0].is_null() {
+            a[0].as_str() ?? return bad
+        } else {
+            let st = RemoteClient.get_state(ms)
+            remember_app_from_state(mut nav, st)
+            if nav.last_app.is_empty() { "*" } else { nav.last_app.clone() }
+        }
+        return TvMemory.nav_map(app_filter)
+    }
+    if method == "tag_screen" {
+        if a.len() != 1 { return bad }
+        let tag = a[0].as_str() ?? return bad
+        let st = RemoteClient.get_state(ms)
+        remember_app_from_state(mut nav, st)
+        if nav.focus_only || nav.nodes.is_empty() {
+            let err = read_nodes(mut nav, ms, false)
+            if !err.is_empty() { return err }
+        }
+        return TvMemory.nav_tag(nav.last_app, nav.nodes, tag)
+    }
+    if method == "apps" {
+        if a.len() > 1 { return bad }
+        let include_all = false
+        if a.len() == 1 && !a[0].is_null() {
+            if !a[0].is_object() { return bad }
+            let opts = std.json.Doc.parse(a[0].encode()) ?? return bad
+            let it = opts.root().fields()
+            while it.next(opts.root()) is .Some(f) {
+                if f.key_eq("all") {
+                    include_all = f.value.as_bool() ?? return bad
+                } else {
+                    return bad
+                }
+            }
+        }
+        return InspectionClient.get_apps(include_all, ms)
+    }
+    if method == "deep_link" {
+        if a.is_empty() || a.len() > 2 { return bad }
+        let uri = a[0].as_str() ?? return bad
+        let opts_opt: Option<std.json.Value> = if a.len() == 2 { .Some(a[1].clone()) } else { .None }
+        let resp = launch_deep_link(mut nav, uri, opts_opt, true)
+        if ok(resp) {
+            let resolved = field(resp, "resolvedPackage").as_str() ?? ""
+            if !resolved.is_empty() {
+                nav.last_app = resolved.clone()
+            }
+            if !uri.is_empty() && !resp.contains("\"dryRun\"") {
+                record_pending_nav(mut nav, NavAction { kind: "deep_link", value: uri, role: resolved })
+            }
+        }
+        return resp
+    }
     if method == "playback" && a.is_empty() { return InspectionClient.playback(ms) }
+    if method == "focus_info" && a.is_empty() { return focus_info(mut nav, ms) }
+    if method == "wait_for_playback" {
+        if a.is_empty() { return failure("missing_playback_expectation") }
+        if a.len() > 2 { return bad }
+        let timeout_ms = 2_500u64
+        if a.len() == 2 && !a[1].is_null() {
+            let t = a[1].as_u64() ?? return bad
+            if t == 0u64 || t > 20_000u64 { return bad }
+            timeout_ms = t
+        }
+        return wait_for_playback(a[0], nav.deadline, timeout_ms)
+    }
+    if method == "click_text" {
+        if a.is_empty() || a.len() > 2 { return bad }
+        let label = a[0].as_str() ?? return bad
+        if label.is_empty() { return bad }
+        let exact = false
+        let role = ""
+        let timeout_ms = 2_000u64
+        if a.len() == 2 && !a[1].is_null() {
+            if !a[1].is_object() { return bad }
+            let opts = std.json.Doc.parse(a[1].encode()) ?? return bad
+            let it = opts.root().fields()
+            while it.next(opts.root()) is .Some(f) {
+                if f.key_eq("exact") {
+                    exact = f.value.as_bool() ?? return bad
+                } else if f.key_eq("role") {
+                    role = f.value.as_str() ?? return bad
+                } else if f.key_eq("timeout_ms") {
+                    timeout_ms = f.value.as_u64() ?? return bad
+                    if timeout_ms == 0u64 || timeout_ms > 20_000u64 { return bad }
+                } else {
+                    return bad
+                }
+            }
+        }
+        return click_text(mut nav, label, exact, role, std.num.min(timeout_ms, ms))
+    }
+    if method == "move_to" {
+        if a.len() < 2 || a.len() > 3 { return bad }
+        let raw_dir = a[0].as_str() ?? return bad
+        let .Some(dir) = normalize_dpad_dir(raw_dir) else { return bad }
+        let label = a[1].as_str() ?? return bad
+        if label.is_empty() { return bad }
+        let max_steps = 12u64
+        let exact = false
+        let role = ""
+        let click = false
+        if a.len() == 3 && !a[2].is_null() {
+            if !a[2].is_object() { return bad }
+            let opts = std.json.Doc.parse(a[2].encode()) ?? return bad
+            let it = opts.root().fields()
+            while it.next(opts.root()) is .Some(f) {
+                if f.key_eq("max_steps") {
+                    max_steps = f.value.as_u64() ?? return bad
+                    if max_steps == 0u64 || max_steps > 30u64 { return bad }
+                } else if f.key_eq("exact") {
+                    exact = f.value.as_bool() ?? return bad
+                } else if f.key_eq("role") {
+                    role = f.value.as_str() ?? return bad
+                } else if f.key_eq("click") {
+                    click = f.value.as_bool() ?? return bad
+                } else {
+                    return bad
+                }
+            }
+        }
+        return move_to(mut nav, dir, label, max_steps, exact, role, click)
+    }
     if method == "find_quote" { return dispatch_find_quote(a, ms) }
     if method == "history" { return TvMemory.history(a) }
     if method == "timers" && a.is_empty() { return TvMemory.timers() }
@@ -423,11 +1353,13 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
     if method == "diff" && a.is_empty() {
         let err = read_nodes(mut nav, ms, false)
         if !err.is_empty() { return err }
+        observe_nav_if_ready(mut nav)
         return std.json.encode(format_diff(nav.prev_nodes, nav.nodes))
     }
     if method == "snapshot" && (a.is_empty() || (a.len() == 1 && a[0].is_object())) {
         let err = read_nodes(mut nav, ms, false)
         if !err.is_empty() { return err }
+        observe_nav_if_ready(mut nav)
         if a.len() == 1 {
             let want_diff = (a[0].get("diff") ?? .Null).as_bool() == .Some(true)
             if want_diff {
@@ -457,8 +1389,25 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
         let delay = if a.len() == 2 { a[1].as_u64() ?? return bad } else { 40u64 }
         if keys.is_empty() || keys.len() > 500 || delay > 5000 { return bad }
         if (keys.len() - 1) * delay >= ms { return failure("timeout") }
+        let pre_seq = InspectionClient.event_seq(EVENT_FOCUS)
         let sent = RemoteClient.send_keys(keys, delay, ms)
-        if ok(sent) { nav.key_sent_at = .Some(std.sys.Clock.now()) }
+        if ok(sent) {
+            nav.key_sent_at = .Some(std.sys.Clock.now())
+            nav.key_event_seq = pre_seq
+            nav.key_focus_waited = false
+            if keys.len() <= 3u64 && !nav.last_screen_id.is_empty() {
+                let all_nav = true
+                for k in keys {
+                    if !is_nav_key_name(k) {
+                        all_nav = false
+                        break
+                    }
+                }
+                if all_nav {
+                    record_pending_nav(mut nav, NavAction { kind: "keys", value: std.text.join(keys, ",") })
+                }
+            }
+        }
         return sent
     }
     if method == "wait_for_any_text" {
@@ -467,8 +1416,13 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
         for q in queries {
             if q.is_empty() { return bad }
         }
-        let timeout = if a.len() == 2 { a[1].as_u64() ?? return bad } else { ms }
-        return wait_until_any_text(mut nav, queries, std.num.min(timeout, ms))
+        let opts = if a.len() == 2 {
+            parse_text_wait_opts(a[1], ms) ?? return bad
+        } else {
+            TextWaitOpts { timeout_ms: ms }
+        }
+        opts.timeout_ms = std.num.min(opts.timeout_ms, ms)
+        return wait_until_any_text(mut nav, queries, opts)
     }
     if !a[0].is_str() { return bad }
     if method == "set_progress" && a.len() == 2 {
@@ -491,27 +1445,44 @@ priv fn dispatch(mut nav: Navigation, method: str, args: str) -> str
         return RemoteClient.send_text(arg, submit, ms)
     }
     if arg.is_empty() { return bad }
-    if method == "wait_for_app" || method == "wait_for_text" {
+    if method == "wait_for_app" {
         let timeout = if a.len() == 2 { a[1].as_u64() ?? return bad } else { ms }
-        return wait_until(mut nav, method == "wait_for_app", arg, std.num.min(timeout, ms))
+        if timeout == 0u64 || timeout > 20_000u64 { return bad }
+        let res = wait_until(mut nav, true, arg, TextWaitOpts { timeout_ms: std.num.min(timeout, ms) })
+        remember_app_from_state(mut nav, res)
+        return res
     }
-    if a.len() == 1 {
-        if method == "launch" {
-            let awake = ensure_awake(nav.deadline)
+    if method == "wait_for_text" {
+        let opts = if a.len() == 2 {
+            parse_text_wait_opts(a[1], ms) ?? return bad
+        } else {
+            TextWaitOpts { timeout_ms: ms }
+        }
+        opts.timeout_ms = std.num.min(opts.timeout_ms, ms)
+        return wait_until(mut nav, false, arg, opts)
+    }
+    if method == "launch" {
+        if arg.contains(":") {
+            let opts_opt: Option<std.json.Value> = if a.len() == 2 { .Some(a[1].clone()) } else { .None }
+            return launch_deep_link(mut nav, arg, opts_opt, false)
+        }
+        if a.len() == 1 {
+            let awake = ensure_awake(mut nav, false, 1_500u64)
             if !field(awake, "error").is_null() { return awake }
             let launch_ms = remaining(nav.deadline)
             if launch_ms == 0 { return failure("timeout") }
-            if !arg.contains(":") {
-                let direct = InspectionClient.launch_app(arg, launch_ms)
-                if ok(direct) { return direct }
-                let err = field(direct, "error").as_str() ?? ""
-                if err != "inspection_unavailable" && err != "action_unsupported" && err != "not_found" {
-                    return direct
-                }
+            let direct = InspectionClient.launch_app(arg, launch_ms)
+            if ok(direct) { return direct }
+            let err = field(direct, "error").as_str() ?? ""
+            if err != "inspection_unavailable" && err != "action_unsupported" && err != "not_found" {
+                return direct
             }
             return RemoteClient.launch(arg, remaining(nav.deadline))
         }
-        if method == "click" || method == "focus" { return act(mut nav, arg, method == "click") }
+        return bad
+    }
+    if a.len() == 1 && (method == "click" || method == "focus") {
+        return act(mut nav, arg, method == "click")
     }
     bad
 }

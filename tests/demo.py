@@ -64,12 +64,12 @@ async def demo(args: list[str], home: Path) -> int:
             action = await request.json()
             if action["id"] != screen:
                 return web.json_response({"ok": False})
-            if action["action"] == "click" and screen == "YouTube":
+            if action["action"] in ("click", "focus_and_click") and screen == "YouTube":
                 screen = "Search"
                 tv.send_ime_key_inject(
                     session, app_package=YOUTUBE, counter=2, field_counter=2
                 )
-            return web.json_response({"ok": True})
+            return web.json_response({"ok": True, "focused": True} if action["action"] == "focus_and_click" else {"ok": True})
         if request.path == "/playback":
             if asleep or scenario == "--no-media":
                 return web.json_response(

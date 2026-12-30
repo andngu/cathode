@@ -118,13 +118,13 @@ class ScreenshotCapturer(
                 softwareBitmap
             }
 
-            val output = ByteArrayOutputStream(64 * 1024)
+            val output = ExposedByteArrayOutputStream(64 * 1024)
             val compressed = targetBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)
             if (!compressed) {
                 return ScreenshotOutcome.Unavailable("Failed to JPEG-encode screenshot")
             }
 
-            val base64 = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+            val base64 = Base64.encodeToString(output.rawBuffer(), 0, output.size(), Base64.NO_WRAP)
             ScreenshotOutcome.Success(
                 dataBase64 = base64,
                 mimeType = MIME_TYPE_JPEG,
@@ -157,5 +157,9 @@ class ScreenshotCapturer(
             val targetHeight = max(1, (height * scale).roundToInt())
             return maxWidth to targetHeight
         }
+    }
+
+    private class ExposedByteArrayOutputStream(initialCapacity: Int) : ByteArrayOutputStream(initialCapacity) {
+        fun rawBuffer(): ByteArray = buf
     }
 }

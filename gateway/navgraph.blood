@@ -1,0 +1,850 @@
+/// Learned app navigation graph (`navgraph.json`).
+///
+/// Passively records structural screen fingerprints and verified transitions as agents navigate
+/// TV apps, then plans weighted shortest-path routes (`tv.go_to`) with drift detection, automatic
+/// 1-shot replanning, and stale-edge pruning.
+namespace cathode
+
+priv const NAV_MAX_LANDMARKS: u64 = 8u64
+priv const NAV_MAX_LANDMARK_LEN: u64 = 36u64
+priv const NAV_MAX_SCREENS: u64 = 128u64
+priv const NAV_MAX_EDGES: u64 = 512u64
+priv const NAV_MAX_TAG_LEN: u64 = 64u64
+priv const NAV_INF_COST: u64 = 1_000_000_000u64
+
+@derive(std.Json, Eq)
+priv struct NavScreen {
+    id: str
+    app: str
+    name: str
+    tags: Vec<str> = []
+    landmarks: Vec<str> = []
+    visits: u64 = 0u64
+    last_seen_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq)
+priv struct NavAction {
+    kind: str
+    value: str
+    role: str = ""
+}
+
+@derive(std.Json, Eq)
+priv struct NavEdge {
+    key: str
+    from_screen: str
+    to_screen: str
+    app: str
+    action: NavAction
+    hits: u64 = 0u64
+    fails: u64 = 0u64
+    avg_ms: u64 = 0u64
+    last_seen_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq)
+priv struct NavGraphData {
+    version: u32 = 1u32
+    screens: Vec<NavScreen> = []
+    edges: Vec<NavEdge> = []
+}
+
+priv struct NavGraphStore {
+    path: str
+    data: NavGraphData = NavGraphData {}
+    dirty: bool = false
+}
+
+priv struct PendingNavAction {
+    from_screen: str
+    from_app: str
+    action: NavAction
+    started_ns: u64
+}
+
+priv fn resolve_navgraph_path() -> str needs { std.sys.Env } {
+    if (std.sys.Env.var("CATHODE_NAVGRAPH") ?? "") == "off" { return "" }
+    let explicit = std.sys.Env.var("CATHODE_NAVGRAPH_PATH") ?? ""
+    if !explicit.is_empty() { return explicit }
+    let base = resolve_config_base_dir()
+    if base.is_empty() { "" } else { "$base/cathode/navgraph.json" }
+}
+
+priv fn load_navgraph_store(path: str) -> NavGraphStore needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        if path.is_empty() || !std.sys.Fs.exists(path)? {
+            return NavGraphStore { path: path.clone() }
+        }
+        let text = std.sys.Fs.read_text(path)?
+        let data = std.json.decode<NavGraphData>(text)?
+        NavGraphStore { path: path.clone(), data, dirty: false }
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("cathode: can't read $path. Navigation graph starts empty.")
+            NavGraphStore { path: path.clone() }
+        }
+    }
+}
+
+priv fn flush_navgraph_store(mut store: NavGraphStore) -> bool needs { std.sys.Fs } {
+    if !store.dirty || store.path.is_empty() { return false }
+    let encoded = std.json.encode(store.data)
+    let bytes = std.bytes.of_str(encoded)
+    let ok_write = try {
+        let parent = std.path.parent(store.path)?
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.Fs.write_atomic(store.path, bytes.view_of())?
+        true
+    } catch {
+        std.NotFound { .. } | std.sys.IoError { .. } => false,
+    }
+    if ok_write {
+        store.dirty = false
+    }
+    ok_write
+}
+
+priv fn clear_navgraph_in(mut store: NavGraphStore, app: str) -> bool needs { std.sys.Fs } {
+    if app.is_empty() || app == "*" {
+        store.data = NavGraphData {}
+        store.dirty = true
+    } else {
+        let kept_screens: Vec<NavScreen> = []
+        let kept_ids: Vec<str> = []
+        for s in store.data.screens {
+            if s.app != app {
+                kept_ids.push(s.id.clone())
+                kept_screens.push(s.clone())
+            }
+        }
+        let kept_edges: Vec<NavEdge> = []
+        for e in store.data.edges {
+            if e.app != app && vec_contains_str(kept_ids, e.from_screen) && vec_contains_str(kept_ids, e.to_screen) {
+                kept_edges.push(e.clone())
+            }
+        }
+        store.data.screens = kept_screens
+        store.data.edges = kept_edges
+        store.dirty = true
+    }
+    flush_navgraph_store(mut store)
+}
+
+priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn is_clock_or_number(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return true }
+    let up = std.text.upper(trimmed)
+    let body = if up.ends_with(" AM") || up.ends_with(" PM") {
+        trimmed[0u64..trimmed.len() - 3u64].trim().clone()
+    } else {
+        trimmed.clone()
+    }
+    if body.is_empty() { return true }
+    let saw_letter = false
+    for i in 0u64..body.len() {
+        let b = body.byte(i)
+        let is_digit = b >= '0' && b <= '9'
+        let is_punct = b == ':' || b == '.' || b == '-' || b == '/' || b == ',' || b == ' ' || b == '%'
+        if !is_digit && !is_punct {
+            saw_letter = true
+            break
+        }
+    }
+    !saw_letter
+}
+
+priv fn is_noise_landmark(raw: str) -> bool {
+    let clean = sanitize_label(raw).trim().clone()
+    if clean.is_empty() || clean.len() > NAV_MAX_LANDMARK_LEN { return true }
+    if clean.contains("•") || clean.contains("·") || clean.contains("|") { return true }
+    if clean.ends_with("%") { return true }
+    let up = std.text.upper(clean)
+    if up.contains("[RD+]") || up.contains("[TB]") || up.contains("[TB+]") || up.contains("[AD+]") || up.contains("[PM+]") {
+        return true
+    }
+    if up.contains(" GB") || up.contains(" MB") || up.contains(" KB") { return true }
+    if is_clock_or_number(clean) { return true }
+    false
+}
+
+priv fn is_learnable_click_label(label: str) -> bool {
+    !is_noise_landmark(label)
+}
+
+priv fn extract_landmarks(nodes: Vec<Node>) -> Vec<str> {
+    let tier1: Vec<str> = []
+    let tier2: Vec<str> = []
+    let tier3: Vec<str> = []
+    for node in nodes {
+        let clean = sanitize_label(node.label).trim().clone()
+        if is_noise_landmark(clean) { continue }
+        if node.role == "textbox" {
+            let keyed = "textbox:$clean"
+            if !vec_contains_str(tier1, keyed) {
+                tier1.push(keyed)
+            }
+        } else if node.clickable || node.focusable {
+            if !vec_contains_str(tier2, clean) {
+                tier2.push(clean)
+            }
+        } else {
+            if !vec_contains_str(tier3, clean) {
+                tier3.push(clean)
+            }
+        }
+    }
+    tier1.sort()
+    tier2.sort()
+    tier3.sort()
+    let picked: Vec<str> = []
+    for item in tier1 {
+        if picked.len() >= NAV_MAX_LANDMARKS { break }
+        if !vec_contains_str(picked, item) { picked.push(item.clone()) }
+    }
+    for item in tier2 {
+        if picked.len() >= NAV_MAX_LANDMARKS { break }
+        if !vec_contains_str(picked, item) { picked.push(item.clone()) }
+    }
+    for item in tier3 {
+        if picked.len() >= NAV_MAX_LANDMARKS { break }
+        if !vec_contains_str(picked, item) { picked.push(item.clone()) }
+    }
+    picked.sort()
+    picked
+}
+
+priv fn compute_screen_id(app: str, landmarks: Vec<str>) -> str {
+    let joined = "$app\n${std.text.join(landmarks, "\n")}"
+    let bytes = std.bytes.of_str(joined)
+    let digest = std.crypto.sha256(bytes.view_of())
+    let hex = std.enc.hex_32(digest)
+    "$app#${hex[0u64..12u64].clone()}"
+}
+
+priv fn strip_textbox_prefix(landmark: str) -> str {
+    if landmark.starts_with("textbox:") {
+        landmark[8u64..landmark.len()].clone()
+    } else {
+        landmark.clone()
+    }
+}
+
+priv fn infer_screen_name(landmarks: Vec<str>) -> str {
+    for lm in landmarks {
+        if lm.starts_with("textbox:") {
+            return "Search (${strip_textbox_prefix(lm)})"
+        }
+    }
+    if landmarks.is_empty() { return "Screen" }
+    let parts: Vec<str> = []
+    let limit = std.num.min(landmarks.len(), 3u64)
+    for i in 0u64..limit {
+        parts.push(landmarks[i].clone())
+    }
+    std.text.join(parts, " / ")
+}
+
+priv fn merge_landmarks(existing: Vec<str>, incoming: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for lm in existing {
+        if !vec_contains_str(out, lm) { out.push(lm.clone()) }
+    }
+    for lm in incoming {
+        if out.len() >= NAV_MAX_LANDMARKS { break }
+        if !vec_contains_str(out, lm) { out.push(lm.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn find_screen_index_by_id(data: NavGraphData, screen_id: str) -> Option<u64> {
+    for i in 0u64..data.screens.len() {
+        if data.screens[i].id == screen_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_matching_screen_index(
+    data: NavGraphData,
+    app: str,
+    screen_id: str,
+    landmarks: Vec<str>,
+) -> Option<u64> {
+    if find_screen_index_by_id(data, screen_id) is .Some(idx) {
+        return .Some(idx)
+    }
+    let best_idx: Option<u64> = .None
+    let best_shared = 0u64
+    let best_union = 1u64
+    for i in 0u64..data.screens.len() {
+        let s = data.screens[i]
+        if s.app != app { continue }
+        let shared = 0u64
+        let textbox_match = false
+        for lm in landmarks {
+            if vec_contains_str(s.landmarks, lm) {
+                shared += 1u64
+                if lm.starts_with("textbox:") {
+                    textbox_match = true
+                }
+            }
+        }
+        let union = s.landmarks.len() + landmarks.len() - shared
+        if union == 0u64 { continue }
+        let qualifies = textbox_match || (shared >= 2u64 && shared * 5u64 >= union * 3u64)
+        if qualifies {
+            if best_idx is .None || shared * best_union > best_shared * union {
+                best_idx = .Some(i)
+                best_shared = shared
+                best_union = union
+            }
+        }
+    }
+    best_idx
+}
+
+priv fn make_edge_key(from_screen: str, to_screen: str, action: NavAction) -> str {
+    "$from_screen|${action.kind}|${action.value}|${action.role}|$to_screen"
+}
+
+priv fn evict_screens_if_full(mut data: NavGraphData) {
+    while data.screens.len() >= NAV_MAX_SCREENS {
+        let oldest_idx = 0u64
+        let oldest_ms = data.screens[0u64].last_seen_ms
+        for i in 1u64..data.screens.len() {
+            if data.screens[i].last_seen_ms < oldest_ms {
+                oldest_ms = data.screens[i].last_seen_ms
+                oldest_idx = i
+            }
+        }
+        let drop_id = data.screens[oldest_idx].id.clone()
+        let next_screens: Vec<NavScreen> = []
+        for i in 0u64..data.screens.len() {
+            if i != oldest_idx { next_screens.push(data.screens[i].clone()) }
+        }
+        let next_edges: Vec<NavEdge> = []
+        for e in data.edges {
+            if e.from_screen != drop_id && e.to_screen != drop_id {
+                next_edges.push(e.clone())
+            }
+        }
+        data.screens = next_screens
+        data.edges = next_edges
+    }
+}
+
+priv fn evict_edges_if_full(mut data: NavGraphData) {
+    while data.edges.len() >= NAV_MAX_EDGES {
+        let drop_idx = 0u64
+        let drop_hits = data.edges[0u64].hits
+        let drop_ms = data.edges[0u64].last_seen_ms
+        for i in 1u64..data.edges.len() {
+            let e = data.edges[i]
+            if e.hits < drop_hits || (e.hits == drop_hits && e.last_seen_ms < drop_ms) {
+                drop_idx = i
+                drop_hits = e.hits
+                drop_ms = e.last_seen_ms
+            }
+        }
+        let next_edges: Vec<NavEdge> = []
+        for i in 0u64..data.edges.len() {
+            if i != drop_idx { next_edges.push(data.edges[i].clone()) }
+        }
+        data.edges = next_edges
+    }
+}
+
+priv fn upsert_screen(mut store: NavGraphStore, app: str, nodes: Vec<Node>, now_ms: u64) -> str {
+    if app.is_empty() { return "" }
+    let landmarks = extract_landmarks(nodes)
+    if landmarks.is_empty() { return "" }
+    let raw_id = compute_screen_id(app, landmarks)
+    let idx_opt = find_matching_screen_index(store.data, app, raw_id, landmarks)
+    match idx_opt {
+        .Some(idx) => {
+            store.data.screens[idx].visits += 1u64
+            store.data.screens[idx].last_seen_ms = now_ms
+            let merged = merge_landmarks(store.data.screens[idx].landmarks, landmarks)
+            store.data.screens[idx].landmarks = merged
+            store.dirty = true
+            store.data.screens[idx].id.clone()
+        }
+        .None => {
+            evict_screens_if_full(mut store.data)
+            let name = infer_screen_name(landmarks)
+            store.data.screens.push(NavScreen {
+                id: raw_id.clone(),
+                app: app.clone(),
+                name,
+                tags: [],
+                landmarks,
+                visits: 1u64,
+                last_seen_ms: now_ms,
+            })
+            store.dirty = true
+            raw_id
+        }
+    }
+}
+
+priv fn nav_record_observation(
+    mut store: NavGraphStore,
+    app: str,
+    nodes: Vec<Node>,
+    pending: Option<PendingNavAction>,
+    now_ms: u64,
+    elapsed_ms: u64,
+) -> str {
+    let curr_id = upsert_screen(mut store, app, nodes, now_ms)
+    if curr_id.is_empty() { return "" }
+    if pending is .Some(p) && !p.from_screen.is_empty() && p.from_screen != curr_id {
+        let key = make_edge_key(p.from_screen, curr_id, p.action)
+        let updated = false
+        for i in 0u64..store.data.edges.len() {
+            if store.data.edges[i].key == key {
+                store.data.edges[i].hits += 1u64
+                store.data.edges[i].fails = 0u64
+                let prev = store.data.edges[i].avg_ms
+                store.data.edges[i].avg_ms = if prev == 0u64 {
+                    elapsed_ms
+                } else {
+                    (prev * 3u64 + elapsed_ms) / 4u64
+                }
+                store.data.edges[i].last_seen_ms = now_ms
+                updated = true
+                break
+            }
+        }
+        if !updated {
+            evict_edges_if_full(mut store.data)
+            store.data.edges.push(NavEdge {
+                key,
+                from_screen: p.from_screen.clone(),
+                to_screen: curr_id.clone(),
+                app: app.clone(),
+                action: p.action.clone(),
+                hits: 1u64,
+                fails: 0u64,
+                avg_ms: elapsed_ms,
+                last_seen_ms: now_ms,
+            })
+        }
+        store.dirty = true
+    }
+    curr_id
+}
+
+priv fn is_valid_nav_tag(tag: str) -> bool {
+    let t = tag.trim()
+    if t.is_empty() || t.len() > NAV_MAX_TAG_LEN { return false }
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn nav_add_tag(
+    mut store: NavGraphStore,
+    app: str,
+    nodes: Vec<Node>,
+    raw_tag: str,
+    now_ms: u64,
+) -> Result<NavScreen, str> {
+    if app.is_empty() { return .Err("active_app_unknown") }
+    let tag = raw_tag.trim().clone()
+    if !is_valid_nav_tag(tag) { return .Err("invalid_arguments") }
+    let screen_id = upsert_screen(mut store, app, nodes, now_ms)
+    if screen_id.is_empty() { return .Err("empty_screen") }
+    let tag_lower = std.text.lower(tag)
+    // Keep tags unique per app by removing matching aliases from sibling screens.
+    for i in 0u64..store.data.screens.len() {
+        if store.data.screens[i].app != app { continue }
+        if store.data.screens[i].id == screen_id { continue }
+        let kept: Vec<str> = []
+        for existing in store.data.screens[i].tags {
+            if std.text.lower(existing) != tag_lower {
+                kept.push(existing.clone())
+            }
+        }
+        store.data.screens[i].tags = kept
+    }
+    let .Some(idx) = find_screen_index_by_id(store.data, screen_id) else {
+        return .Err("empty_screen")
+    }
+    if !vec_contains_ci(store.data.screens[idx].tags, tag_lower) {
+        store.data.screens[idx].tags.push(tag)
+    }
+    store.dirty = true
+    .Ok(store.data.screens[idx].clone())
+}
+
+// Helper for case-insensitive tag lookup without relying on iterator extensions.
+priv fn vec_contains_ci(items: Vec<str>, needle_lower: str) -> bool {
+    for item in items {
+        if std.text.lower(item) == needle_lower { return true }
+    }
+    false
+}
+
+priv fn nav_apply_feedback(
+    mut store: NavGraphStore,
+    edge_key: str,
+    succeeded: bool,
+    elapsed_ms: u64,
+    now_ms: u64,
+) {
+    let prune_idx: Option<u64> = .None
+    for i in 0u64..store.data.edges.len() {
+        if store.data.edges[i].key != edge_key { continue }
+        if succeeded {
+            store.data.edges[i].hits += 1u64
+            store.data.edges[i].fails = 0u64
+            let prev = store.data.edges[i].avg_ms
+            store.data.edges[i].avg_ms = if prev == 0u64 {
+                elapsed_ms
+            } else {
+                (prev * 3u64 + elapsed_ms) / 4u64
+            }
+        } else {
+            store.data.edges[i].fails += 1u64
+            if store.data.edges[i].fails >= 3u64 && store.data.edges[i].fails > store.data.edges[i].hits {
+                prune_idx = .Some(i)
+            }
+        }
+        store.data.edges[i].last_seen_ms = now_ms
+        store.dirty = true
+        break
+    }
+    if prune_idx is .Some(drop_i) {
+        let next_edges: Vec<NavEdge> = []
+        for i in 0u64..store.data.edges.len() {
+            if i != drop_i { next_edges.push(store.data.edges[i].clone()) }
+        }
+        store.data.edges = next_edges
+    }
+}
+
+priv fn screen_has_exact_target(screen: NavScreen, target: str) -> bool {
+    let t = target.trim()
+    if t.is_empty() { return false }
+    if screen.id == t { return true }
+    let t_lower = std.text.lower(t)
+    vec_contains_ci(screen.tags, t_lower)
+}
+
+priv fn screen_matches_target(screen: NavScreen, target: str) -> bool {
+    let t = target.trim()
+    if t.is_empty() { return false }
+    if screen_has_exact_target(screen, t) { return true }
+    let t_lower = std.text.lower(t)
+    if std.text.lower(screen.name) == t_lower { return true }
+    for lm in screen.landmarks {
+        let bare = std.text.lower(strip_textbox_prefix(lm))
+        if bare == t_lower { return true }
+        if t_lower.len() >= 3u64 && bare.contains(t_lower) { return true }
+    }
+    false
+}
+
+priv fn nav_app_has_exact_target(data: NavGraphData, app: str, target: str) -> bool {
+    for s in data.screens {
+        if (!app.is_empty() && s.app != app) { continue }
+        if screen_has_exact_target(s, target) { return true }
+    }
+    false
+}
+
+priv fn screen_is_goal(screen: NavScreen, target: str, require_exact: bool) -> bool {
+    if require_exact {
+        screen_has_exact_target(screen, target)
+    } else {
+        screen_matches_target(screen, target)
+    }
+}
+
+priv fn nodes_match_target_now(nodes: Vec<Node>, target: str) -> bool {
+    let t = target.trim()
+    if t.is_empty() { return false }
+    let t_lower = std.text.lower(t)
+    let landmarks = extract_landmarks(nodes)
+    for lm in landmarks {
+        let bare = std.text.lower(strip_textbox_prefix(lm))
+        if bare == t_lower { return true }
+        if t_lower.len() >= 3u64 && lm.starts_with("textbox:") && bare.contains(t_lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn edge_is_usable(edge: NavEdge, skip_edge_key: str) -> bool {
+    if !skip_edge_key.is_empty() && edge.key == skip_edge_key { return false }
+    if edge.fails >= 3u64 && edge.fails > edge.hits { return false }
+    true
+}
+
+priv fn edge_cost(edge: NavEdge) -> u64 {
+    let base = match edge.action.kind {
+        "deep_link" => 40u64,
+        "click_text" => 80u64,
+        _ => 100u64,
+    }
+    base + edge.fails * 250u64 + std.num.min(edge.avg_ms / 20u64, 100u64)
+}
+
+priv fn nav_find_deep_link_to_app(data: NavGraphData, app: str, target: str) -> Option<NavEdge> {
+    let best: Option<NavEdge> = .None
+    let best_cost = NAV_INF_COST
+    for e in data.edges {
+        if e.app != app || e.action.kind != "deep_link" { continue }
+        if !edge_is_usable(e, "") { continue }
+        let .Some(to_idx) = find_screen_index_by_id(data, e.to_screen) else { continue }
+        if !target.is_empty() && !screen_matches_target(data.screens[to_idx], target) { continue }
+        let c = edge_cost(e)
+        if c < best_cost {
+            best_cost = c
+            best = .Some(e.clone())
+        }
+    }
+    best
+}
+
+priv fn nav_find_path(
+    data: NavGraphData,
+    app: str,
+    from_screen: str,
+    target: str,
+    max_hops: u64,
+    skip_edge_key: str,
+) -> Option<Vec<NavEdge>> {
+    if from_screen.is_empty() || target.trim().is_empty() {
+        return .None
+    }
+    let .Some(start_idx) = find_screen_index_by_id(data, from_screen) else {
+        return .None
+    }
+    let require_exact = nav_app_has_exact_target(data, app, target)
+    if data.screens[start_idx].app == app && screen_is_goal(data.screens[start_idx], target, require_exact) {
+        return .Some([])
+    }
+    if max_hops == 0u64 {
+        return .None
+    }
+    let n = data.screens.len()
+    let dist: Vec<u64> = []
+    let hops: Vec<u64> = []
+    let visited: Vec<bool> = []
+    let prev_edge: Vec<i64> = []
+    let prev_node: Vec<i64> = []
+    for _ in 0u64..n {
+        dist.push(NAV_INF_COST)
+        hops.push(0u64)
+        visited.push(false)
+        prev_edge.push(-1i64)
+        prev_node.push(-1i64)
+    }
+    dist[start_idx] = 0u64
+
+    let goal_idx: Option<u64> = .None
+    loop {
+        let u_opt: Option<u64> = .None
+        let u_dist = NAV_INF_COST
+        for i in 0u64..n {
+            if !visited[i] && dist[i] < u_dist {
+                u_dist = dist[i]
+                u_opt = .Some(i)
+            }
+        }
+        let .Some(u) = u_opt else { break }
+        visited[u] = true
+        if u != start_idx && data.screens[u].app == app && screen_is_goal(data.screens[u], target, require_exact) {
+            goal_idx = .Some(u)
+            break
+        }
+        if hops[u] >= max_hops { continue }
+        let u_id = data.screens[u].id.clone()
+        for ei in 0u64..data.edges.len() {
+            let e = data.edges[ei]
+            if e.from_screen != u_id { continue }
+            if !app.is_empty() && e.app != app { continue }
+            if !edge_is_usable(e, skip_edge_key) { continue }
+            let .Some(v) = find_screen_index_by_id(data, e.to_screen) else { continue }
+            if visited[v] { continue }
+            let alt = dist[u] + edge_cost(e)
+            if alt < dist[v] {
+                dist[v] = alt
+                hops[v] = hops[u] + 1u64
+                prev_edge[v] = ei.to_i64()
+                prev_node[v] = u.to_i64()
+            }
+        }
+    }
+
+    let .Some(g) = goal_idx else { return .None }
+    let rev: Vec<NavEdge> = []
+    let curr = g.to_i64()
+    while curr != start_idx.to_i64() && curr >= 0i64 {
+        let ei = prev_edge[curr.to_u64()]
+        if ei < 0i64 { return .None }
+        rev.push(data.edges[ei.to_u64()].clone())
+        curr = prev_node[curr.to_u64()]
+    }
+    let path: Vec<NavEdge> = []
+    let ri = rev.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        path.push(rev[ri].clone())
+    }
+    .Some(path)
+}
+
+priv fn navgraph_map_json(data: NavGraphData, app_filter: str) -> str {
+    let show_all = app_filter.is_empty() || app_filter == "*"
+    let screens: Vec<NavScreen> = []
+    for s in data.screens {
+        if show_all || s.app == app_filter {
+            screens.push(s.clone())
+        }
+    }
+    let edges: Vec<NavEdge> = []
+    for e in data.edges {
+        if show_all || e.app == app_filter {
+            edges.push(e.clone())
+        }
+    }
+    "{\"screens\":${std.json.encode(screens)},\"edges\":${std.json.encode(edges)}}"
+}
+
+priv fn navgraph_format_text(data: NavGraphData, app_filter: str) -> str {
+    let show_all = app_filter.is_empty() || app_filter == "*"
+    let screens: Vec<NavScreen> = []
+    for s in data.screens {
+        if show_all || s.app == app_filter {
+            screens.push(s.clone())
+        }
+    }
+    if screens.is_empty() {
+        return if show_all { "(no learned screens yet)" } else { "(no learned screens for $app_filter)" }
+    }
+    let out = ""
+    for s in screens {
+        let tag_str = if s.tags.is_empty() { "" } else { " [${std.text.join(s.tags, ", ")}]" }
+        out = "$out${s.app}  ${s.id}  ${s.name}$tag_str (visits=${s.visits})\n"
+        for e in data.edges {
+            if e.from_screen != s.id { continue }
+            let target_name = match find_screen_index_by_id(data, e.to_screen) {
+                .Some(ti) => data.screens[ti].name.clone(),
+                .None => e.to_screen.clone(),
+            }
+            out = "$out  --${e.action.kind}(${e.action.value})--> $target_name (${e.to_screen}) [hits=${e.hits}, fails=${e.fails}, avg=${e.avg_ms}ms]\n"
+        }
+    }
+    out
+}
+
+priv fn navgraph_markdown(data: NavGraphData) -> str {
+    let out = "# Learned App Navigation Graph\n\n"
+    if data.screens.is_empty() {
+        return "${out}No screens have been learned yet. As agents navigate with `tv.click_text`, `tv.keys`, `tv.deep_link`, and `tv.snapshot`, Cathode automatically maps transitions here.\n\nUse `tv.go_to(target, {app?, max_hops?})` to jump along learned shortest paths, `tv.tag_screen(tag)` to name the current screen, and `cathode graph show|clear` from the CLI.\n"
+    }
+    out = "${out}Known screens (${data.screens.len()}) and verified transitions (${data.edges.len()}):\n\n```\n${navgraph_format_text(data, "*")}\n```\n"
+    out
+}
+
+test "navgraph: landmarks filter noise and preserve textbox and nav controls" {
+    let nodes: Vec<Node> = [
+        Node { ref: "@e1", label: "4:44 PM", role: "text", clickable: false, focusable: false, focused: false, bounds: [0, 0, 50, 20] },
+        Node { ref: "@e2", label: "96%", role: "progressbar", clickable: false, focusable: false, focused: false, bounds: [0, 0, 50, 20] },
+        Node { ref: "@e3", label: "FHD • 2.5 GB • [TB]", role: "button", clickable: true, focusable: true, focused: false, bounds: [0, 0, 50, 20] },
+        Node { ref: "@e4", label: "Search movies & series", role: "textbox", clickable: true, focusable: true, focused: true, bounds: [0, 0, 100, 40] },
+        Node { ref: "@e5", label: "Clear search", role: "button", clickable: true, focusable: true, focused: false, bounds: [0, 0, 100, 40] },
+    ]
+    let lms = extract_landmarks(nodes)
+    assert lms.len() == 2u64
+    assert vec_contains_str(lms, "textbox:Search movies & series")
+    assert vec_contains_str(lms, "Clear search")
+    assert infer_screen_name(lms) == "Search (Search movies & series)"
+}
+
+test "navgraph: passive learning, fuzzy match, tagging, shortest path, replan, and pruning" {
+    let store = NavGraphStore { path: "" }
+    let home_nodes: Vec<Node> = [
+        Node { ref: "@e1", label: "Home", role: "button", clickable: true, focusable: true, focused: true, bounds: [0, 0, 10, 10] },
+        Node { ref: "@e2", label: "Search", role: "button", clickable: true, focusable: true, focused: false, bounds: [0, 0, 10, 10] },
+        Node { ref: "@e3", label: "Settings", role: "button", clickable: true, focusable: true, focused: false, bounds: [0, 0, 10, 10] },
+    ]
+    let search_nodes: Vec<Node> = [
+        Node { ref: "@e1", label: "Search movies & series", role: "textbox", clickable: true, focusable: true, focused: true, bounds: [0, 0, 10, 10] },
+        Node { ref: "@e2", label: "Filters", role: "button", clickable: true, focusable: true, focused: false, bounds: [0, 0, 10, 10] },
+    ]
+    let filter_nodes: Vec<Node> = [
+        Node { ref: "@e1", label: "Genres", role: "button", clickable: true, focusable: true, focused: true, bounds: [0, 0, 10, 10] },
+        Node { ref: "@e2", label: "Year", role: "button", clickable: true, focusable: true, focused: false, bounds: [0, 0, 10, 10] },
+    ]
+    let home_id = nav_record_observation(mut store, "com.nuvio.tv", home_nodes, .None, 1000u64, 0u64)
+    // Fuzzy match home with 1 extra tile (3/4 = 0.75 >= 0.60) keeps same screen ID.
+    let home_nodes_v2 = home_nodes.clone()
+    home_nodes_v2.push(Node { ref: "@e4", label: "Library", role: "button", clickable: true, focusable: true, focused: false, bounds: [0, 0, 10, 10] })
+    assert nav_record_observation(mut store, "com.nuvio.tv", home_nodes_v2, .None, 1500u64, 0u64) == home_id
+
+    let p1 = PendingNavAction { from_screen: home_id.clone(), from_app: "com.nuvio.tv", action: NavAction { kind: "click_text", value: "Search", role: "button" }, started_ns: 0u64 }
+    let search_id = nav_record_observation(mut store, "com.nuvio.tv", search_nodes, .Some(p1), 2000u64, 120u64)
+    let p2 = PendingNavAction { from_screen: search_id.clone(), from_app: "com.nuvio.tv", action: NavAction { kind: "click_text", value: "Filters", role: "button" }, started_ns: 0u64 }
+    let filter_id = nav_record_observation(mut store, "com.nuvio.tv", filter_nodes, .Some(p2), 3000u64, 140u64)
+
+    // Alternate direct deep_link edge from Home -> Filters should beat 2-hop click_text path.
+    let p_dl = PendingNavAction { from_screen: home_id.clone(), from_app: "com.nuvio.tv", action: NavAction { kind: "deep_link", value: "nuvio://filters", role: "com.nuvio.tv" }, started_ns: 0u64 }
+    assert nav_record_observation(mut store, "com.nuvio.tv", filter_nodes, .Some(p_dl), 3500u64, 80u64) == filter_id
+
+    let tagged = nav_add_tag(mut store, "com.nuvio.tv", filter_nodes, "filters", 3600u64)
+    assert tagged is .Ok(_)
+
+    let best = nav_find_path(store.data, "com.nuvio.tv", home_id, "filters", 5u64, "")
+    assert best is .Some(p) && p.len() == 1u64 && p[0].action.kind == "deep_link"
+
+    // Skipping deep_link edge replans over 2-hop click_text path.
+    let skip_key = make_edge_key(home_id, filter_id, NavAction { kind: "deep_link", value: "nuvio://filters", role: "com.nuvio.tv" })
+    let replanned = nav_find_path(store.data, "com.nuvio.tv", home_id, "filters", 5u64, skip_key)
+    assert replanned is .Some(p2_path) && p2_path.len() == 2u64
+
+    // 3 consecutive failures prune the stale edge automatically.
+    nav_apply_feedback(mut store, skip_key, false, 100u64, 4000u64)
+    nav_apply_feedback(mut store, skip_key, false, 100u64, 4100u64)
+    nav_apply_feedback(mut store, skip_key, false, 100u64, 4200u64)
+    let after_prune = nav_find_path(store.data, "com.nuvio.tv", home_id, "filters", 5u64, "")
+    assert after_prune is .Some(pp) && pp.len() == 2u64
+}
+
+test "navgraph: persistence round-trip and clear work cleanly" {
+    let dir = "/tmp/cathode-navgraph-test"
+    let path = "$dir/navgraph.json"
+    provide { std.sys.Host } {
+        let _ = remove_test_dir(dir)
+        let store = load_navgraph_store(path)
+        let nodes: Vec<Node> = [
+            Node { ref: "@e1", label: "FAVORITES", role: "text", clickable: false, focusable: false, focused: false, bounds: [0, 0, 10, 10] },
+            Node { ref: "@e2", label: "Nuvio", role: "button", clickable: true, focusable: true, focused: true, bounds: [0, 0, 10, 10] },
+        ]
+        let _ = nav_record_observation(mut store, "dev.cathode.launcher", nodes, .None, 1000u64, 0u64)
+        assert flush_navgraph_store(mut store)
+        let reloaded = load_navgraph_store(path)
+        assert reloaded.data.screens.len() == 1u64
+        assert navgraph_map_json(reloaded.data, "dev.cathode.launcher").contains("Nuvio")
+        assert clear_navgraph_in(mut reloaded, "dev.cathode.launcher")
+        assert reloaded.data.screens.is_empty()
+        let _ = remove_test_dir(dir)
+    }
+}

@@ -235,7 +235,7 @@ Timers are saved in `~/.config/cathode/timers.json` and survive a restart.
 
 All three take an optional `device`.
 
-- **tv_state** returns cached power, active app, volume, mute and connection state, the names of saved macros, and any off timers. Disconnected values can be stale or null.
+- **tv_state** returns cached power, active app, volume, mute and connection state, the names of saved macros, and any off timers. Pass `include_screen=true` (or `cathode state --screen`) when awake to also return `playback`, `focus`, and compact `screen` in one call. Disconnected values can be stale or null.
 - **tv_eval** takes `code` (or `macro` to replay a saved local macro) and optional `args` (exposed as the global `args` table), `save_as` (save `code` to `~/.config/cathode/macros/<name>.lua` on success), `include_diff` (append a compact post-eval UI diff), and `timeout_ms` (default 10000, maximum 20000). It returns `result`, `logs` and `elapsed_ms`. Only one script can run at a time, across all TVs.
 - **tv_screenshot** takes optional `max_width` (default 1280, maximum 4096). It returns an MCP image. Protected video surfaces may appear black.
 
@@ -259,8 +259,11 @@ return {ok=false, reason="No clickable title"}
 | `tv.state()` | Return cached state |
 | `tv.doctor()` | Read readiness, focus and next action. Refreshes snapshot refs. |
 | `tv.wake()` | Wake the TV if sleeping and wait until awake |
+| `tv.open(pkg, ms?)` | Wake if needed, skip launch when already in `pkg`, otherwise launch and wait for app |
 | `tv.launch(target)` | Requires linked Remote and confirmed power. Verify foreground with `tv.wait_for_app`. Dispatch a package ID through the Bridge, or through Remote v2 if that fails. Deep links always use Remote v2. Support depends on the app and TV. |
 | `tv.keys({"HOME","RIGHT"}, 40)` | Send up to 500 keys, with a default 40 ms delay between keys |
+| `tv.focus_info()` | Fast single-node focused check via `GET /tree?focus=true` (returns node or `nil`) |
+| `tv.move_to(dir, label, opts?)` | Step `RIGHT`/`LEFT`/`UP`/`DOWN` via event-driven focus reads until `label` matches (`max_steps=12`, `exact=false`, `role?`, `click=false`) |
 | `tv.wait_for_focus(label, role?)` | Return the freshly focused node matching exactly. Waits up to two seconds within the eval deadline, expires previous refs, and stops on ambiguous focus. |
 | `tv.text(text, submit)` | Send IME text and optionally press Enter |
 | `tv.sleep(ms)` | Sleep within the remaining deadline |
@@ -268,13 +271,15 @@ return {ok=false, reason="No clickable title"}
 | `tv.mark_screen()` | Remember the current picture. Call it before the keys whose effect you want to see |
 | `tv.wait_for_visual_change(ms?, min_percent?)` | Compare screenshots with the marked picture and return `{changed, percent, area}`, for apps that expose no useful UI tree. Playing video always counts as a change. |
 | `tv.snapshot()` | Return visible nodes with short refs, label, role, focus flags, clickability, bounds and optional range |
-| `tv.snapshot({compact=true})` | Return a compact line-per-node summary of the visible tree |
+| `tv.snapshot({compact=true})` | Return a compact line-per-node summary of the visible tree (includes role tags for interactive inputs) |
+| `tv.find(query, opts?)` | Filter `opts.nodes` or a fresh snapshot by text, `exact`, `role`, `clickable`, `focusable`, `focused` |
 | `tv.diff()` | Return a compact diff of UI nodes added or changed since the previous snapshot |
-| `tv.focus(ref)`, `tv.click(ref)` | Act on the latest snapshot. Click tries focus where supported and falls back to CENTER only after a rejected click and confirmed focus. |
+| `tv.focus(ref)`, `tv.click(ref)` | Act on the latest snapshot. Click uses atomic `focus_and_click` on newer Bridges (falling back to `focus` + `click` on older ones) and falls back to CENTER only after a rejected click and confirmed focus. |
+| `tv.click_text(label, opts?)` | Wait for a matching visible node (`exact=false`, `role?`, `timeout_ms=2000`) and click it |
 | `tv.set_progress(ref, val)` | Set a slider or seekbar node's progress value directly |
 | `tv.playback()` | Return the active media session: `available`, `state`, `playing`, `positionMs`, `durationMs`, `title` and `packageName` |
 | `tv.seek(ms)` | Request an absolute position in milliseconds. Check `ok`, then verify playback. |
-| `tv.wait_for_playback(expected)` | Match one or more of `state` (use `paused` to distinguish pause from buffering), `packageName`, `title`, `playing`, `positionMs` (±2 seconds). Returns observed session or raises an error after 16 reads spaced 150 ms apart, within the eval deadline. |
+| `tv.wait_for_playback(expected)` | Event-driven match for one or more of `state`, `packageName`, `title`, `playing`, `positionMs` (±2 seconds). Returns observed session or `playback_unconfirmed` (with observed `playback` context) within 2.5 seconds / eval deadline. |
 | `tv.find_quote(query, opts?)` | Search subtitles for a quote and return `{title, matches}` |
 | `tv.history(opts?)` | List what was [watched on this TV](#watch-history-tvhistory), newest first |
 | `tv.set_timer(name, opts)` | Turn this TV [off later](#sleep-timers-and-bedtimes-tvset_timer), with `{minutes=45}` or `{cron="0 23 * * *"}` |

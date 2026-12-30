@@ -314,24 +314,87 @@ priv struct HistoryEntry {
     watched_ms: i64
 }
 
-/// The gateway's own memory for one TV, behind `tv.history()` and the timer calls.
+/// The gateway's own memory for one TV, behind `tv.history()`, timers, and the navigation graph.
 priv shareable service TvMemory {
     fn history(args: Vec<std.json.Value>) -> str
     fn timers() -> str
     fn set_timer(args: Vec<std.json.Value>) -> str
     fn skip_timer(name: str) -> str
     fn cancel_timer(name: str) -> str
+    fn nav_observe(app: str, nodes: Vec<Node>, pending: Option<PendingNavAction>, elapsed_ms: u64) -> str
+    fn nav_tag(app: str, nodes: Vec<Node>, tag: str) -> str
+    fn nav_map(app: str) -> str
+    fn nav_plan(app: str, from_screen: str, target: str, max_hops: u64, skip_edge: str) -> str
+    fn nav_deep_link(app: str, target: str) -> str
+    fn nav_feedback(edge_key: str, succeeded: bool, elapsed_ms: u64)
+    fn nav_flush()
 }
 
 priv layer TvMemoryLive(
     store: std.sync.Shared<std.sync.Mutex<Store>>,
     book: std.sync.Shared<std.sync.Mutex<TimerBook>>,
+    nav_graph: std.sync.Shared<std.sync.Mutex<NavGraphStore>>,
     device: str,
 ): TvMemory needs { std.sys.Fs, std.sys.Clock } {
     fn timers() -> str { list_timers(book, device) }
     fn set_timer(args: Vec<std.json.Value>) -> str { set_timer(book, device, args) }
     fn skip_timer(name: str) -> str { skip_timer(book, device, name) }
     fn cancel_timer(name: str) -> str { cancel_timer(book, device, name) }
+
+    fn nav_observe(app: str, nodes: Vec<Node>, pending: Option<PendingNavAction>, elapsed_ms: u64) -> str {
+        let now = std.num.max(wall_ms(), 0i64).to_u64()
+        std.sync.Shared.with_mutex(nav_graph) { mut g =>
+            nav_record_observation(mut g, app, nodes, pending, now, elapsed_ms)
+        }
+    }
+
+    fn nav_tag(app: str, nodes: Vec<Node>, tag: str) -> str {
+        let now = std.num.max(wall_ms(), 0i64).to_u64()
+        let res = std.sync.Shared.with_mutex(nav_graph) { mut g =>
+            nav_add_tag(mut g, app, nodes, tag, now)
+        }
+        match res {
+            .Ok(screen) => std.json.encode(screen),
+            .Err(err) => failure(err),
+        }
+    }
+
+    fn nav_map(app: str) -> str {
+        std.sync.Shared.with_mutex(nav_graph) { g => navgraph_map_json(g.data, app) }
+    }
+
+    fn nav_plan(app: str, from_screen: str, target: str, max_hops: u64, skip_edge: str) -> str {
+        let found = std.sync.Shared.with_mutex(nav_graph) { g =>
+            nav_find_path(g.data, app, from_screen, target, max_hops, skip_edge)
+        }
+        match found {
+            .Some(edges) => std.json.encode(edges),
+            .None => "null",
+        }
+    }
+
+    fn nav_deep_link(app: str, target: str) -> str {
+        let found = std.sync.Shared.with_mutex(nav_graph) { g =>
+            nav_find_deep_link_to_app(g.data, app, target)
+        }
+        match found {
+            .Some(edge) => std.json.encode(edge),
+            .None => "null",
+        }
+    }
+
+    fn nav_feedback(edge_key: str, succeeded: bool, elapsed_ms: u64) {
+        let now = std.num.max(wall_ms(), 0i64).to_u64()
+        std.sync.Shared.with_mutex(nav_graph) { mut g =>
+            nav_apply_feedback(mut g, edge_key, succeeded, elapsed_ms, now)
+        }
+    }
+
+    fn nav_flush() {
+        let _ = std.sync.Shared.with_mutex(nav_graph) { mut g =>
+            flush_navgraph_store(mut g)
+        }
+    }
 
     fn history(args: Vec<std.json.Value>) -> str {
         let query = parse_history_query(args) ?? return failure("invalid_arguments")
@@ -359,4 +422,11 @@ priv layer TvMemoryNull: TvMemory {
     fn set_timer(_args: Vec<std.json.Value>) -> str { failure("timers_unavailable") }
     fn skip_timer(_name: str) -> str { failure("timers_unavailable") }
     fn cancel_timer(_name: str) -> str { failure("timers_unavailable") }
+    fn nav_observe(_app: str, _nodes: Vec<Node>, _pending: Option<PendingNavAction>, _elapsed_ms: u64) -> str { "" }
+    fn nav_tag(_app: str, _nodes: Vec<Node>, _tag: str) -> str { failure("navgraph_unavailable") }
+    fn nav_map(_app: str) -> str { r#"{"screens":[],"edges":[]}"# }
+    fn nav_plan(_app: str, _from_screen: str, _target: str, _max_hops: u64, _skip_edge: str) -> str { "null" }
+    fn nav_deep_link(_app: str, _target: str) -> str { "null" }
+    fn nav_feedback(_edge_key: str, _succeeded: bool, _elapsed_ms: u64) {}
+    fn nav_flush() {}
 }

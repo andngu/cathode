@@ -6,6 +6,9 @@ import dev.cathode.bridge.accessibility.ScreenshotOutcome
 import dev.cathode.bridge.config.TokenGenerator
 import dev.cathode.bridge.model.AccessibilityBridgeEvent
 import dev.cathode.bridge.model.ActionResponseDto
+import dev.cathode.bridge.model.AppInfoDto
+import dev.cathode.bridge.model.IntentRequestDto
+import dev.cathode.bridge.model.IntentResponseDto
 import dev.cathode.bridge.model.NodeAction
 import dev.cathode.bridge.model.PlaybackStateDto
 import dev.cathode.bridge.model.ScreenshotResponseDto
@@ -59,7 +62,22 @@ class BridgeHttpServerTest {
             ),
         )
         var actionHandler: (String, NodeAction, Float?) -> Boolean = { id, _, _ -> id == "g1-n0" }
+        var actionDetailedHandler: ((String, NodeAction, Float?) -> ActionResponseDto)? = null
         var launchHandler: (String) -> Boolean = { pkg -> pkg == "com.stremio.one" }
+        var appsHandler: (Boolean) -> List<AppInfoDto> = { includeAll ->
+            listOfNotNull(
+                AppInfoDto("com.nuvio.tv", "Nuvio", true, listOf("nuvio", "stremio")),
+                if (includeAll) AppInfoDto("com.example.tool", "Tool", false, emptyList()) else null,
+            )
+        }
+        var intentHandler: (IntentRequestDto) -> IntentResponseDto = { req ->
+            IntentResponseDto(
+                ok = true,
+                resolvedPackage = req.packageName ?: "com.nuvio.tv",
+                resolvedActivity = ".MainActivity",
+                candidates = listOf("com.nuvio.tv", "com.stremio.one"),
+            )
+        }
         var screenshotHandler: (Int?) -> ScreenshotOutcome = { maxWidth ->
             ScreenshotOutcome.Success(
                 dataBase64 = "ZmFrZS1qcGVnLXc=${maxWidth ?: "orig"}",
@@ -85,7 +103,11 @@ class BridgeHttpServerTest {
             return if (focusOnly) tree.filter { it.focused } else tree
         }
         override suspend fun performAction(id: String, action: NodeAction, value: Float?): Boolean = actionHandler(id, action, value)
+        override suspend fun performActionDetailed(id: String, action: NodeAction, value: Float?): ActionResponseDto =
+            actionDetailedHandler?.invoke(id, action, value) ?: ActionResponseDto(ok = performAction(id, action, value))
         override suspend fun launchApp(target: String): Boolean = launchHandler(target)
+        override suspend fun getApps(includeAll: Boolean): List<AppInfoDto> = appsHandler(includeAll)
+        override suspend fun launchIntent(request: IntentRequestDto): IntentResponseDto = intentHandler(request)
         override suspend fun captureScreenshot(maxWidth: Int?): ScreenshotOutcome = screenshotHandler(maxWidth)
         override suspend fun getPlayback(): PlaybackStateDto = playbackHandler()
         override suspend fun seekTo(positionMs: Long): Boolean = seekHandler(positionMs)
@@ -556,5 +578,82 @@ class BridgeHttpServerTest {
         assertEquals(HttpStatusCode.BadRequest, malformedResp.status)
 
         assertEquals(listOf(30_000L, 0L, 999_999L), seekTargets)
+    }
+
+    @Test
+    fun postActionFocusAndClickReturnsFocusedFlag() = testApplication {
+        val backend = FakeBackend()
+        backend.actionDetailedHandler = { id, action, _ ->
+            if (id == "g1-n0" && action == NodeAction.FOCUS_AND_CLICK) {
+                ActionResponseDto(ok = false, focused = true)
+            } else {
+                ActionResponseDto(ok = false)
+            }
+        }
+        application {
+            configureBridgeModule(backend = backend, tokenProvider = { token })
+        }
+
+        val resp = client.post("/action") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody("""{"id":"g1-n0","action":"focus_and_click"}""")
+        }
+        assertEquals(HttpStatusCode.OK, resp.status)
+        val body = BridgeJson.instance.parseToJsonElement(resp.bodyAsText()).jsonObject
+        assertEquals(false, body["ok"]?.jsonPrimitive?.boolean)
+        assertEquals(true, body["focused"]?.jsonPrimitive?.boolean)
+    }
+
+    @Test
+    fun getAppsAndPostIntentEnforceAuthValidationAndReturnContracts() = testApplication {
+        val backend = FakeBackend()
+        application {
+            configureBridgeModule(backend = backend, tokenProvider = { token })
+        }
+
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/apps").status)
+        assertEquals(HttpStatusCode.Unauthorized, client.post("/intent") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"uri":"nuvio://open"}""")
+        }.status)
+
+        val appsResp = client.get("/apps") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+        }
+        assertEquals(HttpStatusCode.OK, appsResp.status)
+        val apps = BridgeJson.instance.parseToJsonElement(appsResp.bodyAsText()).jsonArray
+        assertEquals(1, apps.size)
+        assertEquals("com.nuvio.tv", apps[0].jsonObject["packageName"]?.jsonPrimitive?.content)
+
+        val allAppsResp = client.get("/apps?all=true") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+        }
+        assertEquals(2, BridgeJson.instance.parseToJsonElement(allAppsResp.bodyAsText()).jsonArray.size)
+
+        val blockedResp = client.post("/intent") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody("""{"uri":"file:///etc/passwd"}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, blockedResp.status)
+
+        val selfPkgResp = client.post("/intent") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody("""{"uri":"https://example.com","packageName":"dev.cathode.bridge"}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, selfPkgResp.status)
+
+        val okResp = client.post("/intent") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody("""{"uri":"stremio://search","dryRun":true}""")
+        }
+        assertEquals(HttpStatusCode.OK, okResp.status)
+        val decoded = BridgeJson.instance.decodeFromString<IntentResponseDto>(okResp.bodyAsText())
+        assertTrue(decoded.ok)
+        assertEquals("com.nuvio.tv", decoded.resolvedPackage)
+        assertEquals(listOf("com.nuvio.tv", "com.stremio.one"), decoded.candidates)
     }
 }

@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "cathode-android-bridge"
-include(":app")
+include(":app", ":launcher")

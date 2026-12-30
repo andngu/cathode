@@ -5,7 +5,7 @@ Native Kotlin Android TV `AccessibilityService` with an embedded Ktor CIO HTTP &
 ## Features
 
 - **Accessibility Tree (`GET /tree`)**: Returns a bounded flat JSON array of screen nodes (`id`, `label`, `role`, `clickable`, `focusable`, `focused`, `visible`, `bounds`, and `range` for sliders).
-- **Stale-Safe Actions (`POST /action`)**: Executes `focus` (`ACTION_FOCUS`), `click` (`ACTION_CLICK`) or `set_progress` only against live, refreshed, window-verified handles from the active snapshot.
+- **Stale-Safe Actions (`POST /action`)**: Executes `focus` (`ACTION_FOCUS`), `click` (`ACTION_CLICK`), atomic `focus_and_click` (returning `{"ok": ..., "focused": ...}`), or `set_progress` only against live, refreshed, window-verified handles from the active snapshot.
 - **App Launch (`POST /launch`)**: Opens an installed app by package ID.
 - **Media (`GET /playback`, `POST /seek`)**: Reads and seeks the active media session. This needs notification access.
 - **Screenshots (`GET /screenshot?max_width=...`)**: Captures the TV display via `AccessibilityService.takeScreenshot()` (API 30+), optionally downscaling proportionally and encoding as JPEG Base64.
@@ -76,7 +76,7 @@ Request body (max 4 KB):
 }
 ```
 
-Valid `action` values: `"focus"`, `"click"`, or `"set_progress"` with a numeric `value`.
+Valid `action` values: `"focus"`, `"click"`, `"focus_and_click"`, or `"set_progress"` with a numeric `value`. `"focus_and_click"` also returns `"focused": true|false` when enabled.
 
 Response:
 
@@ -151,6 +151,7 @@ Authenticated WebSocket endpoint streaming newline-independent JSON text frames 
 - `TYPE_WINDOW_STATE_CHANGED`
 - `TYPE_WINDOW_CONTENT_CHANGED` (coalesced per package/window to at most once per 16ms)
 - `TYPE_VIEW_FOCUSED`
+- `TYPE_PLAYBACK_CHANGED` (coalesced per package/state to at most once per 50ms)
 
 Example message:
 

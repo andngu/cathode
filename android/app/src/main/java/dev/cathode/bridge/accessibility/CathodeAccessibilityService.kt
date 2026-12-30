@@ -28,6 +28,10 @@ import dev.cathode.bridge.config.BridgeConfigStore
 import dev.cathode.bridge.config.NetworkInterfaceDiscoverer
 import dev.cathode.bridge.media.MediaPlaybackController
 import dev.cathode.bridge.model.AccessibilityBridgeEvent
+import dev.cathode.bridge.model.ActionResponseDto
+import dev.cathode.bridge.model.AppInfoDto
+import dev.cathode.bridge.model.IntentRequestDto
+import dev.cathode.bridge.model.IntentResponseDto
 import dev.cathode.bridge.model.NodeAction
 import dev.cathode.bridge.model.PlaybackStateDto
 import dev.cathode.bridge.model.TreeNodeDto
@@ -56,6 +60,7 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
     private lateinit var configStore: BridgeConfigStore
     private lateinit var accessibilityExecutor: ExecutorService
     private lateinit var accessibilityDispatcher: ExecutorCoroutineDispatcher
+    private lateinit var screenshotExecutor: ExecutorService
     private lateinit var screenshotCapturer: ScreenshotCapturer
     private lateinit var mediaPlaybackController: MediaPlaybackController
     private lateinit var serviceScope: CoroutineScope
@@ -85,8 +90,18 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
             Thread(runnable, "cathode-a11y-worker").apply { isDaemon = true }
         }
         accessibilityDispatcher = accessibilityExecutor.asCoroutineDispatcher()
-        screenshotCapturer = ScreenshotCapturer(this, accessibilityExecutor)
+        screenshotExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "cathode-shot-worker").apply { isDaemon = true }
+        }
+        screenshotCapturer = ScreenshotCapturer(this, screenshotExecutor)
         mediaPlaybackController = MediaPlaybackController(applicationContext)
+        mediaPlaybackController.startListening { state, pkg ->
+            eventHub.publish(
+                type = EventHub.TYPE_PLAYBACK_CHANGED,
+                packageName = pkg,
+                text = state,
+            )
+        }
         serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         ensureNotificationChannel()
@@ -164,13 +179,17 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         } ?: emptyList()
     }
 
-    override suspend fun performAction(id: String, action: NodeAction, value: Float?): Boolean {
-        if (!::accessibilityDispatcher.isInitialized) return false
+    override suspend fun performAction(id: String, action: NodeAction, value: Float?): Boolean =
+        performActionDetailed(id, action, value).ok
+
+    override suspend fun performActionDetailed(id: String, action: NodeAction, value: Float?): ActionResponseDto {
+        if (!::accessibilityDispatcher.isInitialized) return ActionResponseDto(ok = false)
         return withTimeoutOrNull(ACTION_TIMEOUT_MS) {
             withContext(accessibilityDispatcher) {
-                nodeRegistry.performAction(id, action, value)
+                val outcome = nodeRegistry.performActionDetailed(id, action, value)
+                ActionResponseDto(ok = outcome.ok, focused = outcome.focused)
             }
-        } ?: false
+        } ?: ActionResponseDto(ok = false)
     }
 
     override suspend fun launchApp(target: String): Boolean {
@@ -191,6 +210,16 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
             }
         }
     }
+
+    override suspend fun getApps(includeAll: Boolean): List<AppInfoDto> =
+        withContext(Dispatchers.IO) {
+            IntentLauncher.listApps(applicationContext.packageManager, packageName, includeAll)
+        }
+
+    override suspend fun launchIntent(request: IntentRequestDto): IntentResponseDto =
+        withContext(Dispatchers.Main) {
+            IntentLauncher.launchIntent(applicationContext, request, packageName)
+        }
 
     override suspend fun captureScreenshot(maxWidth: Int?): ScreenshotOutcome {
         return screenshotCapturer.capture(maxWidth)
@@ -300,6 +329,7 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
                 backend = this,
                 tokenProvider = { configStore.loadToken() },
                 onWsClientCountChanged = { count -> BridgeRuntime.setActiveWsClients(count) },
+                bridgePackageName = packageName,
             )
             newServer.start()
             server = newServer
@@ -347,11 +377,17 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         stopServerOnlyLocked()
         nodeRegistry.clear()
         eventHub.clearState()
+        if (::mediaPlaybackController.isInitialized) {
+            mediaPlaybackController.stopListening()
+        }
         if (::accessibilityDispatcher.isInitialized) {
             accessibilityDispatcher.close()
         }
         if (::accessibilityExecutor.isInitialized && !accessibilityExecutor.isShutdown) {
             accessibilityExecutor.shutdownNow()
+        }
+        if (::screenshotExecutor.isInitialized && !screenshotExecutor.isShutdown) {
+            screenshotExecutor.shutdownNow()
         }
         stopForegroundQuietly()
         BridgeRuntime.setAccessibilityConnected(false)

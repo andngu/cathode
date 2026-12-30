@@ -12,12 +12,14 @@ import kotlinx.coroutines.flow.asSharedFlow
  * - TYPE_WINDOW_STATE_CHANGED
  * - TYPE_WINDOW_CONTENT_CHANGED
  * - TYPE_VIEW_FOCUSED
+ * - TYPE_PLAYBACK_CHANGED
  *
- * Applies rate-limiting/coalescing to high-frequency TYPE_WINDOW_CONTENT_CHANGED bursts while
- * delivering window state changes and focus changes immediately.
+ * Applies rate-limiting/coalescing to high-frequency TYPE_WINDOW_CONTENT_CHANGED bursts and
+ * same-state TYPE_PLAYBACK_CHANGED ticks while delivering window state and focus changes immediately.
  */
 class EventHub(
     private val contentChangedMinIntervalMs: Long = DEFAULT_CONTENT_CHANGED_INTERVAL_MS,
+    private val playbackChangedMinIntervalMs: Long = DEFAULT_PLAYBACK_CHANGED_INTERVAL_MS,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val _events = MutableSharedFlow<AccessibilityBridgeEvent>(
@@ -30,6 +32,8 @@ class EventHub(
 
     // Bounded cache of last content-changed emission timestamps keyed by (packageName, windowId).
     private val lastContentEmitMs = LinkedHashMap<String, Long>(32, 0.75f, true)
+    // Bounded cache of last playback-changed emission timestamps keyed by (packageName, state).
+    private val lastPlaybackEmitMs = LinkedHashMap<String, Long>(16, 0.75f, true)
 
     fun onAccessibilityEvent(event: AccessibilityEvent?): Boolean {
         if (event == null) return false
@@ -85,6 +89,21 @@ class EventHub(
             }
         }
 
+        if (type == TYPE_PLAYBACK_CHANGED) {
+            synchronized(lastPlaybackEmitMs) {
+                val key = "${packageName.orEmpty()}#${text.orEmpty()}"
+                val prev = lastPlaybackEmitMs[key]
+                if (prev != null && now - prev < playbackChangedMinIntervalMs) {
+                    return false
+                }
+                lastPlaybackEmitMs[key] = now
+                if (lastPlaybackEmitMs.size > MAX_TRACKED_WINDOWS) {
+                    val oldestKey = lastPlaybackEmitMs.entries.firstOrNull()?.key
+                    if (oldestKey != null) lastPlaybackEmitMs.remove(oldestKey)
+                }
+            }
+        }
+
         val bridgeEvent = AccessibilityBridgeEvent(
             type = type,
             timestampMs = now,
@@ -101,21 +120,27 @@ class EventHub(
         synchronized(lastContentEmitMs) {
             lastContentEmitMs.clear()
         }
+        synchronized(lastPlaybackEmitMs) {
+            lastPlaybackEmitMs.clear()
+        }
     }
 
     companion object {
         const val TYPE_WINDOW_STATE_CHANGED = "TYPE_WINDOW_STATE_CHANGED"
         const val TYPE_WINDOW_CONTENT_CHANGED = "TYPE_WINDOW_CONTENT_CHANGED"
         const val TYPE_VIEW_FOCUSED = "TYPE_VIEW_FOCUSED"
+        const val TYPE_PLAYBACK_CHANGED = "TYPE_PLAYBACK_CHANGED"
 
         val ALLOWED_EVENT_TYPES = setOf(
             TYPE_WINDOW_STATE_CHANGED,
             TYPE_WINDOW_CONTENT_CHANGED,
             TYPE_VIEW_FOCUSED,
+            TYPE_PLAYBACK_CHANGED,
         )
 
         const val BUFFER_CAPACITY = 64
         const val DEFAULT_CONTENT_CHANGED_INTERVAL_MS = 16L
+        const val DEFAULT_PLAYBACK_CHANGED_INTERVAL_MS = 50L
         const val MAX_EVENT_TEXT_LENGTH = 256
         private const val MAX_TRACKED_WINDOWS = 32
 

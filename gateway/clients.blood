@@ -14,9 +14,14 @@ priv shareable service InspectionClient {
     fn perform_action(id: str, action: str, ms: u64) -> str
     fn set_progress(id: str, value: f64, ms: u64) -> str
     fn launch_app(target: str, ms: u64) -> str
+    fn get_apps(include_all: bool, ms: u64) -> str
+    fn launch_intent(payload: str, ms: u64) -> str
     fn playback(ms: u64) -> str
     fn seek(position_ms: u64, ms: u64) -> str
     fn screenshot(width: u64, ms: u64) -> str
+    fn events_online() -> bool
+    fn event_seq(kind: u8) -> u64
+    fn wait_event_since(kind: u8, since: u64, ms: u64) -> bool
     fn subscribe_events(ms: u64) -> bool
     fn wait_for_change(ms: u64, settle_ms: u64) -> bool
 }

@@ -1,17 +1,36 @@
 package dev.cathode.bridge.accessibility
 
+import java.util.concurrent.ConcurrentHashMap
+
 object RoleMapper {
+
+    private const val MAX_CACHE_SIZE = 256
+    private val baseRoleCache = ConcurrentHashMap<String, String>(64)
 
     fun mapRole(
         className: CharSequence?,
         isCheckable: Boolean = false,
         isEditable: Boolean = false,
     ): String {
-        val raw = className?.toString()?.trim().orEmpty()
-        val simple = raw.substringAfterLast('.').lowercase()
+        val raw = className?.toString()
+        val cachedBase = if (raw.isNullOrEmpty()) {
+            "view"
+        } else {
+            baseRoleCache[raw] ?: computeBaseRole(raw).also { computed ->
+                if (baseRoleCache.size < MAX_CACHE_SIZE) {
+                    baseRoleCache[raw] = computed
+                }
+            }
+        }
 
-        if (isEditable || simple.contains("edittext")) return "textbox"
+        if (isEditable || cachedBase == "textbox") return "textbox"
+        if (isCheckable && cachedBase == "text") return "checkbox"
+        return cachedBase
+    }
 
+    private fun computeBaseRole(raw: String): String {
+        val simple = raw.trim().substringAfterLast('.').lowercase()
+        if (simple.contains("edittext")) return "textbox"
         return when {
             simple == "button" || simple == "imagebutton" || simple.endsWith("button") -> {
                 when {
@@ -35,7 +54,7 @@ object RoleMapper {
                 simple.contains("verticalgridview") -> "list"
             simple.contains("scrollview") -> "scroll"
             simple.contains("imageview") -> "image"
-            simple.contains("textview") -> if (isCheckable) "checkbox" else "text"
+            simple.contains("textview") -> "text"
             simple.contains("layout") ||
                 simple.contains("viewgroup") ||
                 simple.contains("cardview") ||

@@ -26,6 +26,7 @@ object AccessibilityTreeExtractor {
 
         val collected = ArrayList<PendingSnapshotNode>(64)
         val visited = WalkBudget()
+        val scratchRect = Rect()
 
         try {
             traverse(
@@ -33,8 +34,9 @@ object AccessibilityTreeExtractor {
                 depth = 0,
                 visited = visited,
                 collected = collected,
-                focusOnly = focusOnly,
                 labels = ArrayList(),
+                scratchRect = scratchRect,
+                focusOnly = focusOnly,
             )
         } catch (_: Exception) {
             // If traversal fails mid-way, keep any valid nodes collected so far.
@@ -123,6 +125,7 @@ object AccessibilityTreeExtractor {
         visited: WalkBudget,
         collected: MutableList<PendingSnapshotNode>,
         labels: MutableList<DescendantLabel>,
+        scratchRect: Rect,
         focusOnly: Boolean = false,
     ) {
         if (depth > MAX_DEPTH || collected.size >= MAX_NODES || visited.exhausted) {
@@ -154,8 +157,7 @@ object AccessibilityTreeExtractor {
         var retained = false
 
         if (shouldInclude && collected.size < MAX_NODES) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
+            node.getBoundsInScreen(scratchRect)
             val role = RoleMapper.mapRole(
                 className = node.className,
                 isCheckable = node.isCheckable,
@@ -176,7 +178,7 @@ object AccessibilityTreeExtractor {
                 focusable = focusable,
                 focused = focused,
                 visible = visible,
-                bounds = listOf(rect.left, rect.top, rect.right, rect.bottom),
+                bounds = listOf(scratchRect.left, scratchRect.top, scratchRect.right, scratchRect.bottom),
                 range = range,
             )
             collected.add(
@@ -206,6 +208,7 @@ object AccessibilityTreeExtractor {
                 visited = visited,
                 collected = collected,
                 labels = labels,
+                scratchRect = scratchRect,
             )
         }
 
@@ -222,17 +225,15 @@ object AccessibilityTreeExtractor {
 
     private fun extractOwnLabel(node: AccessibilityNodeInfo): String {
         if (node.isPassword) return ""
-        val candidates = ArrayList<CharSequence?>(5)
-        candidates.add(node.contentDescription)
-        candidates.add(node.text)
-        candidates.add(node.stateDescription)
-        candidates.add(node.hintText)
-        candidates.add(node.tooltipText)
-        for (candidate in candidates) {
-            val cleaned = cleanText(candidate)
-            if (cleaned.isNotEmpty()) return cleaned
-        }
-        return ""
+        var cleaned = cleanText(node.contentDescription)
+        if (cleaned.isNotEmpty()) return cleaned
+        cleaned = cleanText(node.text)
+        if (cleaned.isNotEmpty()) return cleaned
+        cleaned = cleanText(node.stateDescription)
+        if (cleaned.isNotEmpty()) return cleaned
+        cleaned = cleanText(node.hintText)
+        if (cleaned.isNotEmpty()) return cleaned
+        return cleanText(node.tooltipText)
     }
 
     private fun visitLabelOnly(
@@ -268,13 +269,45 @@ object AccessibilityTreeExtractor {
 
     internal fun cleanText(raw: CharSequence?): String {
         if (raw == null) return ""
-        val collapsed = raw.toString().trim().replace(WHITESPACE_REGEX, " ")
-        return if (collapsed.length <= MAX_LABEL_LENGTH) {
-            collapsed
+        val len = raw.length
+        if (len == 0) return ""
+        var needsNormalize = false
+        if (raw[0].isWhitespace() || raw[len - 1].isWhitespace()) {
+            needsNormalize = true
         } else {
-            collapsed.substring(0, MAX_LABEL_LENGTH)
+            var prevSpace = false
+            for (i in 0 until len) {
+                val c = raw[i]
+                if (c.isWhitespace()) {
+                    if (c != ' ' || prevSpace) {
+                        needsNormalize = true
+                        break
+                    }
+                    prevSpace = true
+                } else {
+                    prevSpace = false
+                }
+            }
         }
+        if (!needsNormalize) {
+            return if (len <= MAX_LABEL_LENGTH) raw.toString() else raw.substring(0, MAX_LABEL_LENGTH)
+        }
+        val sb = StringBuilder(minOf(len, MAX_LABEL_LENGTH))
+        var inSpace = false
+        for (i in 0 until len) {
+            val c = raw[i]
+            if (c.isWhitespace()) {
+                if (sb.isNotEmpty()) inSpace = true
+            } else {
+                if (inSpace) {
+                    if (sb.length >= MAX_LABEL_LENGTH) break
+                    sb.append(' ')
+                    inSpace = false
+                }
+                if (sb.length >= MAX_LABEL_LENGTH) break
+                sb.append(c)
+            }
+        }
+        return sb.toString()
     }
-
-    private val WHITESPACE_REGEX = Regex("\\s+")
 }

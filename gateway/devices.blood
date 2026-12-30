@@ -10,6 +10,7 @@ priv struct TvDevice {
     direct: DirectConfig
     session: std.sync.Shared<std.sync.Mutex<atv.Link>>
     events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>
+    event_wake: std.sync.Channel<u8>
     last_nodes: std.sync.Shared<std.sync.Mutex<Vec<Node>>>
 }
 
@@ -23,15 +24,17 @@ priv fn open_device(name: str, remote: atv.Config, direct: DirectConfig) -> TvDe
         direct: direct.clone(),
         session: atv.open_session(),
         events: std.sync.Shared.new_mutex(BridgeEvents {}),
+        event_wake: std.sync.Channel.new<u8>(1u64),
         last_nodes: std.sync.Shared.new_mutex<Vec<Node>>([]),
     }
 }
 
 priv fn close_devices(move devices: Vec<TvDevice>) {
     for tv in move devices {
-        let TvDevice { session, events, last_nodes, .. } = move tv
+        let TvDevice { session, events, event_wake, last_nodes, .. } = move tv
         std.sync.Shared.release_mutex(move session)
         std.sync.Shared.release_mutex(move events)
+        std.sync.Channel.release(move event_wake)
         std.sync.Shared.release_mutex(move last_nodes)
     }
 }
@@ -59,7 +62,7 @@ priv fn run_devices(devices: Vec<TvDevice>, store: std.sync.Shared<std.sync.Mute
         if devices[k].paired {
             match i % 3u64 {
                 0u64 => atv.supervise(devices[k].session, devices[k].remote),
-                1u64 => watch_events(devices[k].events, devices[k].direct),
+                1u64 => watch_events(devices[k].events, devices[k].event_wake, devices[k].direct),
                 _ => record_plays(devices[k], store),
             }
         }
@@ -70,6 +73,7 @@ priv fn run_devices(devices: Vec<TvDevice>, store: std.sync.Shared<std.sync.Mute
 priv fn stop_devices(devices: Vec<TvDevice>) {
     for i in 0u64..devices.len() {
         std.sync.Shared.with_mutex(devices[i].events) { mut state => state.stop = true }
+        std.sync.Channel.close(devices[i].event_wake)
         atv.shutdown(devices[i].session)
     }
 }

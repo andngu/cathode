@@ -27,18 +27,23 @@ priv service ServerTestSpy {
 }
 
 priv layer ServerTestUnreachableTv: TvBackend {
-    fn eval(_device: str, _code: str, _args_json: str, _timeout_ms: u64, _include_diff: bool) -> str {
+    fn eval(_device: str, _code: str, _args_json: str, _timeout_ms: u64, _include_diff: bool, _is_macro: bool) -> str {
         r#"{"error":"unexpected concurrent eval execution"}"#
     }
     fn state(_device: str) -> str {
         r#"{"error":"unexpected state call"}"#
     }
+    fn state_context(_device: str) -> str { "" }
     fn screenshot(_device: str, _width: u64) -> str {
         r#"{"error":"unexpected screenshot call"}"#
     }
     fn macro_load(_name: str) -> Option<str> { .None }
     fn macro_save(_name: str, _code: str) -> bool { false }
     fn macro_list() -> Vec<str> { [] }
+    fn macro_status_lines() -> Vec<str> { [] }
+    fn macro_record_run(_name: str, _succeeded: bool, _err_msg: str) {}
+    fn macro_record_heal(_name: str) {}
+    fn navgraph_markdown() -> str { "# Learned App Navigation Graph\n" }
     fn device_list() -> Vec<str> { [] }
     fn timers(_device: str) -> str { "[]" }
 }
@@ -48,7 +53,7 @@ priv layer ServerTestBackend: TvBackend, ServerTestSpy needs { EvalGate } {
         ServerTestBackendState {},
     )
 
-    fn eval(device: str, code: str, _args_json: str, timeout_ms: u64, _include_diff: bool) -> str {
+    fn eval(device: str, code: str, _args_json: str, timeout_ms: u64, _include_diff: bool, _is_macro: bool) -> str {
         let do_nested: bool = false
         let reply: str = ""
         std.sync.Mutex.with<ServerTestBackendState, ()>(store) { mut st =>
@@ -79,10 +84,18 @@ priv layer ServerTestBackend: TvBackend, ServerTestSpy needs { EvalGate } {
         }
     }
 
+    fn state_context(_device: str) -> str {
+        r#","playback":{"available":true,"state":"idle","playing":false},"screen":"@e1* \"YouTube\" [click]""#
+    }
+
     fn macro_load(_name: str) -> Option<str> { .None }
     fn macro_save(_name: str, _code: str) -> bool { true }
     fn timers(_device: str) -> str { "[]" }
     fn macro_list() -> Vec<str> { [] }
+    fn macro_status_lines() -> Vec<str> { [] }
+    fn macro_record_run(_name: str, _succeeded: bool, _err_msg: str) {}
+    fn macro_record_heal(_name: str) {}
+    fn navgraph_markdown() -> str { "# Learned App Navigation Graph\n" }
     fn device_list() -> Vec<str> {
         std.sync.Mutex.with<ServerTestBackendState, Vec<str>>(store) { st =>
             st.devices.clone()
@@ -863,5 +876,25 @@ test "mcp extensions: MCP Apps (ui://), subscriptions/listen, and MCP Tasks (202
             server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":8,"method":"tasks/cancel","params":{"taskId":"cathode-task-1"}}"#),
         )
         assert std.json.Doc.parse(task_cancel.body_text()?)?.root().get("result").get()?.get("resultType").get()?.as_str() == .Some("complete")
+    }
+}
+
+test "tools: tv_state include_screen merges context only when connected and awake" {
+    let cfg = server_test_config()
+    provide { http.SseHub.None, EvalGateLive, ServerTestBackend, SubscriptionBusNull, TaskStoreNull, GatewayExchange(cfg) } {
+        ServerTestSpy.set_state_reply(r#"{"connected":true,"power":true,"active_app":"com.stremio.one"}"#)
+        let srv = http.TestServer.new(gateway_http_config())?
+        let resp = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tv_state","arguments":{"include_screen":true}}}"#),
+        )
+        let body = resp.body_text()?
+        assert body.contains(r#"\"playback\""#)
+        assert body.contains(r#"\"screen\""#)
+
+        ServerTestSpy.set_state_reply(r#"{"connected":true,"power":false,"active_app":"com.stremio.one"}"#)
+        let asleep = srv.call(
+            server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tv_state","arguments":{"include_screen":true}}}"#),
+        )
+        assert !asleep.body_text()?.contains(r#"\"screen\""#)
     }
 }

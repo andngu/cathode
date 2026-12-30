@@ -116,6 +116,11 @@ data class PendingSnapshotNode(
     val expectedWindowId: Int,
 )
 
+data class ActionOutcome(
+    val ok: Boolean,
+    val focused: Boolean? = null,
+)
+
 /**
  * Bounded, generation-versioned registry mapping snapshot node IDs to live accessibility handles.
  *
@@ -163,48 +168,60 @@ class NodeRegistry(
     }
 
     @Synchronized
-    fun performAction(id: String, action: NodeAction, value: Float? = null): Boolean {
-        if (entries.isEmpty()) return false
+    fun performAction(id: String, action: NodeAction, value: Float? = null): Boolean =
+        performActionDetailed(id, action, value).ok
+
+    @Synchronized
+    fun performActionDetailed(id: String, action: NodeAction, value: Float? = null): ActionOutcome {
+        if (entries.isEmpty()) return ActionOutcome(ok = false)
 
         val now = clockMs()
         if (now - snapshotCreatedAtMs > snapshotTtlMs) {
             releaseAllLocked()
-            return false
+            return ActionOutcome(ok = false)
         }
 
-        val entry = entries[id] ?: return false
+        val entry = entries[id] ?: return ActionOutcome(ok = false)
         val handle = entry.handle
 
         // Verify the underlying view is still attached and live before acting.
         if (!handle.refresh()) {
             entries.remove(id)?.handle?.release()
-            return false
+            return ActionOutcome(ok = false)
         }
 
         if (entry.expectedWindowId >= 0 && handle.windowId != entry.expectedWindowId) {
             entries.remove(id)?.handle?.release()
-            return false
+            return ActionOutcome(ok = false)
         }
 
         return when (action) {
             NodeAction.FOCUS -> {
-                if (!handle.isEnabled) return false
-                if (handle.isFocused) return true
+                if (!handle.isEnabled) return ActionOutcome(ok = false)
+                if (handle.isFocused) return ActionOutcome(ok = true)
                 val focused = handle.performFocus()
-                if (focused) {
-                    true
-                } else {
-                    // Some Android TV views return false if focus moved asynchronously or was already active.
-                    handle.refresh() && handle.isFocused
-                }
+                val ok = focused || (handle.refresh() && handle.isFocused)
+                ActionOutcome(ok = ok)
             }
             NodeAction.CLICK -> {
-                if (!handle.isEnabled || !handle.isVisibleToUser) return false
-                handle.performClick()
+                if (!handle.isEnabled || !handle.isVisibleToUser) return ActionOutcome(ok = false)
+                ActionOutcome(ok = handle.performClick())
+            }
+            NodeAction.FOCUS_AND_CLICK -> {
+                if (!handle.isEnabled) return ActionOutcome(ok = false, focused = false)
+                val focused = if (handle.isFocused) {
+                    true
+                } else if (handle.isFocusable) {
+                    handle.performFocus() || (handle.refresh() && handle.isFocused)
+                } else {
+                    false
+                }
+                val clicked = handle.isVisibleToUser && handle.performClick()
+                ActionOutcome(ok = clicked, focused = focused)
             }
             NodeAction.SET_PROGRESS -> {
-                if (!handle.isEnabled || value == null || !value.isFinite()) return false
-                handle.performSetProgress(value)
+                if (!handle.isEnabled || value == null || !value.isFinite()) return ActionOutcome(ok = false)
+                ActionOutcome(ok = handle.performSetProgress(value))
             }
         }
     }

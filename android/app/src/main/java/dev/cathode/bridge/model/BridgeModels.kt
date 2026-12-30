@@ -33,6 +33,32 @@ data class SeekRequestDto(
 )
 
 @Serializable
+data class AppInfoDto(
+    val packageName: String,
+    val label: String,
+    val leanback: Boolean,
+    val schemes: List<String> = emptyList(),
+)
+
+@Serializable
+data class IntentRequestDto(
+    val uri: String? = null,
+    val packageName: String? = null,
+    val action: String = "VIEW",
+    val extras: Map<String, String> = emptyMap(),
+    val dryRun: Boolean = false,
+)
+
+@Serializable
+data class IntentResponseDto(
+    val ok: Boolean,
+    val resolvedPackage: String? = null,
+    val resolvedActivity: String? = null,
+    val candidates: List<String> = emptyList(),
+    val error: String? = null,
+)
+
+@Serializable
 data class PlaybackStateDto(
     val available: Boolean,
     val state: String = "idle",
@@ -46,6 +72,7 @@ data class PlaybackStateDto(
 @Serializable
 data class ActionResponseDto(
     val ok: Boolean,
+    val focused: Boolean? = null,
 )
 
 @Serializable
@@ -73,6 +100,7 @@ data class AccessibilityBridgeEvent(
 enum class NodeAction(val wireName: String) {
     FOCUS("focus"),
     CLICK("click"),
+    FOCUS_AND_CLICK("focus_and_click"),
     SET_PROGRESS("set_progress"),
     ;
 
@@ -80,6 +108,7 @@ enum class NodeAction(val wireName: String) {
         fun fromWire(value: String): NodeAction? = when (value) {
             FOCUS.wireName -> FOCUS
             CLICK.wireName -> CLICK
+            FOCUS_AND_CLICK.wireName -> FOCUS_AND_CLICK
             SET_PROGRESS.wireName -> SET_PROGRESS
             else -> null
         }

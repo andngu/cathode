@@ -74,4 +74,19 @@ class AccessibilityTreeExtractorTest {
         inner.visit(4, "x".repeat(512))
         assertEquals(512, inner.value().length)
     }
+
+    @Test
+    fun cleanTextPreservesNormalStringsNormalizesWhitespaceAndTruncates() {
+        assertEquals("", AccessibilityTreeExtractor.cleanText(null))
+        assertEquals("", AccessibilityTreeExtractor.cleanText(""))
+        assertEquals("", AccessibilityTreeExtractor.cleanText("   \t\n  "))
+        assertEquals("Hello World", AccessibilityTreeExtractor.cleanText("Hello World"))
+        assertEquals("Hello World", AccessibilityTreeExtractor.cleanText("  Hello   \t\n World  "))
+        val longClean = "a".repeat(AccessibilityTreeExtractor.MAX_LABEL_LENGTH + 40)
+        assertEquals(AccessibilityTreeExtractor.MAX_LABEL_LENGTH, AccessibilityTreeExtractor.cleanText(longClean).length)
+        val longMessy = "  " + "word ".repeat(200)
+        val cleaned = AccessibilityTreeExtractor.cleanText(longMessy)
+        assertEquals(AccessibilityTreeExtractor.MAX_LABEL_LENGTH, cleaned.length)
+        assertFalse(cleaned.startsWith(" "))
+    }
 }

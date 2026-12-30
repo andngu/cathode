@@ -27,7 +27,14 @@ class KeystoreTokenStore(context: Context) : TokenStore {
 
     @Synchronized
     override fun getToken(): String? {
-        val encoded = prefs.getString(KEY_ENCRYPTED_TOKEN, null) ?: return null
+        val encoded = prefs.getString(KEY_ENCRYPTED_TOKEN, null) ?: run {
+            cachedEntry = null
+            return null
+        }
+        val cached = cachedEntry
+        if (cached != null && cached.first == encoded) {
+            return cached.second
+        }
         return try {
             val payload = Base64.decode(encoded, Base64.NO_WRAP)
             if (payload.size < 2) return null
@@ -40,9 +47,12 @@ class KeystoreTokenStore(context: Context) : TokenStore {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
             val plaintext = cipher.doFinal(ciphertext)
-            String(plaintext, Charsets.UTF_8)
+            val token = String(plaintext, Charsets.UTF_8)
+            cachedEntry = encoded to token
+            token
         } catch (e: Exception) {
             Log.w(TAG, "Unable to decrypt stored Bearer token; token must be re-provisioned", e)
+            cachedEntry = null
             null
         }
     }
@@ -66,10 +76,12 @@ class KeystoreTokenStore(context: Context) : TokenStore {
 
         val encoded = Base64.encodeToString(payload, Base64.NO_WRAP)
         prefs.edit().putString(KEY_ENCRYPTED_TOKEN, encoded).apply()
+        cachedEntry = encoded to token
     }
 
     @Synchronized
     override fun clearToken() {
+        cachedEntry = null
         prefs.edit().remove(KEY_ENCRYPTED_TOKEN).apply()
     }
 
@@ -100,5 +112,8 @@ class KeystoreTokenStore(context: Context) : TokenStore {
         private const val GCM_TAG_BITS = 128
         private const val PREFS_NAME = "cathode_bridge_secrets"
         private const val KEY_ENCRYPTED_TOKEN = "bearer_token_gcm"
+
+        @Volatile
+        private var cachedEntry: Pair<String, String>? = null
     }
 }

@@ -40,13 +40,18 @@ tv = {
     state = __cathode_tv_state,
     wake = __cathode_tv_wake,
     launch = __cathode_tv_launch,
+    apps = __cathode_tv_apps,
+    deep_link = __cathode_tv_deep_link,
     keys = __cathode_tv_keys,
     text = __cathode_tv_text,
     sleep = __cathode_tv_sleep,
     snapshot = __cathode_tv_snapshot,
     diff = __cathode_tv_diff,
     click = __cathode_tv_click,
+    click_text = __cathode_tv_click_text,
     focus = __cathode_tv_focus,
+    focus_info = __cathode_tv_focus_info,
+    move_to = __cathode_tv_move_to,
     set_progress = __cathode_tv_set_progress,
     playback = __cathode_tv_playback,
     seek = __cathode_tv_seek,
@@ -61,51 +66,80 @@ tv = {
     wait_for_text = __cathode_tv_wait_for_text,
     wait_for_any_text = __cathode_tv_wait_for_any_text,
     wait_for_change = __cathode_tv_wait_for_change,
+    wait_for_playback = __cathode_tv_wait_for_playback,
     mark_screen = __cathode_tv_mark_screen,
     wait_for_visual_change = __cathode_tv_wait_for_visual_change,
+    go_to = __cathode_tv_go_to,
+    nav_map = __cathode_tv_nav_map,
+    tag_screen = __cathode_tv_tag_screen,
 }
--- Bound retries even if a player accepts the request but never updates its session.
-function tv.wait_for_playback(expected)
-    if type(expected) ~= "table" or next(expected) == nil then error("missing_playback_expectation") end
-    for k,v in pairs(expected) do
-        if k == "positionMs" then
-            if type(v) ~= "number" or v < 0 then error("invalid_position") end
-        elseif k == "playing" then
-            if type(v) ~= "boolean" then error("invalid_playing") end
-        elseif k == "state" then
-            if v ~= "playing" and v ~= "paused" and v ~= "buffering" and v ~= "stopped" and v ~= "idle" then
-                error("invalid_playback_state")
-            end
-        elseif (k ~= "title" and k ~= "packageName") or type(v) ~= "string" or v == "" then
-            error("invalid_playback_expectation")
+function tv.open(pkg, timeout_or_opts)
+    if type(pkg) ~= "string" or pkg == "" then error("invalid_arguments") end
+    local timeout_ms = 8000
+    local wake_opts = nil
+    if type(timeout_or_opts) == "number" then
+        timeout_ms = timeout_or_opts
+    elseif type(timeout_or_opts) == "table" then
+        timeout_ms = timeout_or_opts.timeout_ms or 8000
+        if timeout_or_opts.allow_power_toggle ~= nil then
+            wake_opts = { allow_power_toggle = timeout_or_opts.allow_power_toggle }
+        end
+    elseif timeout_or_opts ~= nil then
+        error("invalid_arguments")
+    end
+    local s = wake_opts and tv.wake(wake_opts) or tv.wake()
+    if s.active_app == pkg then return s end
+    local r = tv.launch(pkg)
+    if not r.ok then return r end
+    return tv.wait_for_app(pkg, timeout_ms)
+end
+function tv.find(query, opts)
+    if type(query) ~= "string" then error("invalid_arguments") end
+    opts = opts or {}
+    local nodes = opts.nodes or tv.snapshot()
+    local exact = opts.exact == true
+    local q = exact and query or string.lower(query)
+    local out = {}
+    for _, n in ipairs(nodes) do
+        local lbl = n.label or ""
+        local hit = exact and (lbl == q) or (string.find(string.lower(lbl), q, 1, true) ~= nil)
+        if hit
+            and (opts.role == nil or n.role == opts.role)
+            and (opts.clickable == nil or n.clickable == opts.clickable)
+            and (opts.focusable == nil or n.focusable == opts.focusable)
+            and (opts.focused == nil or n.focused == opts.focused)
+        then
+            out[#out + 1] = n
         end
     end
-    for attempt=1,16 do
-        local p = tv.playback()
-        if not p.available then error("media_access_unavailable") end
-        local match = p.state ~= "idle" or expected.state == "idle"
-        for k,v in pairs(expected) do
-            if k == "positionMs" then
-                if not p.positionMs or math.abs(p.positionMs-v) > 2000 then match = false end
-            elseif p[k] ~= v then match = false end
-        end
-        if match then return p end
-        if attempt < 16 then tv.sleep(150) end
-    end
-    error("playback_unconfirmed")
+    table.sort(out, function(a, b)
+        local ae = (a.label == query) and 1 or 0
+        local be = (b.label == query) and 1 or 0
+        if ae ~= be then return ae > be end
+        local ai = (a.clickable or a.focusable) and 1 or 0
+        local bi = (b.clickable or b.focusable) and 1 or 0
+        if ai ~= bi then return ai > bi end
+        return false
+    end)
+    return out
 end
 args = __cathode_args()
 __cathode_args = nil
 __cathode_tv_state = nil
 __cathode_tv_wake = nil
 __cathode_tv_launch = nil
+__cathode_tv_apps = nil
+__cathode_tv_deep_link = nil
 __cathode_tv_keys = nil
 __cathode_tv_text = nil
 __cathode_tv_sleep = nil
 __cathode_tv_snapshot = nil
 __cathode_tv_diff = nil
 __cathode_tv_click = nil
+__cathode_tv_click_text = nil
 __cathode_tv_focus = nil
+__cathode_tv_focus_info = nil
+__cathode_tv_move_to = nil
 __cathode_tv_set_progress = nil
 __cathode_tv_playback = nil
 __cathode_tv_seek = nil
@@ -120,8 +154,12 @@ __cathode_tv_wait_for_app = nil
 __cathode_tv_wait_for_text = nil
 __cathode_tv_wait_for_any_text = nil
 __cathode_tv_wait_for_change = nil
+__cathode_tv_wait_for_playback = nil
 __cathode_tv_mark_screen = nil
 __cathode_tv_wait_for_visual_change = nil
+__cathode_tv_go_to = nil
+__cathode_tv_nav_map = nil
+__cathode_tv_tag_screen = nil
 """
 
 priv layer ArgsBootstrapHost(args_json: str, max_bytes: u64): lua.Host {

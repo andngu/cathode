@@ -66,4 +66,25 @@ class EventHubTest {
         job.join()
         assertEquals(EventHub.MAX_EVENT_TEXT_LENGTH, capturedText?.length)
     }
+
+    @Test
+    fun coalescesSameStatePlaybackEventsButEmitsTransitionsImmediately() = runTest {
+        var now = 2_000L
+        val hub = EventHub(playbackChangedMinIntervalMs = 50L, clockMs = { now })
+
+        val received = mutableListOf<String?>()
+        val job = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            hub.events.take(3).toList().forEach { received.add(it.text) }
+        }
+
+        assertTrue(hub.publish(EventHub.TYPE_PLAYBACK_CHANGED, packageName = "com.nuvio.tv", text = "playing"))
+        now += 10L
+        assertFalse(hub.publish(EventHub.TYPE_PLAYBACK_CHANGED, packageName = "com.nuvio.tv", text = "playing"))
+        assertTrue(hub.publish(EventHub.TYPE_PLAYBACK_CHANGED, packageName = "com.nuvio.tv", text = "paused"))
+        now += 60L
+        assertTrue(hub.publish(EventHub.TYPE_PLAYBACK_CHANGED, packageName = "com.nuvio.tv", text = "paused"))
+
+        job.join()
+        assertEquals(listOf("playing", "paused", "paused"), received)
+    }
 }

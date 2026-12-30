@@ -33,4 +33,13 @@ class BearerAuthTest {
         assertFalse(BearerAuth.isAuthorized("Bearer $validToken", null))
         assertFalse(BearerAuth.isAuthorized("Bearer short", "short"))
     }
+
+    @Test
+    fun cachesExpectedDigestAndUpdatesImmediatelyOnRotation() {
+        val nextToken = TokenGenerator.generate()
+        assertTrue(BearerAuth.isAuthorized("Bearer $validToken", validToken))
+        assertFalse(BearerAuth.isAuthorized("Bearer $nextToken", validToken))
+        assertFalse(BearerAuth.isAuthorized("Bearer $validToken", nextToken))
+        assertTrue(BearerAuth.isAuthorized("Bearer $nextToken", nextToken))
+    }
 }

@@ -51,6 +51,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             std.sys.Stdio.write_out(cli_help_text())?
             return 0
         }
+        if !args.is_empty() && args[0] == "macro" {
+            return cli_run_macro(args)?
+        }
+        if !args.is_empty() && args[0] == "graph" {
+            return cli_run_graph(args)?
+        }
         if !args.is_empty() && (args[0] == "doctor" || args[0] == "state" || args[0] == "eval" || args[0] == "screenshot") {
             return provide {
                 http.DnsLookup,
@@ -171,9 +177,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             defer std.sync.Shared.release_mutex(move store)
             let book = std.sync.Shared.new_mutex(load_timer_book(resolve_timers_path()))
             defer std.sync.Shared.release_mutex(move book)
+            let nav_graph = std.sync.Shared.new_mutex(load_navgraph_store(resolve_navgraph_path()))
+            defer std.sync.Shared.release_mutex(move nav_graph)
             scope {
                 let bg = fork { run_devices(devices, store) }
-                let status = serve(gateway, signals, devices, fleet_device_names(fleet), store, book)
+                let status = serve(gateway, signals, devices, fleet_device_names(fleet), store, book, nav_graph)
                 stop_devices(devices)
                 bg.join_ok()
                 status
