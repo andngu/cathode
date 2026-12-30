@@ -1,6 +1,7 @@
 package dev.cathode.bridge.model
 
 import dev.cathode.bridge.launcher.LauncherCard
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -51,6 +52,16 @@ data class MirrorStartRequestDto(
     val width: Int = 1920,
     val height: Int = 1080,
     val fps: Int = 60,
+)
+
+@Serializable
+data class MirrorTvStartRequestDto(
+    val codec: String? = "avc",
+    val width: Int = 1280,
+    val height: Int = 720,
+    val fps: Int = 60,
+    @SerialName("bitrate_bps")
+    val bitrateBps: Int = 8_000_000,
 )
 
 @Serializable

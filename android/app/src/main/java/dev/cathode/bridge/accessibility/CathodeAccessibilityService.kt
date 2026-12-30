@@ -31,7 +31,9 @@ import dev.cathode.bridge.config.NetworkInterfaceDiscoverer
 import dev.cathode.bridge.media.MediaPlaybackController
 import dev.cathode.bridge.launcher.LauncherCard
 import dev.cathode.bridge.mirror.MirrorSessionManager
+import dev.cathode.bridge.mirror.TvMirrorSessionManager
 import dev.cathode.bridge.mirror.ValidatedMirrorStart
+import dev.cathode.bridge.mirror.ValidatedMirrorTvStart
 import dev.cathode.bridge.model.AccessibilityBridgeEvent
 import dev.cathode.bridge.model.ActionResponseDto
 import dev.cathode.bridge.model.AppInfoDto
@@ -300,6 +302,20 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         }
     }
 
+    override suspend fun startTvMirror(config: ValidatedMirrorTvStart): MirrorStartResponseDto {
+        val host = activeBoundHost
+            ?: return MirrorStartResponseDto(ok = false, error = "bridge_not_bound")
+        return withContext(Dispatchers.IO) {
+            TvMirrorSessionManager.startSession(applicationContext, host, config)
+        }
+    }
+
+    override suspend fun stopTvMirror(): Boolean {
+        return withContext(Dispatchers.IO) {
+            TvMirrorSessionManager.stopSession(notifyRemote = true)
+        }
+    }
+
     private fun obtainBestActiveRoot(afterKey: Boolean): AccessibilityNodeInfo? {
         val activeRoot = try {
             if (Build.VERSION.SDK_INT >= 33 && (afterKey || SystemClock.uptimeMillis() < prefetchUntilMs)) {
@@ -425,6 +441,7 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         waitingPort: Int? = null,
     ) {
         MirrorSessionManager.stopSession(notifyRemote = true)
+        TvMirrorSessionManager.stopSession(notifyRemote = true)
         if (::overlayController.isInitialized) {
             overlayController.hide(animate = false)
         }
@@ -450,6 +467,7 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
     private fun teardown() {
         unregisterNetworkObserver()
         MirrorSessionManager.stopSession(notifyRemote = true)
+        TvMirrorSessionManager.stopSession(notifyRemote = false)
         if (::overlayController.isInitialized) {
             overlayController.hide(animate = false)
         }

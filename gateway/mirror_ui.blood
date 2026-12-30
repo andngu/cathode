@@ -11,7 +11,7 @@ priv const MIRROR_UI_HTML: str = """
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Cathode Mirror — PC to TV</title>
+<title>Cathode Mirror — PC &harr; TV</title>
 <style>
   :root {
     color-scheme: dark;
@@ -39,12 +39,70 @@ priv const MIRROR_UI_HTML: str = """
   }
   .shell {
     width: 100%;
-    max-width: 680px;
+    max-width: 760px;
     background: var(--card);
     border: 1px solid var(--border);
     border-radius: 18px;
     padding: 26px;
     box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  }
+  .mode-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    background: #0d121c;
+    border: 1px solid #1e273a;
+    border-radius: 12px;
+    padding: 4px;
+    margin-bottom: 18px;
+  }
+  .mode-tab {
+    flex: none;
+    padding: 9px 14px;
+    font-size: 13.5px;
+    font-weight: 600;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .mode-tab.active {
+    background: linear-gradient(135deg, #2b4b8c, #1f335c);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .hidden { display: none !important; }
+  .canvas-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #000;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    margin-top: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .canvas-wrap canvas {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+  .canvas-hint {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 18px;
+    font-size: 13.5px;
+    color: var(--muted);
+    pointer-events: none;
   }
   .top {
     display: flex;
@@ -146,58 +204,115 @@ priv const MIRROR_UI_HTML: str = """
     <span class="brand">CATHODE MIRROR</span>
     <span id="statusPill" class="pill">Idle</span>
   </div>
-  <h1>PC &rarr; TV Low-Latency Mirror</h1>
-  <p class="sub">Hardware WebCodecs (HEVC / VP9 / H.264) in a dedicated Worker over the Blood zero-copy relay to MediaCodec.</p>
+  <h1 id="pageTitle">PC &rarr; TV Low-Latency Mirror</h1>
+  <p id="pageSub" class="sub">Hardware WebCodecs (HEVC / AV1 / VP9 / H.264) in a dedicated Worker over the Blood zero-copy relay to MediaCodec.</p>
+
+  <div class="mode-tabs" role="tablist">
+    <button id="tabPcToTv" class="mode-tab active" type="button">PC &rarr; TV</button>
+    <button id="tabTvToPc" class="mode-tab" type="button">TV &rarr; PC</button>
+  </div>
 
   <div class="grid">
     <div class="full">
       <label for="token">Gateway Bearer Token</label>
       <input id="token" type="password" placeholder="Paste CATHODE_TOKEN or launch via cathode mirror" autocomplete="off">
     </div>
-    <div>
-      <label for="codec">Codec</label>
-      <select id="codec">
-        <option value="auto" selected>Auto &mdash; Fastest (HEVC &rarr; AV1 &rarr; VP9 &rarr; H.264)</option>
-        <option value="hevc">HEVC / H.265 (4K60 Hardware)</option>
-        <option value="av1">AV1 (4K60 Hardware)</option>
-        <option value="vp9">VP9 (4K60 Hardware)</option>
-        <option value="avc">H.264 / AVC (Universal)</option>
-      </select>
+  </div>
+
+  <div id="pcToTvPanel">
+    <div class="grid">
+      <div>
+        <label for="codec">Codec</label>
+        <select id="codec">
+          <option value="auto" selected>Auto &mdash; Fastest (HEVC &rarr; AV1 &rarr; VP9 &rarr; H.264)</option>
+          <option value="hevc">HEVC / H.265 (4K60 Hardware)</option>
+          <option value="av1">AV1 (4K60 Hardware)</option>
+          <option value="vp9">VP9 (4K60 Hardware)</option>
+          <option value="avc">H.264 / AVC (Universal)</option>
+        </select>
+      </div>
+      <div>
+        <label for="res">Resolution</label>
+        <select id="res">
+          <option value="1920x1080" selected>1920 &times; 1080 (1080p)</option>
+          <option value="2560x1440">2560 &times; 1440 (1440p)</option>
+          <option value="3840x2160">3840 &times; 2160 (4K)</option>
+          <option value="1280x720">1280 &times; 720 (720p)</option>
+        </select>
+      </div>
+      <div>
+        <label for="fps">Frame Rate</label>
+        <select id="fps">
+          <option value="60" selected>60 fps</option>
+          <option value="30">30 fps</option>
+        </select>
+      </div>
+      <div>
+        <label for="bitrate">Bitrate</label>
+        <select id="bitrate">
+          <option value="8">8 Mbps</option>
+          <option value="14" selected>14 Mbps</option>
+          <option value="22">22 Mbps</option>
+          <option value="35">35 Mbps</option>
+        </select>
+      </div>
+      <div class="full">
+        <label for="device">TV Device</label>
+        <input id="device" type="text" value="default" autocomplete="off">
+      </div>
     </div>
-    <div>
-      <label for="res">Resolution</label>
-      <select id="res">
-        <option value="1920x1080" selected>1920 &times; 1080 (1080p)</option>
-        <option value="2560x1440">2560 &times; 1440 (1440p)</option>
-        <option value="3840x2160">3840 &times; 2160 (4K)</option>
-        <option value="1280x720">1280 &times; 720 (720p)</option>
-      </select>
-    </div>
-    <div>
-      <label for="fps">Frame Rate</label>
-      <select id="fps">
-        <option value="60" selected>60 fps</option>
-        <option value="30">30 fps</option>
-      </select>
-    </div>
-    <div>
-      <label for="bitrate">Bitrate</label>
-      <select id="bitrate">
-        <option value="8">8 Mbps</option>
-        <option value="14" selected>14 Mbps</option>
-        <option value="22">22 Mbps</option>
-        <option value="35">35 Mbps</option>
-      </select>
-    </div>
-    <div class="full">
-      <label for="device">TV Device</label>
-      <input id="device" type="text" value="default" autocomplete="off">
+    <div class="actions">
+      <button id="startBtn" class="primary">Start Mirroring</button>
+      <button id="stopBtn" class="stop" disabled>Stop</button>
     </div>
   </div>
 
-  <div class="actions">
-    <button id="startBtn" class="primary">Start Mirroring</button>
-    <button id="stopBtn" class="stop" disabled>Stop</button>
+  <div id="tvToPcPanel" class="hidden">
+    <div class="grid">
+      <div>
+        <label for="tvCodec">Codec</label>
+        <select id="tvCodec">
+          <option value="avc" selected>H.264 / AVC (Fastest, 20 Mbps)</option>
+          <option value="hevc">HEVC / H.265 (10 Mbps)</option>
+        </select>
+      </div>
+      <div>
+        <label for="tvRes">Resolution</label>
+        <select id="tvRes">
+          <option value="1280x720" selected>1280 &times; 720 (720p &mdash; 60 fps)</option>
+          <option value="1920x1080">1920 &times; 1080 (1080p &mdash; 30/60 fps)</option>
+        </select>
+      </div>
+      <div>
+        <label for="tvFps">Frame Rate</label>
+        <select id="tvFps">
+          <option value="60" selected>60 fps</option>
+          <option value="30">30 fps</option>
+        </select>
+      </div>
+      <div>
+        <label for="tvBitrate">Bitrate</label>
+        <select id="tvBitrate">
+          <option value="4">4 Mbps</option>
+          <option value="8" selected>8 Mbps</option>
+          <option value="12">12 Mbps</option>
+          <option value="18">18 Mbps</option>
+        </select>
+      </div>
+      <div class="full">
+        <label for="tvDevice">TV Device</label>
+        <input id="tvDevice" type="text" value="default" autocomplete="off">
+      </div>
+    </div>
+    <div class="actions">
+      <button id="watchBtn" class="primary">Watch TV</button>
+      <button id="tvStopBtn" class="stop" disabled>Stop</button>
+      <button id="fsBtn" type="button">Fullscreen</button>
+    </div>
+    <div id="canvasWrap" class="canvas-wrap">
+      <canvas id="tvCanvas" width="1280" height="720"></canvas>
+      <div id="canvasHint" class="canvas-hint">Click Watch TV, then approve on your TV remote</div>
+    </div>
   </div>
 
   <section class="stats">
@@ -228,15 +343,51 @@ priv const MIRROR_UI_HTML: str = """
   const tokenEl = $("token");
   const startBtn = $("startBtn");
   const stopBtn = $("stopBtn");
+  const watchBtn = $("watchBtn");
+  const tvStopBtn = $("tvStopBtn");
+  const fsBtn = $("fsBtn");
+  const tabPcToTv = $("tabPcToTv");
+  const tabTvToPc = $("tabTvToPc");
+  const pcToTvPanel = $("pcToTvPanel");
+  const tvToPcPanel = $("tvToPcPanel");
+  const canvasWrap = $("canvasWrap");
+  const tvCanvas = $("tvCanvas");
+  const canvasHint = $("canvasHint");
   const pill = $("statusPill");
   const logEl = $("log");
 
-  // Load #token=... from URL fragment once, store in sessionStorage, and scrub the URL.
-  if (location.hash.startsWith("#token=")) {
-    const t = decodeURIComponent(location.hash.slice(7));
+  let activeMode = "pc_to_tv";
+  let tvRunning = false;
+  let tvWs = null;
+  let tvDecoder = null;
+  let tvPingTimer = null;
+  let tvStatsTimer = null;
+  let tvRafId = 0;
+  let tvPendingFrame = null;
+  let tvCachedConfig = null;
+  let tvAwaitingKey = true;
+  let tvLastIdrMs = 0;
+  let tvFramesDecoded = 0;
+  let tvBytesRecv = 0;
+  let tvKeyCount = 0;
+  let tvDropped = 0;
+  let tvLastRttMs = null;
+  let tvWireCodec = "avc";
+  let tvFirstFrame = false;
+  let tvDecoderConfig = null;
+  let tvTriedSwFallback = false;
+  let tvPacketsRecv = 0;
+
+  // Load #token=... and optional #mode=tv_to_pc from URL fragment once and scrub the URL.
+  if (location.hash.length > 1) {
+    const params = new URLSearchParams(location.hash.slice(1));
+    const t = params.get("token");
     if (t) {
       sessionStorage.setItem("cathode_mirror_token", t);
       tokenEl.value = t;
+    }
+    if (params.get("mode") === "tv_to_pc") {
+      activeMode = "tv_to_pc";
     }
     history.replaceState(null, "", location.pathname);
   } else {
@@ -897,9 +1048,384 @@ priv const MIRROR_UI_HTML: str = """
     }
   }
 
+  function hex2(b) {
+    return (b & 0xff).toString(16).padStart(2, "0");
+  }
+
+  function hasLeadingConfig(u, isHevc) {
+    if (!u || u.length < 5) return false;
+    let scLen = 0;
+    if (u[0] === 0 && u[1] === 0 && u[2] === 1) scLen = 3;
+    else if (u[0] === 0 && u[1] === 0 && u[2] === 0 && u[3] === 1) scLen = 4;
+    if (!scLen) return false;
+    if (isHevc) {
+      const t = (u[scLen] >> 1) & 0x3f;
+      return t >= 32 && t <= 34;
+    }
+    const t = u[scLen] & 0x1f;
+    return t === 7 || t === 8;
+  }
+
+  function detectCodecString(u, wireCodec) {
+    if (wireCodec === "hevc") return "hvc1.1.6.L120.B0";
+    if (u && u.length >= 8) {
+      let i = 0;
+      while (i + 3 < u.length) {
+        let scLen = 0;
+        if (u[i] === 0 && u[i + 1] === 0 && u[i + 2] === 1) scLen = 3;
+        else if (i + 4 < u.length && u[i] === 0 && u[i + 1] === 0 && u[i + 2] === 0 && u[i + 3] === 1) scLen = 4;
+        if (scLen > 0) {
+          const nal = i + scLen;
+          if ((u[nal] & 0x1f) === 7 && nal + 3 < u.length) {
+            return "avc1." + hex2(u[nal + 1]) + hex2(u[nal + 2]) + hex2(u[nal + 3]);
+          }
+          i = nal + 1;
+          continue;
+        }
+        i += 1;
+      }
+    }
+    return "avc1.420028";
+  }
+
+  function paintTvFrame() {
+    tvRafId = 0;
+    if (!tvPendingFrame) return;
+    const frame = tvPendingFrame;
+    tvPendingFrame = null;
+    try {
+      const w = frame.displayWidth || frame.codedWidth || 1280;
+      const h = frame.displayHeight || frame.codedHeight || 720;
+      if (tvCanvas.width !== w || tvCanvas.height !== h) {
+        tvCanvas.width = w;
+        tvCanvas.height = h;
+      }
+      const ctx = tvCanvas.getContext("2d", { alpha: false });
+      if (ctx) ctx.drawImage(frame, 0, 0, w, h);
+    } finally {
+      frame.close();
+    }
+  }
+
+  function requestTvIdr(sock) {
+    const now = performance.now();
+    if (now - tvLastIdrMs < 400) return;
+    tvLastIdrMs = now;
+    if (sock && sock.readyState === WebSocket.OPEN) {
+      sock.send(packCmir(KIND_REQUEST_IDR, 0, 0, null));
+    }
+  }
+
+  async function pickDecoderConfig(wireCodec) {
+    const candidates = wireCodec === "hevc"
+      ? ["hvc1.1.6.L123.B0", "hev1.1.6.L123.B0", "hvc1.1.6.L120.B0", "hev1.1.6.L120.B0"]
+      : ["avc1.42002a", "avc1.42e02a", "avc1.4d002a", "avc1.64002a", "avc1.640033"];
+    for (const hw of ["prefer-hardware", "no-preference"]) {
+      for (const codec of candidates) {
+        const cfg = { codec, optimizeForLatency: true, hardwareAcceleration: hw };
+        try {
+          const sup = await VideoDecoder.isConfigSupported(cfg);
+          if (sup && sup.supported) return cfg;
+        } catch (_) {}
+      }
+    }
+    return null;
+  }
+
+  function ensureTvDecoder(codecStr) {
+    if (tvDecoder && tvDecoder.state !== "closed") return tvDecoder;
+    const cfg = tvDecoderConfig
+      ? Object.assign({}, tvDecoderConfig)
+      : { codec: codecStr, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" };
+    tvDecoder = new VideoDecoder({
+      output: (frame) => {
+        if (!tvFirstFrame) {
+          tvFirstFrame = true;
+          canvasHint.classList.add("hidden");
+          setStatus("Live", "live");
+          setLog("Live · " + (frame.displayWidth || frame.codedWidth || "?") + "x" + (frame.displayHeight || frame.codedHeight || "?") + " · " + cfg.codec + " (" + cfg.hardwareAcceleration + ")", false);
+        }
+        if (tvPendingFrame) {
+          try { tvPendingFrame.close(); } catch (_) {}
+          tvDropped += 1;
+        }
+        tvPendingFrame = frame;
+        tvFramesDecoded += 1;
+        if (!tvRafId) tvRafId = requestAnimationFrame(paintTvFrame);
+      },
+      error: (err) => {
+        if (!tvFirstFrame && !tvTriedSwFallback && tvDecoderConfig && tvDecoderConfig.hardwareAcceleration === "prefer-hardware") {
+          tvTriedSwFallback = true;
+          const prev = tvDecoder;
+          tvDecoder = null;
+          if (prev) { try { if (prev.state !== "closed") prev.close(); } catch (_) {} }
+          tvDecoderConfig = { codec: tvDecoderConfig.codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" };
+          tvAwaitingKey = true;
+          requestTvIdr(tvWs);
+          setLog("Hardware decoder rejected stream — switching to software decode…", false);
+          return;
+        }
+        setStatus("Decoder error", "err");
+        setLog(String(err.message || err), true);
+        stopTvToPc(true, true);
+      },
+    });
+    tvDecoder.configure(cfg);
+    return tvDecoder;
+  }
+
+  function stopTvToPc(sendStopFrame, preserveStatus = false) {
+    if (!tvRunning && !tvWs && !tvDecoder && !tvPendingFrame) return;
+    tvRunning = false;
+    clearInterval(tvPingTimer);
+    clearInterval(tvStatsTimer);
+    tvPingTimer = null;
+    tvStatsTimer = null;
+    if (tvRafId) { cancelAnimationFrame(tvRafId); tvRafId = 0; }
+    if (tvPendingFrame) { try { tvPendingFrame.close(); } catch (_) {} tvPendingFrame = null; }
+    if (tvDecoder) { try { if (tvDecoder.state !== "closed") tvDecoder.close(); } catch (_) {} tvDecoder = null; }
+    if (tvWs) {
+      const sock = tvWs;
+      tvWs = null;
+      try {
+        if (sendStopFrame && sock.readyState === WebSocket.OPEN) {
+          sock.send(packCmir(KIND_STOP, 0, 0, null));
+        }
+        sock.close(1000, "stopped");
+      } catch (_) {}
+    }
+    tvCachedConfig = null;
+    tvAwaitingKey = true;
+    tvFirstFrame = false;
+    tvDecoderConfig = null;
+    tvTriedSwFallback = false;
+    tvPacketsRecv = 0;
+    watchBtn.disabled = false;
+    tvStopBtn.disabled = true;
+    canvasHint.textContent = "Click Watch TV, then approve on your TV remote";
+    canvasHint.classList.remove("hidden");
+    if (!preserveStatus) setStatus("Idle", "");
+  }
+
+  async function startTvToPc() {
+    if (!("VideoDecoder" in window)) {
+      setStatus("Unsupported", "err");
+      setLog("WebCodecs VideoDecoder is required (use Chrome or Edge on localhost / HTTPS).", true);
+      return;
+    }
+    const token = tokenEl.value.trim();
+    if (!token) {
+      setLog("Enter CATHODE_TOKEN (or open the URL printed by `cathode mirror --from-tv`).", true);
+      return;
+    }
+    sessionStorage.setItem("cathode_mirror_token", token);
+
+    const codec = $("tvCodec").value;
+    const [width, height] = $("tvRes").value.split("x").map(Number);
+    const fps = Number($("tvFps").value);
+    const maxMbps = codec === "hevc" ? 10 : 20;
+    const bitrateMbps = Math.min(maxMbps, Number($("tvBitrate").value));
+    const bitrateBps = bitrateMbps * 1_000_000;
+    const device = $("tvDevice").value.trim() || "default";
+
+    tvWireCodec = codec;
+    tvCachedConfig = null;
+    tvAwaitingKey = true;
+    tvLastIdrMs = 0;
+    tvFramesDecoded = 0;
+    tvBytesRecv = 0;
+    tvKeyCount = 0;
+    tvDropped = 0;
+    tvLastRttMs = null;
+    tvFirstFrame = false;
+    tvDecoderConfig = null;
+    tvTriedSwFallback = false;
+    tvPacketsRecv = 0;
+
+    watchBtn.disabled = true;
+    tvStopBtn.disabled = false;
+    setStatus("Connecting…", "");
+    setLog("", false);
+    $("statCodec").textContent = codec.toUpperCase();
+
+    try {
+      const pickedDec = await pickDecoderConfig(codec);
+      if (!pickedDec) {
+        throw new Error("Browser VideoDecoder does not support " + codec.toUpperCase() + " Annex-B. Try H.264 / AVC.");
+      }
+      tvDecoderConfig = pickedDec;
+
+      const proto = location.protocol === "https:" ? "wss://" : "ws://";
+      const sock = new WebSocket(proto + location.host + "/ws");
+      sock.binaryType = "arraybuffer";
+      tvWs = sock;
+
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("WebSocket connect timeout")), 6000);
+        sock.onopen = () => { clearTimeout(timer); resolve(); };
+        sock.onerror = () => { clearTimeout(timer); reject(new Error("WebSocket connection failed")); };
+      });
+
+      const readyPromise = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("TV did not start capture session")), 10000);
+        sock.onmessage = (ev) => {
+          if (typeof ev.data === "string") {
+            let msg;
+            try { msg = JSON.parse(ev.data); } catch (_) { return; }
+            if (msg.type === "ready") {
+              clearTimeout(timer);
+              resolve(msg);
+            } else if (msg.type === "error") {
+              clearTimeout(timer);
+              reject(new Error(msg.error || "relay error"));
+            }
+            return;
+          }
+          if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < CMIR_HEADER) return;
+          const dv = new DataView(ev.data);
+          const kind = dv.getUint8(5);
+          const ptsUs = Number(dv.getBigUint64(8, false));
+          const payloadLen = dv.getUint32(16, false);
+          if (CMIR_HEADER + payloadLen > ev.data.byteLength) return;
+
+          if (kind === KIND_PONG) {
+            tvLastRttMs = Math.max(0, (performance.now() * 1000 - ptsUs) / 1000);
+            return;
+          }
+          if (kind === KIND_STOP) {
+            setLog("Stopped by TV.", false);
+            stopTvToPc(false, false);
+            return;
+          }
+          if (payloadLen <= 0) return;
+
+          try {
+            const payload = new Uint8Array(ev.data, CMIR_HEADER, payloadLen);
+            tvBytesRecv += payloadLen;
+            if (tvPacketsRecv === 0 && !tvFirstFrame) {
+              canvasHint.textContent = "Receiving video stream…";
+            }
+            tvPacketsRecv += 1;
+            const isHevc = tvWireCodec === "hevc";
+
+            if (kind === KIND_CONFIG) {
+              tvCachedConfig = payload.slice();
+              const codecStr = detectCodecString(tvCachedConfig, tvWireCodec);
+              ensureTvDecoder(codecStr);
+              return;
+            }
+            if (kind === KIND_KEYFRAME) {
+              let chunkBytes = payload;
+              if (!hasLeadingConfig(payload, isHevc) && tvCachedConfig) {
+                const merged = new Uint8Array(tvCachedConfig.length + payload.length);
+                merged.set(tvCachedConfig, 0);
+                merged.set(payload, tvCachedConfig.length);
+                chunkBytes = merged;
+              }
+              const dec = ensureTvDecoder(detectCodecString(chunkBytes, tvWireCodec));
+              tvAwaitingKey = false;
+              tvKeyCount += 1;
+              dec.decode(new EncodedVideoChunk({ type: "key", timestamp: ptsUs, data: chunkBytes }));
+              return;
+            }
+            if (kind === KIND_DELTA) {
+              if (tvAwaitingKey || !tvDecoder || tvDecoder.state !== "configured" || tvDecoder.decodeQueueSize > 3) {
+                tvDropped += 1;
+                tvAwaitingKey = true;
+                requestTvIdr(sock);
+                return;
+              }
+              tvDecoder.decode(new EncodedVideoChunk({ type: "delta", timestamp: ptsUs, data: payload }));
+            }
+          } catch (err) {
+            setStatus("Decode error", "err");
+            setLog("Video decode error: " + String(err && err.message ? err.message : err), true);
+            stopTvToPc(true, true);
+          }
+        };
+      });
+
+      sock.onclose = (ev) => {
+        if (tvRunning) {
+          setStatus("Disconnected", "err");
+          setLog("Connection closed (" + ev.code + (ev.reason ? ": " + ev.reason : "") + ").", true);
+          stopTvToPc(false, true);
+        }
+      };
+
+      sock.send(JSON.stringify({
+        type: "start",
+        mode: "tv_to_pc",
+        token,
+        device,
+        codec,
+        width,
+        height,
+        fps,
+        bitrate_bps: bitrateBps,
+      }));
+
+      await readyPromise;
+      tvRunning = true;
+      canvasHint.textContent = "Approve screen casting on your TV remote…";
+      setStatus("Approve on TV…", "");
+      setLog("Press Start now on your TV remote · " + width + "x" + height + "@" + fps + " " + codec.toUpperCase() + " (" + bitrateMbps + " Mb/s)", false);
+
+      tvPingTimer = setInterval(() => {
+        if (tvRunning && tvWs && tvWs.readyState === WebSocket.OPEN) {
+          tvWs.send(packCmir(KIND_PING, 0, performance.now() * 1000, null));
+        }
+      }, 500);
+
+      tvStatsTimer = setInterval(() => {
+        updateStats(tvFramesDecoded, tvBytesRecv, tvLastRttMs, tvKeyCount, tvDropped, 0, tvWireCodec.toUpperCase());
+        tvFramesDecoded = 0;
+        tvBytesRecv = 0;
+      }, 1000);
+    } catch (err) {
+      setStatus("Error", "err");
+      setLog(String(err.message || err), true);
+      stopTvToPc(false, true);
+    }
+  }
+
+  function setMode(mode) {
+    if (activeMode !== mode) {
+      if (running) stop(true, false);
+      if (tvRunning) stopTvToPc(true, false);
+    }
+    activeMode = mode;
+    const isTv = mode === "tv_to_pc";
+    tabPcToTv.className = "mode-tab" + (isTv ? "" : " active");
+    tabTvToPc.className = "mode-tab" + (isTv ? " active" : "");
+    pcToTvPanel.classList.toggle("hidden", isTv);
+    tvToPcPanel.classList.toggle("hidden", !isTv);
+    $("pageTitle").textContent = isTv ? "TV → PC Low-Latency Mirror" : "PC → TV Low-Latency Mirror";
+    $("pageSub").textContent = isTv
+      ? "Hardware MediaCodec capture on Android TV streamed over the Blood zero-copy relay straight to WebCodecs VideoDecoder."
+      : "Hardware WebCodecs (HEVC / AV1 / VP9 / H.264) in a dedicated Worker over the Blood zero-copy relay to MediaCodec.";
+    setStatus("Idle", "");
+    setLog("", false);
+  }
+
+  tabPcToTv.addEventListener("click", () => setMode("pc_to_tv"));
+  tabTvToPc.addEventListener("click", () => setMode("tv_to_pc"));
   startBtn.addEventListener("click", () => start());
   stopBtn.addEventListener("click", () => stop(true));
-  window.addEventListener("beforeunload", () => stop(true));
+  watchBtn.addEventListener("click", () => startTvToPc());
+  tvStopBtn.addEventListener("click", () => stopTvToPc(true));
+  fsBtn.addEventListener("click", () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else if (canvasWrap.requestFullscreen) {
+      canvasWrap.requestFullscreen().catch(() => {});
+    }
+  });
+  window.addEventListener("beforeunload", () => {
+    stop(true);
+    stopTvToPc(true);
+  });
+  if (activeMode === "tv_to_pc") setMode("tv_to_pc");
 })();
 </script>
 </body>

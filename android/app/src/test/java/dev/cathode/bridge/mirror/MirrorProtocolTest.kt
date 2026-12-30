@@ -4,6 +4,7 @@ import dev.cathode.bridge.accessibility.ScreenshotOutcome
 import dev.cathode.bridge.model.AccessibilityBridgeEvent
 import dev.cathode.bridge.model.MirrorStartRequestDto
 import dev.cathode.bridge.model.MirrorStartResponseDto
+import dev.cathode.bridge.model.MirrorTvStartRequestDto
 import dev.cathode.bridge.model.NodeAction
 import dev.cathode.bridge.model.PlaybackStateDto
 import dev.cathode.bridge.model.TreeNodeDto
@@ -190,5 +191,93 @@ class MirrorProtocolTest {
         assertEquals(0, MirrorProtocol.splitLeadingAnnexBConfig(idr4, idr4.size))
         val cfgOnly = sps4 + pps4
         assertEquals(0, MirrorProtocol.splitLeadingAnnexBConfig(cfgOnly, cfgOnly.size))
+    }
+
+    @Test
+    fun tvStartValidatorAndAlignTo16() {
+        val avc = MirrorTvStartValidator.validate(MirrorTvStartRequestDto("avc", 1920, 1080, 60, 16_000_000))
+        assertNotNull(avc)
+        assertEquals("avc", avc!!.codec)
+        assertEquals("video/avc", avc.mimeType)
+        assertEquals(16_000_000, avc.bitrateBps)
+
+        val hevc = MirrorTvStartValidator.validate(MirrorTvStartRequestDto("h265", 1280, 720, 60, 10_000_000))
+        assertNotNull(hevc)
+        assertEquals("hevc", hevc!!.codec)
+        assertEquals("video/hevc", hevc.mimeType)
+
+        assertNull(MirrorTvStartValidator.validate(MirrorTvStartRequestDto("hevc", 1280, 720, 60, 12_000_000)))
+        assertNull(MirrorTvStartValidator.validate(MirrorTvStartRequestDto("vp9", 1280, 720, 60, 8_000_000)))
+        assertNull(MirrorTvStartValidator.validate(MirrorTvStartRequestDto("avc", 2560, 1440, 60, 8_000_000)))
+        assertNull(MirrorTvStartValidator.validate(MirrorTvStartRequestDto("avc", 1280, 720, 120, 8_000_000)))
+        assertNull(MirrorTvStartValidator.validate(MirrorTvStartRequestDto("avc", 1280, 720, 60, 100_000)))
+
+        assertEquals(1072, MirrorTvStartValidator.alignTo16(1080, 240, 1088))
+        assertEquals(720, MirrorTvStartValidator.alignTo16(720, 240, 1088))
+        assertEquals(1920, MirrorTvStartValidator.alignTo16(1920, 320, 1920))
+    }
+
+    @Test
+    fun mirrorTvRoutesRequireAuthAndValidatePayload() = testApplication {
+        var started: ValidatedMirrorTvStart? = null
+        var stopped = false
+
+        val backend = object : BridgeBackend {
+            override suspend fun getTree(focusOnly: Boolean, afterKey: Boolean): List<TreeNodeDto> = emptyList()
+            override suspend fun performAction(id: String, action: NodeAction, value: Float?): Boolean = false
+            override suspend fun launchApp(target: String): Boolean = false
+            override suspend fun captureScreenshot(maxWidth: Int?): ScreenshotOutcome =
+                ScreenshotOutcome.Unavailable("unused")
+            override suspend fun getPlayback(): PlaybackStateDto = PlaybackStateDto(available = false)
+            override suspend fun seekTo(positionMs: Long): Boolean = false
+            override suspend fun startTvMirror(config: ValidatedMirrorTvStart): MirrorStartResponseDto {
+                started = config
+                return MirrorStartResponseDto(ok = true, port = 43210, token = "fedcba9876543210fedcba9876543210")
+            }
+            override suspend fun stopTvMirror(): Boolean {
+                stopped = true
+                return true
+            }
+            override val events: SharedFlow<AccessibilityBridgeEvent> = MutableSharedFlow()
+        }
+
+        application {
+            configureBridgeModule(
+                backend = backend,
+                tokenProvider = { testToken },
+                feedStore = null,
+            )
+        }
+
+        val unauth = client.post("/mirror/tv/start") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"codec":"avc","width":1280,"height":720,"fps":60,"bitrate_bps":8000000}""")
+        }
+        assertEquals(HttpStatusCode.Unauthorized, unauth.status)
+        assertNull(started)
+
+        val bad = client.post("/mirror/tv/start") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            contentType(ContentType.Application.Json)
+            setBody("""{"codec":"hevc","width":1280,"height":720,"fps":60,"bitrate_bps":15000000}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, bad.status)
+        assertNull(started)
+
+        val ok = client.post("/mirror/tv/start") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            contentType(ContentType.Application.Json)
+            setBody("""{"codec":"avc","width":1280,"height":720,"fps":60,"bitrate_bps":8000000}""")
+        }
+        assertEquals(HttpStatusCode.OK, ok.status)
+        assertTrue(ok.bodyAsText().contains("43210"))
+        assertEquals(1280, started?.width)
+        assertEquals(8_000_000, started?.bitrateBps)
+
+        val stop = client.post("/mirror/tv/stop") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+        }
+        assertEquals(HttpStatusCode.OK, stop.status)
+        assertTrue(stopped)
     }
 }

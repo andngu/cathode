@@ -77,7 +77,8 @@ priv fn cli_help_text() -> str {
     b.push_str("  graph <subcommand>        Inspect or clear the learned navigation graph\n")
     b.push_str("      show [app]            Show learned screens and verified transitions\n")
     b.push_str("      clear [app]           Clear learned graph (all apps or one package)\n")
-    b.push_str("  mirror [options]          Print the browser URL for PC → TV mirroring\n")
+    b.push_str("  mirror [options]          Print the browser URL for PC ↔ TV mirroring\n")
+    b.push_str("      --from-tv             Open directly in TV → PC viewer mode\n")
     b.push_str("      --device <name>       Target TV device name (reserved for UI hint)\n")
     b.push_str("      --no-token            Omit #token=... fragment from the printed URL\n")
     b.push_str("  help, --help, -h          Show this help message\n")
@@ -853,10 +854,14 @@ priv fn cli_run_graph(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std
 priv fn cli_run_mirror(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let device = ""
     let include_token = true
+    let from_tv = false
     let i: u64 = 1u64
     while i < args.len() {
         if args[i] == "--no-token" {
             include_token = false
+            i += 1u64
+        } else if args[i] == "--from-tv" {
+            from_tv = true
             i += 1u64
         } else if args[i] == "--device" {
             if i + 1u64 >= args.len() {
@@ -909,7 +914,14 @@ priv fn cli_run_mirror(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
         }
     }
     if include_token && !token.is_empty() {
-        std.sys.Stdio.write_out("http://$bind_text:$mirror_port/#token=$token\n")?
+        if from_tv {
+            std.sys.Stdio.write_out("http://$bind_text:$mirror_port/#token=$token&mode=tv_to_pc\n")?
+        } else {
+            std.sys.Stdio.write_out("http://$bind_text:$mirror_port/#token=$token\n")?
+        }
+    } else if from_tv {
+        let _ = device
+        std.sys.Stdio.write_out("http://$bind_text:$mirror_port/#mode=tv_to_pc\n")?
     } else {
         let _ = device
         std.sys.Stdio.write_out("http://$bind_text:$mirror_port/\n")?

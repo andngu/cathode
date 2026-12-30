@@ -114,6 +114,7 @@ object MirrorSessionManager {
         bindHost: String,
         config: ValidatedMirrorStart,
     ): MirrorStartResponseDto {
+        TvMirrorSessionManager.stopSession(notifyRemote = true)
         stopSession(notifyRemote = true)
 
         val serverChannel = try {

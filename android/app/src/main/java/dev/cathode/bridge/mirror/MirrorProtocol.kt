@@ -1,6 +1,7 @@
 package dev.cathode.bridge.mirror
 
 import dev.cathode.bridge.model.MirrorStartRequestDto
+import dev.cathode.bridge.model.MirrorTvStartRequestDto
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -205,5 +206,53 @@ object MirrorStartValidator {
             height = height,
             fps = fps,
         )
+    }
+}
+
+data class ValidatedMirrorTvStart(
+    val codec: String,
+    val mimeType: String,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val bitrateBps: Int,
+)
+
+object MirrorTvStartValidator {
+    const val MIN_WIDTH = 320
+    const val MAX_WIDTH = 1920
+    const val MIN_HEIGHT = 240
+    const val MAX_HEIGHT = 1088
+    const val MIN_FPS = 15
+    const val MAX_FPS = 60
+    const val MIN_BITRATE_BPS = 500_000
+    const val MAX_AVC_BITRATE_BPS = 20_000_000
+    const val MAX_HEVC_BITRATE_BPS = 10_000_000
+
+    fun validate(request: MirrorTvStartRequestDto): ValidatedMirrorTvStart? {
+        val rawCodec = (request.codec ?: "avc").trim().lowercase()
+        val (normalizedCodec, mimeType, maxBitrate) = when (rawCodec) {
+            "avc", "h264" -> Triple("avc", "video/avc", MAX_AVC_BITRATE_BPS)
+            "hevc", "h265" -> Triple("hevc", "video/hevc", MAX_HEVC_BITRATE_BPS)
+            else -> return null
+        }
+        if (request.width !in MIN_WIDTH..MAX_WIDTH) return null
+        if (request.height !in MIN_HEIGHT..MAX_HEIGHT) return null
+        if (request.fps !in MIN_FPS..MAX_FPS) return null
+        if (request.bitrateBps !in MIN_BITRATE_BPS..maxBitrate) return null
+        return ValidatedMirrorTvStart(
+            codec = normalizedCodec,
+            mimeType = mimeType,
+            width = request.width,
+            height = request.height,
+            fps = request.fps,
+            bitrateBps = request.bitrateBps,
+        )
+    }
+
+    fun alignTo16(value: Int, min: Int, max: Int): Int {
+        val clamped = value.coerceIn(min, max)
+        val aligned = clamped and 15.inv()
+        return if (aligned < min) (min + 15) and 15.inv() else aligned
     }
 }

@@ -16,7 +16,9 @@ import dev.cathode.bridge.launcher.LauncherFeedServer
 import dev.cathode.bridge.launcher.LauncherFeedStore
 import dev.cathode.bridge.launcher.LauncherFeedValidator
 import dev.cathode.bridge.mirror.MirrorStartValidator
+import dev.cathode.bridge.mirror.MirrorTvStartValidator
 import dev.cathode.bridge.mirror.ValidatedMirrorStart
+import dev.cathode.bridge.mirror.ValidatedMirrorTvStart
 import dev.cathode.bridge.model.AccessibilityBridgeEvent
 import dev.cathode.bridge.model.ActionRequestDto
 import dev.cathode.bridge.model.ActionResponseDto
@@ -27,6 +29,7 @@ import dev.cathode.bridge.model.IntentResponseDto
 import dev.cathode.bridge.model.LaunchRequestDto
 import dev.cathode.bridge.model.MirrorStartRequestDto
 import dev.cathode.bridge.model.MirrorStartResponseDto
+import dev.cathode.bridge.model.MirrorTvStartRequestDto
 import dev.cathode.bridge.model.NodeAction
 import dev.cathode.bridge.model.OverlayRequestDto
 import dev.cathode.bridge.model.PlaybackStateDto
@@ -91,6 +94,9 @@ interface BridgeBackend {
     suspend fun startMirror(config: ValidatedMirrorStart): MirrorStartResponseDto =
         MirrorStartResponseDto(ok = false, error = "unsupported")
     suspend fun stopMirror(): Boolean = false
+    suspend fun startTvMirror(config: ValidatedMirrorTvStart): MirrorStartResponseDto =
+        MirrorStartResponseDto(ok = false, error = "unsupported")
+    suspend fun stopTvMirror(): Boolean = false
     val events: SharedFlow<AccessibilityBridgeEvent>
 
     /**
@@ -399,6 +405,42 @@ fun Application.configureBridgeModule(
 
         post("/mirror/stop") {
             val ok = backend.stopMirror()
+            call.respond(HttpStatusCode.OK, ActionResponseDto(ok = ok))
+        }
+
+        post("/mirror/tv/start") {
+            val rawBody = try {
+                call.receiveText()
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, MirrorStartResponseDto(ok = false, error = "invalid_request"))
+                return@post
+            }
+
+            if (rawBody.length > BridgeHttpServer.MAX_ACTION_BODY_BYTES) {
+                call.respond(HttpStatusCode.PayloadTooLarge, MirrorStartResponseDto(ok = false, error = "payload_too_large"))
+                return@post
+            }
+
+            val request = try {
+                BridgeJson.instance.decodeFromString<MirrorTvStartRequestDto>(rawBody)
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, MirrorStartResponseDto(ok = false, error = "invalid_json"))
+                return@post
+            }
+
+            val validated = MirrorTvStartValidator.validate(request)
+            if (validated == null) {
+                call.respond(HttpStatusCode.BadRequest, MirrorStartResponseDto(ok = false, error = "invalid_config"))
+                return@post
+            }
+
+            val response = backend.startTvMirror(validated)
+            val status = if (response.ok) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable
+            call.respond(status, response)
+        }
+
+        post("/mirror/tv/stop") {
+            val ok = backend.stopTvMirror()
             call.respond(HttpStatusCode.OK, ActionResponseDto(ok = ok))
         }
 

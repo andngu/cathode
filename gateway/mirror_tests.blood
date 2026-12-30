@@ -187,6 +187,41 @@ test "mirror: 64-bit ws_unmask_inplace matches http.ws_decode_frame across all a
     }
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn mirror_tv_to_pc_hot_path_zero_alloc(cmir_buf: [u8], mut hdr: [u8]) -> u64 {
+    let .Some(parsed) = cmir_parse_stream_header(cmir_buf) else { return 0u64 }
+    let frame_len = CMIR_HEADER_LEN + parsed.payload_len.to_u64()
+    if cmir_buf.len < frame_len { return 0u64 }
+    ws_write_server_binary_header(mut hdr, frame_len)
+}
+
+test "mirror: server ws binary header writer matches http.ws_decode_frame and allocates zero bytes" {
+    let lengths: [u64; 3] = [24u64, 300u64, 70_000u64]
+    let expected_hdr: [u64; 3] = [2u64, 4u64, 10u64]
+    for i in 0u64..3u64 {
+        let len = lengths[i]
+        let payload = std.bytes.Bytes.zeroed(len)
+        let hdr: [u8; 10] = [0u8; 10]
+        let hlen = ws_write_server_binary_header(mut hdr, len)
+        assert hlen == expected_hdr[i]
+        let full = std.bytes.Bytes.with_capacity(hlen + len)
+        full.push_bytes(hdr[0u64..hlen])
+        full.push_bytes(payload.view_of())
+        match http.ws_decode_frame(full.view_of(), MIRROR_MAX_WS_FRAME) {
+            http.WsDecoded.Frame { frame, .. } => {
+                assert frame.fin && frame.opcode == http.WS_OPCODE_BINARY && frame.payload.len() == len
+            }
+            _ => assert false,
+        }
+    }
+
+    let cmir = std.bytes.Bytes.with_capacity(CMIR_HEADER_LEN + 4u64)
+    cmir_write_header(mut cmir, CMIR_KIND_VIDEO_KEYFRAME, 0u16, 1000u64, 4u32)
+    cmir.push_bytes(b"\x00\x00\x00\x01")
+    let out_hdr: [u8; 10] = [0u8; 10]
+    assert mirror_tv_to_pc_hot_path_zero_alloc(cmir.view_of(), mut out_hdr) == 2u64
+}
+
 test "mirror: extract_direct_ipv4 enforces private IPv4 allowlist" {
     assert extract_direct_ipv4("http://192.168.1.114:8765") is .Some(_)
     assert extract_direct_ipv4("http://127.0.0.1:8765/") is .Some(_)
