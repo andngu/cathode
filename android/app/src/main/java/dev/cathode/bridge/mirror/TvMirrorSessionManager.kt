@@ -1,9 +1,16 @@
 package dev.cathode.bridge.mirror
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -15,6 +22,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import androidx.core.content.ContextCompat
 import dev.cathode.bridge.model.MirrorStartResponseDto
 import java.io.EOFException
 import java.io.IOException
@@ -44,11 +52,13 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 object TvMirrorSessionManager {
     private const val TAG = "TvMirrorSession"
     private const val ACCEPT_TIMEOUT_MS = 15_000L
-    private const val CONSENT_TIMEOUT_SECONDS = 35L
+    private const val CONSENT_TIMEOUT_SECONDS = 60L
     private const val OUTPUT_TIMEOUT_US = 10_000L
     private const val SEND_BUFFER_BYTES = 2 * 1024 * 1024
     private const val RECEIVE_BUFFER_BYTES = 64 * 1024
     private const val DISCARD_BUF_BYTES = 4096
+    private const val AUDIO_SAMPLE_RATE = 48_000
+    private const val AUDIO_FRAME_BYTES = 1920 // 10ms stereo PCM16 (480 * 4)
 
     private val secureRandom = SecureRandom()
     private val stateLock = Any()
@@ -58,6 +68,7 @@ object TvMirrorSessionManager {
 
     private class Session(
         val id: Long,
+        val appContext: Context,
         val config: ValidatedMirrorTvStart,
         val token: String,
         val serverChannel: ServerSocketChannel,
@@ -69,6 +80,7 @@ object TvMirrorSessionManager {
         val txLock = Any()
         val codecRwLock = ReentrantReadWriteLock()
         val framesSent = AtomicLong(0L)
+        val audioPacketsSent = AtomicLong(0L)
         val headerDirect: ByteBuffer = ByteBuffer.allocateDirect(MirrorProtocol.HEADER_BYTES)
         val headerScratch = ByteArray(MirrorProtocol.HEADER_BYTES)
 
@@ -98,6 +110,12 @@ object TvMirrorSessionManager {
 
         @Volatile
         var ctrlThread: Thread? = null
+
+        @Volatile
+        var audioRecord: AudioRecord? = null
+
+        @Volatile
+        var audioThread: Thread? = null
 
         fun sendControl(kind: Int, ptsUs: Long = 0L) {
             val ch = clientChannel ?: return
@@ -180,6 +198,7 @@ object TvMirrorSessionManager {
         val session = synchronized(stateLock) {
             val s = Session(
                 id = nextSessionId++,
+                appContext = context.applicationContext,
                 config = config,
                 token = token,
                 serverChannel = serverChannel,
@@ -193,6 +212,7 @@ object TvMirrorSessionManager {
             val consentIntent = Intent(context, MirrorConsentActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 putExtra(MirrorConsentActivity.EXTRA_SESSION_ID, session.id)
+                putExtra(MirrorConsentActivity.EXTRA_AUDIO_ENABLED, config.audio)
             }
             context.startActivity(consentIntent)
         } catch (e: Exception) {
@@ -408,6 +428,10 @@ object TvMirrorSessionManager {
             session.virtualDisplay = vDisplay
             Log.i(TAG, "TV mirror session #${session.id} capturing ${encW}x${encH}@${session.config.fps} via ${encoder.name}")
 
+            if (session.config.audio) {
+                startAudioCapture(session, projection)
+            }
+
             runEncoderDrain(session, encoder)
         } catch (_: EOFException) {
             Log.i(TAG, "TV mirror session #${session.id} peer disconnected")
@@ -422,6 +446,102 @@ object TvMirrorSessionManager {
             }
             cleanupSession(session, notifyRemote = false)
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAudioCapture(session: Session, projection: MediaProjection) {
+        if (ContextCompat.checkSelfPermission(session.appContext, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.i(TAG, "TV mirror session #${session.id} audio skipped (RECORD_AUDIO not granted)")
+            return
+        }
+        val thread = Thread({
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            } catch (_: Exception) {
+            }
+            var record: AudioRecord? = null
+            try {
+                val captureCfg = AudioPlaybackCaptureConfiguration.Builder(projection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build()
+                val fmt = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(AUDIO_SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                    .build()
+                val minBuf = AudioRecord.getMinBufferSize(
+                    AUDIO_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                )
+                if (minBuf <= 0) {
+                    Log.w(TAG, "TV mirror session #${session.id} invalid AudioRecord minBuf=$minBuf")
+                    return@Thread
+                }
+                val targetBuf = maxOf(minBuf, AUDIO_FRAME_BYTES * 4)
+                val built = AudioRecord.Builder()
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(targetBuf)
+                    .setAudioPlaybackCaptureConfig(captureCfg)
+                    .build()
+                record = built
+                session.audioRecord = built
+                if (session.stopping.get()) return@Thread
+                built.startRecording()
+                Log.i(TAG, "TV mirror session #${session.id} AudioPlaybackCapture started (${AUDIO_SAMPLE_RATE}Hz stereo)")
+
+                val pcmDirect = ByteBuffer.allocateDirect(AUDIO_FRAME_BYTES)
+                while (!session.stopping.get()) {
+                    pcmDirect.clear()
+                    val n = built.read(pcmDirect, AUDIO_FRAME_BYTES, AudioRecord.READ_BLOCKING)
+                    if (n < 0) {
+                        if (!session.stopping.get()) {
+                            Log.w(TAG, "TV mirror session #${session.id} AudioRecord read returned $n")
+                        }
+                        break
+                    }
+                    if (n == 0) continue
+                    val aligned = n and 3.inv()
+                    if (aligned <= 0) continue
+                    pcmDirect.position(0)
+                    pcmDirect.limit(aligned)
+                    if (!session.sendVideoBuffer(
+                            MirrorProtocol.KIND_AUDIO_FRAME,
+                            MirrorProtocol.FLAG_AUDIO_PCM16,
+                            System.nanoTime() / 1000L,
+                            pcmDirect,
+                        )
+                    ) {
+                        break
+                    }
+                    session.audioPacketsSent.incrementAndGet()
+                }
+            } catch (e: Exception) {
+                if (!session.stopping.get()) {
+                    Log.w(TAG, "TV mirror session #${session.id} audio capture error: ${e.message}")
+                }
+            } finally {
+                session.audioRecord = null
+                if (record != null) {
+                    try {
+                        record.stop()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        record.release()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }, "cathode-mirror-tv-audio").apply {
+            isDaemon = true
+            start()
+        }
+        session.audioThread = thread
     }
 
     private fun runControlReader(session: Session, channel: SocketChannel) {
@@ -605,6 +725,21 @@ object TvMirrorSessionManager {
             }
         }
 
+        session.audioThread?.interrupt()
+        session.audioThread = null
+        val rec = session.audioRecord
+        session.audioRecord = null
+        if (rec != null) {
+            try {
+                rec.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                rec.release()
+            } catch (_: Exception) {
+            }
+        }
+
         val proj = session.projection
         session.projection = null
         if (proj != null) {
@@ -620,7 +755,7 @@ object TvMirrorSessionManager {
 
         Log.i(
             TAG,
-            "TV mirror session #${session.id} stopped (codec=${session.config.codec}, sent=${session.framesSent.get()})",
+            "TV mirror session #${session.id} stopped (codec=${session.config.codec}, sent=${session.framesSent.get()}, audio=${session.audioPacketsSent.get()})",
         )
     }
 

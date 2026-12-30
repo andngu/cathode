@@ -62,6 +62,7 @@ data class MirrorTvStartRequestDto(
     val fps: Int = 60,
     @SerialName("bitrate_bps")
     val bitrateBps: Int = 8_000_000,
+    val audio: Boolean = true,
 )
 
 @Serializable

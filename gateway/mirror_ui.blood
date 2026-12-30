@@ -453,10 +453,16 @@ priv const MIRROR_UI_HTML: str = """
     </div>
     <div class="preview-bar">
       <span>Preview of stream sent to TV</span>
-      <label class="kbd-toggle" for="pcPreviewToggle">
-        <input id="pcPreviewToggle" type="checkbox" checked>
-        Show Preview
-      </label>
+      <div style="display:flex;align-items:center;gap:14px;">
+        <label class="kbd-toggle" for="pcAudioToggle">
+          <input id="pcAudioToggle" type="checkbox" checked>
+          Share Audio
+        </label>
+        <label class="kbd-toggle" for="pcPreviewToggle">
+          <input id="pcPreviewToggle" type="checkbox" checked>
+          Show Preview
+        </label>
+      </div>
     </div>
     <div id="pcPreviewWrap" class="canvas-wrap" style="margin-top:8px;">
       <video id="pcPreviewVideo" autoplay muted playsinline></video>
@@ -507,7 +513,17 @@ priv const MIRROR_UI_HTML: str = """
       <button id="tvStopBtn" class="stop" disabled>Stop</button>
       <button id="fsBtn" type="button">Fullscreen</button>
     </div>
-    <div id="canvasWrap" class="canvas-wrap" tabindex="0">
+    <div class="preview-bar">
+      <label class="kbd-toggle" for="tvAudioToggle">
+        <input id="tvAudioToggle" type="checkbox" checked>
+        TV Audio
+      </label>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button id="tvMuteBtn" class="remote-btn" type="button">Mute</button>
+        <input id="tvVolSlider" type="range" min="0" max="100" value="100" aria-label="TV audio volume" style="width:110px;padding:0;">
+      </div>
+    </div>
+    <div id="canvasWrap" class="canvas-wrap" tabindex="0" style="margin-top:8px;">
       <canvas id="tvCanvas" width="1280" height="720"></canvas>
       <div id="tapRipple" class="tap-ripple"></div>
       <div id="canvasHint" class="canvas-hint">Click Watch TV, then approve on your TV remote</div>
@@ -601,6 +617,9 @@ priv const MIRROR_UI_HTML: str = """
   const KIND_PING = 5;
   const KIND_PONG = 6;
   const KIND_STOP = 8;
+  const KIND_AUDIO_CONFIG = 9;
+  const KIND_AUDIO_FRAME = 10;
+  const FLAG_AUDIO_PCM16 = 1;
 
   const $ = (id) => document.getElementById(id);
   const tokenEl = $("token");
@@ -618,7 +637,11 @@ priv const MIRROR_UI_HTML: str = """
   const pcPreviewBadge = $("pcPreviewBadge");
   const pcPreviewHint = $("pcPreviewHint");
   const pcPreviewToggle = $("pcPreviewToggle");
+  const pcAudioToggle = $("pcAudioToggle");
   const tvToPcPanel = $("tvToPcPanel");
+  const tvAudioToggle = $("tvAudioToggle");
+  const tvMuteBtn = $("tvMuteBtn");
+  const tvVolSlider = $("tvVolSlider");
   const remotePanel = $("remotePanel");
   const remoteDeviceRow = $("remoteDeviceRow");
   const remoteStatePill = $("remoteStatePill");
@@ -657,6 +680,19 @@ priv const MIRROR_UI_HTML: str = """
   let tvDecoderConfig = null;
   let tvTriedSwFallback = false;
   let tvPacketsRecv = 0;
+  let tvAudioCtx = null;
+  let tvAudioWorkletUrl = null;
+  let tvAudioPlayNode = null;
+  let tvGainNode = null;
+  let tvMuted = false;
+  let tvAudioPackets = 0;
+  let tvAudioInitErr = "";
+  let pcAudioCtx = null;
+  let pcAudioWorkletUrl = null;
+  let pcAudioNode = null;
+  let pcAudioSource = null;
+  let pcAudioGain = null;
+  let pcAudioActive = false;
 
   // Load #token=... and optional #mode=tv_to_pc from URL fragment once and scrub the URL.
   if (location.hash.length > 1) {
@@ -927,10 +963,222 @@ priv const MIRROR_UI_HTML: str = """
     return tryProfiles("avc", 0, avcProfiles, hwThenAny, { avc: { format: "annexb" } }, width, height, fps, bitrateBps);
   }
 
+  function createAudioCaptureWorkletUrl() {
+    const src = [
+      "class CathodePcmCapture extends AudioWorkletProcessor {",
+      "  constructor() {",
+      "    super();",
+      "    this.chunkFrames = 480;",
+      "    this.buf = new Int16Array(this.chunkFrames * 2);",
+      "    this.pos = 0;",
+      "  }",
+      "  process(inputs) {",
+      "    const inp = inputs[0];",
+      "    if (!inp || !inp.length || !inp[0]) return true;",
+      "    const l = inp[0];",
+      "    const r = inp.length > 1 && inp[1] ? inp[1] : l;",
+      "    for (let i = 0; i < l.length; i++) {",
+      "      let sl = l[i]; if (sl > 1) sl = 1; else if (sl < -1) sl = -1;",
+      "      let sr = r[i]; if (sr > 1) sr = 1; else if (sr < -1) sr = -1;",
+      "      const o = this.pos * 2;",
+      "      this.buf[o] = sl < 0 ? sl * 32768 : sl * 32767;",
+      "      this.buf[o + 1] = sr < 0 ? sr * 32768 : sr * 32767;",
+      "      this.pos += 1;",
+      "      if (this.pos >= this.chunkFrames) {",
+      "        const out = this.buf.buffer;",
+      "        this.port.postMessage(out, [out]);",
+      "        this.buf = new Int16Array(this.chunkFrames * 2);",
+      "        this.pos = 0;",
+      "      }",
+      "    }",
+      "    return true;",
+      "  }",
+      "}",
+      "registerProcessor('cathode-pcm-capture', CathodePcmCapture);",
+    ].join(String.fromCharCode(10));
+    return URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
+  }
+
+  function createAudioPlayWorkletUrl() {
+    const src = [
+      "class CathodePcmPlay extends AudioWorkletProcessor {",
+      "  constructor() {",
+      "    super();",
+      "    this.cap = 16384;",
+      "    this.mask = this.cap - 1;",
+      "    this.left = new Float32Array(this.cap);",
+      "    this.right = new Float32Array(this.cap);",
+      "    this.r = 0; this.w = 0; this.count = 0;",
+      "    this.started = false; this.lastL = 0; this.lastR = 0;",
+      "    this.port.onmessage = (ev) => {",
+      "      const raw = ev.data;",
+      "      if (!(raw instanceof ArrayBuffer) || raw.byteLength < 4) return;",
+      "      const i16 = new Int16Array(raw);",
+      "      const frames = i16.length >> 1;",
+      "      for (let i = 0; i < frames; i++) {",
+      "        if (this.count >= this.cap) { this.r = (this.r + 1) & this.mask; this.count -= 1; }",
+      "        this.left[this.w] = i16[i * 2] / 32768;",
+      "        this.right[this.w] = i16[i * 2 + 1] / 32768;",
+      "        this.w = (this.w + 1) & this.mask;",
+      "        this.count += 1;",
+      "      }",
+      "      if (this.count > 4800) {",
+      "        const drop = this.count - 2400;",
+      "        this.r = (this.r + drop) & this.mask;",
+      "        this.count -= drop;",
+      "      }",
+      "      if (!this.started && this.count >= 1440) this.started = true;",
+      "    };",
+      "  }",
+      "  process(_inputs, outputs) {",
+      "    const out = outputs[0];",
+      "    if (!out || !out.length || !out[0]) return true;",
+      "    const ol = out[0];",
+      "    const or = out.length > 1 && out[1] ? out[1] : null;",
+      "    for (let i = 0; i < ol.length; i++) {",
+      "      if (this.started && this.count > 0) {",
+      "        this.lastL = this.left[this.r];",
+      "        this.lastR = this.right[this.r];",
+      "        this.r = (this.r + 1) & this.mask;",
+      "        this.count -= 1;",
+      "      } else {",
+      "        this.lastL *= 0.9;",
+      "        this.lastR *= 0.9;",
+      "      }",
+      "      ol[i] = this.lastL;",
+      "      if (or) or[i] = this.lastR;",
+      "    }",
+      "    return true;",
+      "  }",
+      "}",
+      "registerProcessor('cathode-pcm-play', CathodePcmPlay);",
+    ].join(String.fromCharCode(10));
+    return URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
+  }
+
+  function stopPcAudio() {
+    pcAudioActive = false;
+    if (pcAudioSource) { try { pcAudioSource.disconnect(); } catch (_) {} pcAudioSource = null; }
+    if (pcAudioNode) { try { pcAudioNode.port.onmessage = null; pcAudioNode.disconnect(); } catch (_) {} pcAudioNode = null; }
+    if (pcAudioGain) { try { pcAudioGain.disconnect(); } catch (_) {} pcAudioGain = null; }
+    if (pcAudioCtx) { try { pcAudioCtx.close(); } catch (_) {} pcAudioCtx = null; }
+    if (pcAudioWorkletUrl) { try { URL.revokeObjectURL(pcAudioWorkletUrl); } catch (_) {} pcAudioWorkletUrl = null; }
+  }
+
+  async function startPcAudioCapture(mediaStream) {
+    stopPcAudio();
+    if (!pcAudioToggle.checked || !mediaStream) return { ok: false, reason: "disabled" };
+    const tracks = mediaStream.getAudioTracks ? mediaStream.getAudioTracks() : [];
+    if (!tracks.length) return { ok: false, reason: "no_track" };
+    if (typeof AudioContext === "undefined") return { ok: false, reason: "AudioContext unsupported" };
+    try {
+      const ctx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+      pcAudioCtx = ctx;
+      if (!ctx.audioWorklet) {
+        stopPcAudio();
+        return { ok: false, reason: "AudioWorklet requires localhost or HTTPS" };
+      }
+      await ctx.resume();
+      const url = createAudioCaptureWorkletUrl();
+      pcAudioWorkletUrl = url;
+      await ctx.audioWorklet.addModule(url);
+      const src = ctx.createMediaStreamSource(new MediaStream([tracks[0]]));
+      const node = new AudioWorkletNode(ctx, "cathode-pcm-capture", {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        channelCount: 2,
+        channelCountMode: "explicit",
+      });
+      const silent = ctx.createGain();
+      silent.gain.value = 0;
+      pcAudioSource = src;
+      pcAudioNode = node;
+      pcAudioGain = silent;
+      node.port.onmessage = (ev) => {
+        if (!running || !ev.data) return;
+        const pcm = ev.data;
+        const ptsUs = Math.round(performance.now() * 1000);
+        if (worker) {
+          worker.postMessage({ type: "audio", ptsUs, pcm }, [pcm]);
+        } else if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount <= 512 * 1024) {
+          const bytes = new Uint8Array(pcm);
+          const total = CMIR_HEADER + bytes.byteLength;
+          ensureSlab(total);
+          const dv = new DataView(txSlab.buffer, txSlab.byteOffset, CMIR_HEADER);
+          dv.setUint8(0, 0x43); dv.setUint8(1, 0x4d); dv.setUint8(2, 0x49); dv.setUint8(3, 0x52);
+          dv.setUint8(4, CMIR_VERSION); dv.setUint8(5, KIND_AUDIO_FRAME); dv.setUint16(6, FLAG_AUDIO_PCM16, false);
+          dv.setBigUint64(8, BigInt(Math.max(0, ptsUs)), false); dv.setUint32(16, bytes.byteLength, false);
+          txSlab.set(bytes, CMIR_HEADER);
+          ws.send(txSlab.subarray(0, total));
+          bytesSent += bytes.byteLength;
+        }
+      };
+      src.connect(node);
+      node.connect(silent);
+      silent.connect(ctx.destination);
+      pcAudioActive = true;
+      return { ok: true, reason: "" };
+    } catch (err) {
+      stopPcAudio();
+      return { ok: false, reason: String(err && err.message ? err.message : err) };
+    }
+  }
+
+  function updateTvAudioGain() {
+    if (!tvGainNode) return;
+    tvGainNode.gain.value = tvMuted ? 0 : (Number(tvVolSlider.value) / 100);
+  }
+
+  function stopTvAudio() {
+    if (tvAudioPlayNode) { try { tvAudioPlayNode.disconnect(); } catch (_) {} tvAudioPlayNode = null; }
+    if (tvGainNode) { try { tvGainNode.disconnect(); } catch (_) {} tvGainNode = null; }
+    if (tvAudioCtx) { try { tvAudioCtx.close(); } catch (_) {} tvAudioCtx = null; }
+    if (tvAudioWorkletUrl) { try { URL.revokeObjectURL(tvAudioWorkletUrl); } catch (_) {} tvAudioWorkletUrl = null; }
+  }
+
+  async function startTvAudioPlayback() {
+    stopTvAudio();
+    tvAudioInitErr = "";
+    if (!tvAudioToggle.checked) return { ok: false, reason: "disabled" };
+    if (typeof AudioContext === "undefined") {
+      tvAudioInitErr = "AudioContext unsupported";
+      return { ok: false, reason: tvAudioInitErr };
+    }
+    try {
+      const ctx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+      tvAudioCtx = ctx;
+      if (!ctx.audioWorklet) {
+        stopTvAudio();
+        tvAudioInitErr = "AudioWorklet requires localhost or HTTPS";
+        return { ok: false, reason: tvAudioInitErr };
+      }
+      await ctx.resume();
+      const url = createAudioPlayWorkletUrl();
+      tvAudioWorkletUrl = url;
+      await ctx.audioWorklet.addModule(url);
+      const node = new AudioWorkletNode(ctx, "cathode-pcm-play", {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+      const gain = ctx.createGain();
+      tvAudioPlayNode = node;
+      tvGainNode = gain;
+      updateTvAudioGain();
+      node.connect(gain);
+      gain.connect(ctx.destination);
+      return { ok: true, reason: "" };
+    } catch (err) {
+      stopTvAudio();
+      tvAudioInitErr = String(err && err.message ? err.message : err);
+      return { ok: false, reason: tvAudioInitErr };
+    }
+  }
+
   function createSenderWorker() {
     const workerSrc = [
       "const CMIR_HEADER = 20, CMIR_VERSION = 1;",
-      "const KIND_CONFIG = 1, KIND_KEYFRAME = 2, KIND_DELTA = 3, KIND_REQUEST_IDR = 4, KIND_PING = 5, KIND_PONG = 6, KIND_STOP = 8;",
+      "const KIND_CONFIG = 1, KIND_KEYFRAME = 2, KIND_DELTA = 3, KIND_REQUEST_IDR = 4, KIND_PING = 5, KIND_PONG = 6, KIND_STOP = 8, KIND_AUDIO_CONFIG = 9, KIND_AUDIO_FRAME = 10, FLAG_AUDIO_PCM16 = 1;",
       "let running = false, ws = null, encoder = null, reader = null;",
       "let pingTimer = null, statsTimer = null;",
       "let forceNextKey = true, frameIndex = 0, framesSent = 0, bytesSent = 0, keyframeCount = 0, senderDropped = 0, relayDropped = 0, lastRttMs = null;",
@@ -961,6 +1209,19 @@ priv const MIRROR_UI_HTML: str = """
       "self.onmessage = async (ev) => {",
       "  const m = ev.data;",
       "  if (m.type === 'stop') { await shutdown(!!m.sendStop, false, 'Idle', '', false); return; }",
+      "  if (m.type === 'audio') {",
+      "    if (!running || !ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 512 * 1024 || !m.pcm) return;",
+      "    const bytes = new Uint8Array(m.pcm);",
+      "    const total = CMIR_HEADER + bytes.byteLength; ensureSlab(total);",
+      "    const dv = new DataView(txSlab.buffer, txSlab.byteOffset, CMIR_HEADER);",
+      "    dv.setUint8(0, 0x43); dv.setUint8(1, 0x4d); dv.setUint8(2, 0x49); dv.setUint8(3, 0x52);",
+      "    dv.setUint8(4, CMIR_VERSION); dv.setUint8(5, KIND_AUDIO_FRAME); dv.setUint16(6, FLAG_AUDIO_PCM16, false);",
+      "    dv.setBigUint64(8, BigInt(Math.max(0, Math.round(m.ptsUs || 0))), false); dv.setUint32(16, bytes.byteLength, false);",
+      "    txSlab.set(bytes, CMIR_HEADER);",
+      "    ws.send(txSlab.subarray(0, total));",
+      "    bytesSent += bytes.byteLength;",
+      "    return;",
+      "  }",
       "  if (m.type !== 'start') return;",
       "  const { wsUrl, token, device, wireCodec, flags, encCfg, capW, capH, fps, readable } = m;",
       "  forceNextKey = true; frameIndex = 0; framesSent = 0; bytesSent = 0; keyframeCount = 0; senderDropped = 0; relayDropped = 0; lastRttMs = null;",
@@ -1071,6 +1332,7 @@ priv const MIRROR_UI_HTML: str = """
       }
       stream = null;
     }
+    stopPcAudio();
     if (ws) {
       const sock = ws;
       ws = null;
@@ -1122,10 +1384,24 @@ priv const MIRROR_UI_HTML: str = """
     lastRttMs = null;
 
     try {
-      stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { width: { ideal: maxW }, height: { ideal: maxH }, frameRate: { ideal: fps } },
-        audio: false,
-      });
+      const wantAudio = pcAudioToggle.checked;
+      const videoConstraints = { width: { ideal: maxW }, height: { ideal: maxH }, frameRate: { ideal: fps } };
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: videoConstraints,
+          audio: wantAudio ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2, sampleRate: 48000 } : false,
+          systemAudio: wantAudio ? "include" : "exclude",
+        });
+      } catch (gdmErr) {
+        if (gdmErr && gdmErr.name === "TypeError") {
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: videoConstraints,
+            audio: wantAudio,
+          });
+        } else {
+          throw gdmErr;
+        }
+      }
       const track = stream.getVideoTracks()[0];
       if (!track) throw new Error("No video track returned by getDisplayMedia.");
       try { track.contentHint = "motion"; } catch (_) {}
@@ -1147,6 +1423,9 @@ priv const MIRROR_UI_HTML: str = """
       const capW = Math.max(320, Math.min(3840, srcW & ~1));
       const capH = Math.max(240, Math.min(2160, srcH & ~1));
       syncPcPreview("Connecting · " + capW + "×" + capH + "@" + fps);
+
+      // Start AudioContext immediately while getDisplayMedia's user gesture is still active.
+      const pcAudioRes = wantAudio ? await startPcAudioCapture(stream) : { ok: false, reason: "disabled" };
 
       const picked = await pickEncoderConfig(codecChoice, capW, capH, fps, bitrateBps);
       if (!picked) {
@@ -1176,7 +1455,19 @@ priv const MIRROR_UI_HTML: str = """
               setStatus("Live", "live");
               syncPcPreview("Live on TV · " + msg.capW + "×" + msg.capH + "@" + msg.fps);
               $("statCodec").textContent = msg.wireCodec.toUpperCase();
-              setLog("Worker · " + msg.capW + "x" + msg.capH + "@" + msg.fps + " · " + msg.codec + " (" + msg.hw + ")", false);
+              const baseLog = "Worker · " + msg.capW + "x" + msg.capH + "@" + msg.fps + " · " + msg.codec + " (" + msg.hw + ")";
+              if (pcAudioRes.ok) {
+                if (pcAudioCtx && pcAudioCtx.state === "suspended") {
+                  try { pcAudioCtx.resume().catch(() => {}); } catch (_) {}
+                }
+                setLog(baseLog + " · + 48kHz Audio", false);
+              } else if (wantAudio && pcAudioRes.reason === "no_track") {
+                setLog(baseLog + " · no audio track shared (pick a Tab or Entire Screen with Share audio checked)", false);
+              } else if (wantAudio) {
+                setLog(baseLog + " · Audio error: " + pcAudioRes.reason, true);
+              } else {
+                setLog(baseLog, false);
+              }
             } else if (msg.type === "stats") {
               updateStats(msg.fps, msg.bytes, msg.rtt, msg.keys, msg.sDrop, msg.rDrop, wireCodec.toUpperCase());
             } else if (msg.type === "stopped") {
@@ -1277,7 +1568,19 @@ priv const MIRROR_UI_HTML: str = """
       setStatus("Live", "live");
       syncPcPreview("Live on TV · " + capW + "×" + capH + "@" + fps);
       $("statCodec").textContent = wireCodec.toUpperCase();
-      setLog("Mirroring " + capW + "x" + capH + "@" + fps + " · " + activeCodec, false);
+      const mainLog = "Mirroring " + capW + "x" + capH + "@" + fps + " · " + activeCodec;
+      if (pcAudioRes.ok) {
+        if (pcAudioCtx && pcAudioCtx.state === "suspended") {
+          try { pcAudioCtx.resume().catch(() => {}); } catch (_) {}
+        }
+        setLog(mainLog + " · + 48kHz Audio", false);
+      } else if (wantAudio && pcAudioRes.reason === "no_track") {
+        setLog(mainLog + " · no audio track shared (pick a Tab or Entire Screen with Share audio checked)", false);
+      } else if (wantAudio) {
+        setLog(mainLog + " · Audio error: " + pcAudioRes.reason, true);
+      } else {
+        setLog(mainLog, false);
+      }
 
       encoder = new VideoEncoder({
         output: (chunk, metadata) => {
@@ -1465,7 +1768,10 @@ priv const MIRROR_UI_HTML: str = """
           tvFirstFrame = true;
           canvasHint.classList.add("hidden");
           setStatus("Live", "live");
-          setLog("Live · " + (frame.displayWidth || frame.codedWidth || "?") + "x" + (frame.displayHeight || frame.codedHeight || "?") + " · " + cfg.codec + " (" + cfg.hardwareAcceleration + ")", false);
+          const audioSuffix = tvAudioPackets > 0
+            ? " · + 48kHz Audio"
+            : (tvAudioInitErr ? " · Audio error: " + tvAudioInitErr : "");
+          setLog("Live · " + (frame.displayWidth || frame.codedWidth || "?") + "x" + (frame.displayHeight || frame.codedHeight || "?") + " · " + cfg.codec + " (" + cfg.hardwareAcceleration + ")" + audioSuffix, false);
         }
         if (tvPendingFrame) {
           try { tvPendingFrame.close(); } catch (_) {}
@@ -1506,6 +1812,7 @@ priv const MIRROR_UI_HTML: str = """
     if (tvRafId) { cancelAnimationFrame(tvRafId); tvRafId = 0; }
     if (tvPendingFrame) { try { tvPendingFrame.close(); } catch (_) {} tvPendingFrame = null; }
     if (tvDecoder) { try { if (tvDecoder.state !== "closed") tvDecoder.close(); } catch (_) {} tvDecoder = null; }
+    stopTvAudio();
     if (tvWs) {
       const sock = tvWs;
       tvWs = null;
@@ -1522,6 +1829,8 @@ priv const MIRROR_UI_HTML: str = """
     tvDecoderConfig = null;
     tvTriedSwFallback = false;
     tvPacketsRecv = 0;
+    tvAudioPackets = 0;
+    tvAudioInitErr = "";
     watchBtn.disabled = false;
     tvStopBtn.disabled = true;
     canvasHint.textContent = "Click Watch TV, then approve on your TV remote";
@@ -1563,6 +1872,8 @@ priv const MIRROR_UI_HTML: str = """
     tvDecoderConfig = null;
     tvTriedSwFallback = false;
     tvPacketsRecv = 0;
+    tvAudioPackets = 0;
+    tvAudioInitErr = "";
 
     watchBtn.disabled = true;
     tvStopBtn.disabled = false;
@@ -1571,6 +1882,10 @@ priv const MIRROR_UI_HTML: str = """
     $("statCodec").textContent = codec.toUpperCase();
 
     try {
+      const wantTvAudio = tvAudioToggle.checked;
+      if (wantTvAudio) {
+        await startTvAudioPlayback();
+      }
       const pickedDec = await pickDecoderConfig(codec);
       if (!pickedDec) {
         throw new Error("Browser VideoDecoder does not support " + codec.toUpperCase() + " Annex-B. Try H.264 / AVC.");
@@ -1619,6 +1934,21 @@ priv const MIRROR_UI_HTML: str = """
           if (kind === KIND_STOP) {
             setLog("Stopped by TV.", false);
             stopTvToPc(false, false);
+            return;
+          }
+          if (kind === KIND_AUDIO_FRAME) {
+            if (tvAudioPlayNode && payloadLen >= 4) {
+              if (tvAudioPackets === 0 && tvAudioCtx && tvAudioCtx.state === "suspended") {
+                try { tvAudioCtx.resume().catch(() => {}); } catch (_) {}
+              }
+              const pcmBuf = ev.data.slice(CMIR_HEADER, CMIR_HEADER + payloadLen);
+              tvAudioPlayNode.port.postMessage(pcmBuf, [pcmBuf]);
+              tvBytesRecv += payloadLen;
+              tvAudioPackets += 1;
+              if (tvAudioPackets === 1 && tvFirstFrame && !logEl.textContent.includes("48kHz Audio")) {
+                setLog(logEl.textContent + " · + 48kHz Audio", false);
+              }
+            }
             return;
           }
           if (payloadLen <= 0) return;
@@ -1687,6 +2017,7 @@ priv const MIRROR_UI_HTML: str = """
         height,
         fps,
         bitrate_bps: bitrateBps,
+        audio: wantTvAudio,
       }));
 
       await readyPromise;
@@ -1961,6 +2292,20 @@ priv const MIRROR_UI_HTML: str = """
   pcPreviewToggle.addEventListener("change", () => syncPcPreview());
   watchBtn.addEventListener("click", () => startTvToPc());
   tvStopBtn.addEventListener("click", () => stopTvToPc(true));
+  tvMuteBtn.addEventListener("click", () => {
+    if (tvAudioCtx && tvAudioCtx.state === "suspended") {
+      try { tvAudioCtx.resume().catch(() => {}); } catch (_) {}
+    }
+    tvMuted = !tvMuted;
+    tvMuteBtn.textContent = tvMuted ? "Unmute" : "Mute";
+    updateTvAudioGain();
+  });
+  tvVolSlider.addEventListener("input", () => {
+    if (tvAudioCtx && tvAudioCtx.state === "suspended") {
+      try { tvAudioCtx.resume().catch(() => {}); } catch (_) {}
+    }
+    updateTvAudioGain();
+  });
   refreshStateBtn.addEventListener("click", () => refreshTvState());
   loadAppsBtn.addEventListener("click", () => loadTvApps());
   tvTextSendBtn.addEventListener("click", () => sendTextFromInput(false));

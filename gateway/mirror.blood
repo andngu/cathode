@@ -32,6 +32,8 @@ priv const CMIR_KIND_PING: u8 = 5u8
 priv const CMIR_KIND_PONG: u8 = 6u8
 priv const CMIR_KIND_SESSION_AUTH: u8 = 7u8
 priv const CMIR_KIND_STOP: u8 = 8u8
+priv const CMIR_KIND_AUDIO_CONFIG: u8 = 9u8
+priv const CMIR_KIND_AUDIO_FRAME: u8 = 10u8
 
 @derive(Eq, Show, Copy)
 priv struct CmirHeader {
@@ -62,6 +64,7 @@ priv enum ForwardDecision {
     Forward,
     DropAndRequestIdr,
     DropQuietly,
+    DropAudio,
 }
 
 @derive(Eq, Show, Copy)
@@ -83,6 +86,7 @@ priv struct MirrorStartCommand {
     height: u64 = 1080u64,
     fps: u64 = 60u64,
     bitrate_bps: u64 = 8_000_000u64,
+    audio: bool = true,
 }
 
 @derive(std.Json)
@@ -100,6 +104,7 @@ priv struct BridgeMirrorTvStartBody {
     height: u64,
     fps: u64,
     bitrate_bps: u64,
+    audio: bool = true,
 }
 
 priv struct MirrorControlCommand {
@@ -328,7 +333,7 @@ priv fn cmir_parse_stream_header(buf: [u8]) -> Option<CmirHeader> {
     }
     if buf[4u64] != CMIR_VERSION { return .None }
     let kind: u8 = buf[5u64]
-    if kind < CMIR_KIND_VIDEO_CONFIG || kind > CMIR_KIND_STOP { return .None }
+    if kind < CMIR_KIND_VIDEO_CONFIG || kind > CMIR_KIND_AUDIO_FRAME { return .None }
     let flags: u16 = std.bytes.load_u16_be(buf, 6u64)
     let pts_us: u64 = std.bytes.load_u64_be(buf, 8u64)
     let payload_len: u32 = std.bytes.load_u32_be(buf, 16u64)
@@ -434,6 +439,10 @@ priv fn mirror_tune_tcp(fd: i32, is_tv: bool) needs { std.os.Libc } {
 /// when the TV socket send queue is busy or waiting for a clean keyframe, and rate-limit
 /// REQUEST_IDR notifications.
 priv fn mirror_decide_forward(kind: u8, tv_tx_busy: bool, need_keyframe: bool, now_ns: u64, last_idr_ns: u64) -> ForwardDecision {
+    if kind == CMIR_KIND_AUDIO_FRAME {
+        if tv_tx_busy { return ForwardDecision.DropAudio }
+        return ForwardDecision.Forward
+    }
     if kind == CMIR_KIND_VIDEO_DELTA && (tv_tx_busy || need_keyframe) {
         if last_idr_ns == 0u64 || now_ns >= last_idr_ns + MIRROR_IDR_COOLDOWN_NS {
             return ForwardDecision.DropAndRequestIdr
@@ -645,6 +654,9 @@ priv fn mirror_forward_ws_cmir(
                 need_keyframe = true
                 return (true, false)
             }
+            ForwardDecision.DropAudio => {
+                return (true, false)
+            }
             ForwardDecision.Forward => {
                 if tv_tx.len() + payload_len > MIRROR_MAX_TV_TX {
                     // Send queue overflowed even for a keyframe/config; drop cleanly.
@@ -692,6 +704,7 @@ priv fn mirror_forward_ws_cmir(
                     need_keyframe = true
                     (true, false)
                 }
+                ForwardDecision.DropAudio => (true, false),
                 ForwardDecision.Forward => {
                     tv_tx.push_bytes(slice)
                     if !tv_watch_write {
@@ -1083,6 +1096,9 @@ priv fn mirror_forward_tv_cmir(
                 need_keyframe = true
                 return (true, false)
             }
+            ForwardDecision.DropAudio => {
+                return (true, false)
+            }
             ForwardDecision.Forward => {
                 if ws_tx.len() + frame_len + 10u64 > MIRROR_MAX_TV_TX {
                     return (false, false)
@@ -1132,6 +1148,7 @@ priv fn mirror_forward_tv_cmir(
                     need_keyframe = true
                     (true, false)
                 }
+                ForwardDecision.DropAudio => (true, false),
                 ForwardDecision.Forward => {
                     ws_tx.push_bytes(ws_hdr[0u64..ws_hdr_len])
                     ws_tx.push_bytes(cmir_slice)
@@ -1381,6 +1398,7 @@ priv fn mirror_handle_ws(
             height: cmd.height,
             fps: cmd.fps,
             bitrate_bps: cmd.bitrate_bps,
+            audio: cmd.audio,
         })
     } else {
         std.json.encode(BridgeMirrorStartBody {

@@ -2,6 +2,9 @@ package dev.cathode.bridge.mirror
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
@@ -23,6 +26,7 @@ import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -48,6 +52,8 @@ object MirrorSessionManager {
     private const val OUTPUT_TIMEOUT_US = 5_000L
     private const val RECEIVE_BUFFER_BYTES = 2 * 1024 * 1024
     private const val SEND_BUFFER_BYTES = 64 * 1024
+    private const val AUDIO_SAMPLE_RATE = 48_000
+    private const val AUDIO_BUFFER_BYTES = AUDIO_SAMPLE_RATE * 4 * 40 / 1000
 
     private val secureRandom = SecureRandom()
     private val stateLock = Any()
@@ -69,6 +75,9 @@ object MirrorSessionManager {
         val framesQueued = AtomicLong(0L)
         val framesRendered = AtomicLong(0L)
         val framesDroppedStale = AtomicLong(0L)
+        val audioQueue = ArrayBlockingQueue<ByteArray>(8)
+        val audioStarted = AtomicBoolean(false)
+        val audioPacketsPlayed = AtomicLong(0L)
 
         @Volatile
         var lastIdrRequestMs: Long = 0L
@@ -90,6 +99,12 @@ object MirrorSessionManager {
 
         @Volatile
         var drainThread: Thread? = null
+
+        @Volatile
+        var audioThread: Thread? = null
+
+        @Volatile
+        var audioTrack: AudioTrack? = null
 
         fun sendControl(kind: Int, ptsUs: Long = 0L) {
             val ch = clientChannel ?: return
@@ -481,6 +496,24 @@ object MirrorSessionManager {
                             stallCheckOut = outNow
                         }
                     }
+                    MirrorProtocol.KIND_AUDIO_FRAME -> {
+                        if (len < 4 || len > MirrorProtocol.MAX_AUDIO_FRAME_BYTES || (len and 3) != 0) {
+                            if (len > 0) discardBytes(ch, len, discardBuf)
+                            continue
+                        }
+                        val pcm = ByteArray(len)
+                        readFully(ch, pcm, len)
+                        if (session.audioStarted.compareAndSet(false, true)) {
+                            val at = Thread({ runAudioPlayer(session) }, "cathode-mirror-audio").apply {
+                                isDaemon = true
+                                start()
+                            }
+                            session.audioThread = at
+                        }
+                        while (!session.audioQueue.offer(pcm)) {
+                            session.audioQueue.poll()
+                        }
+                    }
                     MirrorProtocol.KIND_PING -> {
                         if (len > 0) discardBytes(ch, len, discardBuf)
                         session.sendControl(MirrorProtocol.KIND_PONG, header.ptsUs)
@@ -793,6 +826,88 @@ object MirrorSessionManager {
         }
     }
 
+    private fun runAudioPlayer(session: Session) {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        } catch (_: Exception) {
+        }
+        var track: AudioTrack? = null
+        try {
+            val minBuf = AudioTrack.getMinBufferSize(
+                AUDIO_SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            if (minBuf <= 0) {
+                Log.w(TAG, "Mirror session #${session.id} invalid AudioTrack minBuf=$minBuf")
+                return
+            }
+            val targetBuf = maxOf(minBuf, AUDIO_BUFFER_BYTES)
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                .build()
+            val fmt = AudioFormat.Builder()
+                .setSampleRate(AUDIO_SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build()
+            val built = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(fmt)
+                .setBufferSizeInBytes(targetBuf)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build()
+            track = built
+            session.audioTrack = built
+            if (session.stopping.get()) return
+            built.play()
+            Log.i(TAG, "Mirror session #${session.id} AudioTrack started (${AUDIO_SAMPLE_RATE}Hz stereo, buf=${targetBuf}B)")
+            while (!session.stopping.get()) {
+                val pkt = try {
+                    session.audioQueue.poll(100L, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                } ?: continue
+                if (session.stopping.get()) break
+                var off = 0
+                while (off < pkt.size && !session.stopping.get()) {
+                    val w = built.write(pkt, off, pkt.size - off, AudioTrack.WRITE_BLOCKING)
+                    if (w <= 0) break
+                    off += w
+                }
+                if (off == pkt.size) {
+                    session.audioPacketsPlayed.incrementAndGet()
+                }
+            }
+        } catch (e: Exception) {
+            if (!session.stopping.get()) {
+                Log.w(TAG, "Mirror session #${session.id} AudioTrack error: ${e.message}")
+            }
+        } finally {
+            session.audioTrack = null
+            if (track != null) {
+                try {
+                    track.pause()
+                } catch (_: Exception) {
+                }
+                try {
+                    track.flush()
+                } catch (_: Exception) {
+                }
+                try {
+                    track.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    track.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     private fun extractDisplaySize(format: MediaFormat): Pair<Int, Int> {
         val hasCrop = format.containsKey("crop-left") &&
             format.containsKey("crop-right") &&
@@ -835,6 +950,22 @@ object MirrorSessionManager {
         }
         session.clientChannel = null
 
+        session.audioQueue.clear()
+        session.audioThread?.interrupt()
+        session.audioThread = null
+        val track = session.audioTrack
+        session.audioTrack = null
+        if (track != null) {
+            try {
+                track.pause()
+            } catch (_: Exception) {
+            }
+            try {
+                track.stop()
+            } catch (_: Exception) {
+            }
+        }
+
         val drain = session.drainThread
         if (drain != null && drain !== Thread.currentThread()) {
             try {
@@ -868,7 +999,7 @@ object MirrorSessionManager {
         }
         Log.i(
             TAG,
-            "Mirror session #${session.id} stopped (codec=${session.config.codec}, queued=${session.framesQueued.get()}, rendered=${session.framesRendered.get()}, droppedStale=${session.framesDroppedStale.get()})",
+            "Mirror session #${session.id} stopped (codec=${session.config.codec}, queued=${session.framesQueued.get()}, rendered=${session.framesRendered.get()}, droppedStale=${session.framesDroppedStale.get()}, audio=${session.audioPacketsPlayed.get()})",
         )
     }
 

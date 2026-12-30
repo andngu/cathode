@@ -28,9 +28,13 @@ object MirrorProtocol {
     const val KIND_PONG = 6
     const val KIND_SESSION_AUTH = 7
     const val KIND_STOP = 8
+    const val KIND_AUDIO_CONFIG = 9
+    const val KIND_AUDIO_FRAME = 10
 
     const val FLAG_CODEC_HEVC = 1
+    const val FLAG_AUDIO_PCM16 = 1
     const val MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
+    const val MAX_AUDIO_FRAME_BYTES = 65_536
     const val AUTH_TOKEN_LEN = 32
 
     private const val MAGIC_0 = 0x43.toByte() // 'C'
@@ -57,7 +61,7 @@ object MirrorProtocol {
         val version = buf[offset + 4].toInt() and 0xFF
         if (version != VERSION) return null
         val kind = buf[offset + 5].toInt() and 0xFF
-        if (kind < KIND_VIDEO_CONFIG || kind > KIND_STOP) return null
+        if (kind < KIND_VIDEO_CONFIG || kind > KIND_AUDIO_FRAME) return null
 
         val flags = ((buf[offset + 6].toInt() and 0xFF) shl 8) or
             (buf[offset + 7].toInt() and 0xFF)
@@ -82,7 +86,7 @@ object MirrorProtocol {
         out: ByteArray = ByteArray(HEADER_BYTES),
     ): ByteArray {
         require(out.size >= HEADER_BYTES) { "Header buffer must be at least $HEADER_BYTES bytes" }
-        require(kind in KIND_VIDEO_CONFIG..KIND_STOP) { "Invalid CMIR kind: $kind" }
+        require(kind in KIND_VIDEO_CONFIG..KIND_AUDIO_FRAME) { "Invalid CMIR kind: $kind" }
         require(payloadLen in 0..MAX_PAYLOAD_BYTES) { "Invalid CMIR payload length: $payloadLen" }
 
         out[0] = MAGIC_0
@@ -216,6 +220,7 @@ data class ValidatedMirrorTvStart(
     val height: Int,
     val fps: Int,
     val bitrateBps: Int,
+    val audio: Boolean = true,
 )
 
 object MirrorTvStartValidator {
@@ -247,6 +252,7 @@ object MirrorTvStartValidator {
             height = request.height,
             fps = request.fps,
             bitrateBps = request.bitrateBps,
+            audio = request.audio,
         )
     }
 

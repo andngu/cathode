@@ -3223,7 +3223,7 @@ async def test_mirror_relay_end_to_end(tmp_path: Path) -> None:
         try:
             kind, _flags, _pts, auth = await cmir_read(reader)
             assert kind == 7 and auth == session_token.encode("ascii")
-            for _ in range(5):
+            for _ in range(6):
                 k, _f, pts, data = await cmir_read(reader)
                 received_frames.append((k, pts, data))
                 if k == 5:  # PING -> PONG
@@ -3343,6 +3343,7 @@ async def test_mirror_relay_end_to_end(tmp_path: Path) -> None:
                 cfg = b"\x00\x00\x00\x01\x67\x42\x00\x1f"
                 idr = b"\x00\x00\x00\x01\x65\x88\x84\x21"
                 delta = b"\x00\x00\x00\x01\x41\x9a\x22\x33"
+                audio_pcm = bytes(range(256))[:192] * 10  # 1,920 bytes (10ms stereo PCM16)
                 big_idr = b"\x00\x00\x00\x01\x65" + bytes(range(256)) * 800  # 204,805 bytes
                 big_pkt = cmir_pack(2, big_idr, 0, 250)
                 c1, c2 = 65_536, 131_072
@@ -3355,6 +3356,7 @@ async def test_mirror_relay_end_to_end(tmp_path: Path) -> None:
                 raw_w.write(ws_send_raw(True, 0x9, b"midfrag"))
                 raw_w.write(ws_send_raw(True, 0x0, big_pkt[c2:]))
                 raw_w.write(ws_send_raw(True, 0x2, cmir_pack(3, delta, 0, 300)))
+                raw_w.write(ws_send_raw(True, 0x2, cmir_pack(10, audio_pcm, 1, 350)))
                 raw_w.write(ws_send_raw(True, 0x2, cmir_pack(5, b"", 0, 424242)))
                 await raw_w.drain()
 
@@ -3378,6 +3380,7 @@ async def test_mirror_relay_end_to_end(tmp_path: Path) -> None:
                 (2, 200, idr),
                 (2, 250, big_idr),
                 (3, 300, delta),
+                (10, 350, audio_pcm),
                 (5, 424242, b""),
             ]
         assert gw.proc.returncode == 0
@@ -3438,6 +3441,7 @@ async def test_mirror_tv_to_pc_end_to_end(tmp_path: Path) -> None:
     cfg = b"\x00\x00\x00\x01\x67\x42\x00\x1f"
     big_idr = b"\x00\x00\x00\x01\x65" + bytes(range(256)) * 800  # 204,805 bytes
     delta = b"\x00\x00\x00\x01\x41\x9a\x22\x33"
+    tv_audio_pcm = bytes(range(192)) * 10  # 1,920 bytes (10ms stereo PCM16)
     starts: list[dict[str, Any]] = []
     stops = asyncio.Event()
     saw_idr_req = asyncio.Event()
@@ -3449,6 +3453,7 @@ async def test_mirror_tv_to_pc_end_to_end(tmp_path: Path) -> None:
             writer.write(cmir_pack(1, cfg, 0, 100))
             writer.write(cmir_pack(2, big_idr, 0, 200))
             writer.write(cmir_pack(3, delta, 0, 300))
+            writer.write(cmir_pack(10, tv_audio_pcm, 1, 350))
             await writer.drain()
             while True:
                 try:
@@ -3524,6 +3529,7 @@ async def test_mirror_tv_to_pc_end_to_end(tmp_path: Path) -> None:
                 "height": 720,
                 "fps": 60,
                 "bitrate_bps": 8_000_000,
+                "audio": True,
             }).encode()))
             await raw_w.drain()
             op, masked, ready_raw = await ws_recv_raw(raw_r)
@@ -3535,17 +3541,18 @@ async def test_mirror_tv_to_pc_end_to_end(tmp_path: Path) -> None:
                 "height": 720,
                 "fps": 60,
                 "bitrate_bps": 8_000_000,
+                "audio": True,
             }]
 
             got = []
-            for _ in range(3):
+            for _ in range(4):
                 op, masked, data = await ws_recv_raw(raw_r)
                 assert op == 0x2 and not masked
                 magic, ver, kind, _flags, pts, length = struct.unpack(">4sBBHQI", data[:20])
                 assert magic == b"CMIR" and ver == 1 and length == len(data) - 20
                 got.append((kind, pts, data[20:]))
 
-            assert got == [(1, 100, cfg), (2, 200, big_idr), (3, 300, delta)]
+            assert got == [(1, 100, cfg), (2, 200, big_idr), (3, 300, delta), (10, 350, tv_audio_pcm)]
 
             raw_w.write(ws_send_raw(True, 0x2, cmir_pack(5, b"", 0, 999999)))
             await raw_w.drain()

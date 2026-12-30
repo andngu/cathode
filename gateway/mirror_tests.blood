@@ -125,6 +125,21 @@ test "mirror: backpressure drops delta frames with IDR cooldown and preserves cr
     assert mirror_decide_forward(CMIR_KIND_VIDEO_DELTA, false, true, 1_200_000_000u64, 1_000_000_000u64) == ForwardDecision.DropQuietly
     assert mirror_decide_forward(CMIR_KIND_VIDEO_DELTA, true, true, 1_200_000_000u64, 1_000_000_000u64) == ForwardDecision.DropQuietly
     assert mirror_decide_forward(CMIR_KIND_VIDEO_DELTA, true, true, 1_500_000_000u64, 1_000_000_000u64) == ForwardDecision.DropAndRequestIdr
+    assert mirror_decide_forward(CMIR_KIND_AUDIO_FRAME, false, false, 1_000_000_000u64, 0u64) == ForwardDecision.Forward
+    assert mirror_decide_forward(CMIR_KIND_AUDIO_FRAME, false, true, 1_000_000_000u64, 0u64) == ForwardDecision.Forward
+    assert mirror_decide_forward(CMIR_KIND_AUDIO_FRAME, true, false, 1_000_000_000u64, 0u64) == ForwardDecision.DropAudio
+
+    let acfg = std.bytes.Bytes.with_capacity(CMIR_HEADER_LEN + 4u64)
+    cmir_write_header(mut acfg, CMIR_KIND_AUDIO_CONFIG, 1u16, 0u64, 4u32)
+    acfg.push_bytes(b"\x80\xbb\x00\x00")
+    let .Some(ahdr) = cmir_parse_header(acfg.view_of()) else { assert false; return }
+    assert ahdr.kind == CMIR_KIND_AUDIO_CONFIG && ahdr.flags == 1u16 && ahdr.payload_len == 4u32
+
+    let afrm = std.bytes.Bytes.with_capacity(CMIR_HEADER_LEN + 4u64)
+    cmir_write_header(mut afrm, CMIR_KIND_AUDIO_FRAME, 1u16, 55_000u64, 4u32)
+    afrm.push_bytes(b"\x01\x00\x02\x00")
+    let .Some(fhdr) = cmir_parse_header(afrm.view_of()) else { assert false; return }
+    assert fhdr.kind == CMIR_KIND_AUDIO_FRAME && fhdr.flags == 1u16 && fhdr.pts_us == 55_000u64 && fhdr.payload_len == 4u32
 }
 
 test "mirror: ws header scanner accepts fragmented data frames and rejects fragmented control" {

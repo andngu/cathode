@@ -48,6 +48,20 @@ class MirrorProtocolTest {
         assertEquals(MirrorProtocol.FLAG_CODEC_HEVC, parsed.flags)
         assertEquals(123_456_789_012L, parsed.ptsUs)
         assertEquals(65_536, parsed.payloadLen)
+
+        val audioCfgRaw = MirrorProtocol.encodeHeader(MirrorProtocol.KIND_AUDIO_CONFIG, MirrorProtocol.FLAG_AUDIO_PCM16, 0L, 4)
+        val audioCfg = MirrorProtocol.parseHeader(audioCfgRaw)
+        assertNotNull(audioCfg)
+        assertEquals(MirrorProtocol.KIND_AUDIO_CONFIG, audioCfg!!.kind)
+        assertEquals(MirrorProtocol.FLAG_AUDIO_PCM16, audioCfg.flags)
+
+        val audioRaw = MirrorProtocol.encodeHeader(MirrorProtocol.KIND_AUDIO_FRAME, MirrorProtocol.FLAG_AUDIO_PCM16, 987_654L, 1920)
+        val audio = MirrorProtocol.parseHeader(audioRaw)
+        assertNotNull(audio)
+        assertEquals(MirrorProtocol.KIND_AUDIO_FRAME, audio!!.kind)
+        assertEquals(MirrorProtocol.FLAG_AUDIO_PCM16, audio.flags)
+        assertEquals(987_654L, audio.ptsUs)
+        assertEquals(1920, audio.payloadLen)
     }
 
     @Test
@@ -201,6 +215,11 @@ class MirrorProtocolTest {
         assertEquals("avc", avc!!.codec)
         assertEquals("video/avc", avc.mimeType)
         assertEquals(16_000_000, avc.bitrateBps)
+        assertTrue(avc.audio)
+
+        val noAudio = MirrorTvStartValidator.validate(MirrorTvStartRequestDto("avc", 1280, 720, 60, 8_000_000, audio = false))
+        assertNotNull(noAudio)
+        assertEquals(false, noAudio!!.audio)
 
         val hevc = MirrorTvStartValidator.validate(MirrorTvStartRequestDto("h265", 1280, 720, 60, 10_000_000))
         assertNotNull(hevc)
