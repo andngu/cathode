@@ -1,0 +1,1044 @@
+/// Ultra-low-latency PC → TV binary relay (`CMIR` v1) over `std.sys.Net` and `std.sys.Poll`.
+///
+/// Serves the browser WebCodecs sender UI on `GET /` and `GET /mirror`, upgrades `GET /ws` to
+/// RFC 6455 binary WebSockets, authenticates the session against `CATHODE_TOKEN`, starts a
+/// hardware decoder session on Bridge (`POST /mirror/start`), authenticates the TV TCP stream
+/// with `KIND_SESSION_AUTH`, and forwards raw Annex-B NAL frames with zero payload copies and
+/// drop-on-backpressure for `VIDEO_DELTA` frames.
+namespace cathode
+
+priv const CMIR_VERSION: u8 = 1u8
+priv const CMIR_HEADER_LEN: u64 = 20u64
+priv const CMIR_MAX_PAYLOAD: u64 = 4_194_304u64
+priv const MIRROR_MAX_WS_FRAME: u64 = 4_194_324u64
+priv const MIRROR_MAX_TV_TX: u64 = 4_194_304u64
+priv const MIRROR_MAX_WS_TX: u64 = 65_536u64
+priv const MIRROR_MAX_HTTP_HEAD: u64 = 8_192u64
+priv const MIRROR_IDR_COOLDOWN_NS: u64 = 400_000_000u64
+priv const MIRROR_POLL_TIMEOUT_NS: u64 = 250_000_000u64
+priv const MIRROR_TOKEN_LISTENER: u64 = 1u64
+priv const MIRROR_TOKEN_WS: u64 = 2u64
+priv const MIRROR_TOKEN_TV: u64 = 3u64
+priv const MIRROR_ROUTE_ACCEPT_TIMEOUT_MS: u64 = 5_000u64
+priv const MIRROR_WS_OPCODE_CONT: u8 = 0x00u8
+
+priv const CMIR_KIND_VIDEO_CONFIG: u8 = 1u8
+priv const CMIR_KIND_VIDEO_KEYFRAME: u8 = 2u8
+priv const CMIR_KIND_VIDEO_DELTA: u8 = 3u8
+priv const CMIR_KIND_REQUEST_IDR: u8 = 4u8
+priv const CMIR_KIND_PING: u8 = 5u8
+priv const CMIR_KIND_PONG: u8 = 6u8
+priv const CMIR_KIND_SESSION_AUTH: u8 = 7u8
+priv const CMIR_KIND_STOP: u8 = 8u8
+
+@derive(Eq, Show, Copy)
+priv struct CmirHeader {
+    kind: u8,
+    flags: u16,
+    pts_us: u64,
+    payload_len: u32,
+}
+
+@derive(Eq, Show, Copy)
+priv enum WsHeaderScan {
+    Incomplete,
+    Ready {
+        fin: bool,
+        opcode: u8,
+        masked: bool,
+        mask_key: [u8; 4],
+        payload_off: u64,
+        payload_len: u64,
+        total_len: u64,
+    },
+    TooLarge,
+    Malformed,
+}
+
+@derive(Eq, Show, Copy)
+priv enum ForwardDecision {
+    Forward,
+    DropAndRequestIdr,
+    DropQuietly,
+}
+
+@derive(Eq, Show, Copy)
+priv enum RelayIoStep {
+    Moved { n: u64 },
+    Blocked,
+    Ended,
+    Failed,
+}
+
+@derive(std.Json)
+priv struct MirrorStartCommand {
+    r#type: str = "",
+    token: str = "",
+    device: str = "",
+    codec: str = "avc",
+    width: u64 = 1920u64,
+    height: u64 = 1080u64,
+    fps: u64 = 60u64,
+}
+
+@derive(std.Json)
+priv struct BridgeMirrorStartBody {
+    codec: str,
+    width: u64,
+    height: u64,
+    fps: u64,
+}
+
+priv fn resolve_mirror_port(gateway_port: u16) -> Option<u16> needs { std.sys.Env } {
+    match std.sys.Env.var("CATHODE_MIRROR_PORT") {
+        .None => .Some(if gateway_port < 65_535u16 { gateway_port + 1u16 } else { 8788u16 }),
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                return .Some(if gateway_port < 65_535u16 { gateway_port + 1u16 } else { 8788u16 })
+            }
+            if trimmed == "off" || trimmed == "0" {
+                return .None
+            }
+            parse_strict_port(trimmed)
+        }
+    }
+}
+
+priv fn extract_direct_ipv4(url: str) -> Option<std.sys.Ipv4Addr> {
+    let .Some(canon) = direct_parse_url(url) else { return .None }
+    if !canon.starts_with("http://") { return .None }
+    let rest = canon[7u64..canon.len()].clone()
+    let colon = std.text.find_byte_in(rest, 0u64, rest.len(), ':')
+    let host = if colon < rest.len() { rest[0u64..colon].clone() } else { rest }
+    let .Ok(ip) = try std.sys.Ipv4Addr.parse(host) else { return .None }
+    if !is_allowed_bind_ipv4(ip) { return .None }
+    .Some(ip)
+}
+
+priv fn cmir_write_header(mut out: std.bytes.Bytes, kind: u8, flags: u16, pts_us: u64, payload_len: u32) {
+    out.push_byte('C')
+    out.push_byte('M')
+    out.push_byte('I')
+    out.push_byte('R')
+    out.push_byte(CMIR_VERSION)
+    out.push_byte(kind)
+    out.push_u16_be(flags)
+    out.push_u64_be(pts_us)
+    out.push_u32_be(payload_len)
+}
+
+priv fn cmir_parse_stream_header(buf: [u8]) -> Option<CmirHeader> {
+    if buf.len < CMIR_HEADER_LEN { return .None }
+    if buf[0u64] != 'C' || buf[1u64] != 'M' || buf[2u64] != 'I' || buf[3u64] != 'R' {
+        return .None
+    }
+    if buf[4u64] != CMIR_VERSION { return .None }
+    let kind: u8 = buf[5u64]
+    if kind < CMIR_KIND_VIDEO_CONFIG || kind > CMIR_KIND_STOP { return .None }
+    let flags: u16 = std.bytes.load_u16_be(buf, 6u64)
+    let pts_us: u64 = std.bytes.load_u64_be(buf, 8u64)
+    let payload_len: u32 = std.bytes.load_u32_be(buf, 16u64)
+    if payload_len.to_u64() > CMIR_MAX_PAYLOAD { return .None }
+    .Some(CmirHeader { kind, flags, pts_us, payload_len })
+}
+
+priv fn cmir_parse_header(buf: [u8]) -> Option<CmirHeader> {
+    let .Some(hdr) = cmir_parse_stream_header(buf) else { return .None }
+    if CMIR_HEADER_LEN + hdr.payload_len.to_u64() != buf.len { return .None }
+    .Some(hdr)
+}
+
+/// Zero-allocation RFC 6455 frame header scanner matching `http.ws_decode_frame` length rules.
+priv fn ws_parse_frame_header(rx: [u8], max_payload: u64) -> WsHeaderScan {
+    if rx.len < 2u64 { return WsHeaderScan.Incomplete }
+    let b0: u8 = rx[0u64]
+    let b1: u8 = rx[1u64]
+    if (b0 & 0x70u8) != 0u8 { return WsHeaderScan.Malformed }
+    let fin: bool = (b0 & 0x80u8) != 0u8
+    let opcode: u8 = b0 & 0x0fu8
+    if opcode > 0x0au8 || (opcode >= 0x03u8 && opcode <= 0x07u8) {
+        return WsHeaderScan.Malformed
+    }
+    let masked: bool = (b1 & 0x80u8) != 0u8
+    let len7: u8 = b1 & 0x7fu8
+    let at: u64 = 2u64
+    let plen: u64 = if len7 < 126u8 {
+        len7.to_u64()
+    } else if len7 == 126u8 {
+        if rx.len < 4u64 { return WsHeaderScan.Incomplete }
+        at = 4u64
+        std.bytes.load_u16_be(rx, 2u64).to_u64()
+    } else {
+        if rx.len < 10u64 { return WsHeaderScan.Incomplete }
+        let v: u64 = std.bytes.load_u64_be(rx, 2u64)
+        if (v >> 63u64) != 0u64 { return WsHeaderScan.Malformed }
+        at = 10u64
+        v
+    }
+    if len7 == 126u8 && plen < 126u64 { return WsHeaderScan.Malformed }
+    if len7 == 127u8 && plen <= 0xffffu64 { return WsHeaderScan.Malformed }
+    if opcode >= 0x08u8 && (!fin || plen > 125u64) { return WsHeaderScan.Malformed }
+    if opcode == 0x08u8 && plen == 1u64 { return WsHeaderScan.Malformed }
+    if plen > max_payload { return WsHeaderScan.TooLarge }
+    let key: [u8; 4] = [0u8; 4]
+    if masked {
+        if rx.len < at + 4u64 { return WsHeaderScan.Incomplete }
+        key = [rx[at], rx[at + 1u64], rx[at + 2u64], rx[at + 3u64]]
+        at += 4u64
+    }
+    if at > rx.len || plen > rx.len - at { return WsHeaderScan.Incomplete }
+    WsHeaderScan.Ready {
+        fin,
+        opcode,
+        masked,
+        mask_key: key,
+        payload_off: at,
+        payload_len: plen,
+        total_len: at + plen,
+    }
+}
+
+/// XOR-unmasks a WebSocket payload slice in place with 64-bit word ops and zero heap allocations.
+@overflow(wrap)
+priv fn ws_unmask_inplace(mut data: [u8], key: [u8; 4]) {
+    let n: u64 = data.len
+    let m32: u64 = key[0u64].to_u64()
+        | (key[1u64].to_u64() << 8u64)
+        | (key[2u64].to_u64() << 16u64)
+        | (key[3u64].to_u64() << 24u64)
+    let mask64: u64 = m32 | (m32 << 32u64)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let word: u64 = std.bytes.load_u64_le(data, i) ^ mask64
+        std.bytes.store_u64_le_slice(mut data, i, word)
+        i += 8u64
+    }
+    while i < n {
+        data[i] = data[i] ^ key[i & 3u64]
+        i += 1u64
+    }
+}
+
+priv fn mirror_setsockopt_int(fd: i32, level: i32, opt: i32, val: i32) needs { std.os.Libc } {
+    let _ = try std.os.Libc.setsockopt(fd, level, opt, std.os.SockOpt { value: val }, 4u32)
+}
+
+priv fn mirror_tune_tcp(fd: i32, is_tv: bool) needs { std.os.Libc } {
+    if fd < 0 { return }
+    mirror_setsockopt_int(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)
+    if std.os.TCP_QUICKACK != 0i32 {
+        mirror_setsockopt_int(fd, std.os.IPPROTO_TCP, std.os.TCP_QUICKACK, 1i32)
+    }
+    mirror_setsockopt_int(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 2_097_152i32)
+    mirror_setsockopt_int(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 2_097_152i32)
+    if is_tv && std.os.TCP_NOTSENT_LOWAT != 0i32 {
+        mirror_setsockopt_int(fd, std.os.IPPROTO_TCP, std.os.TCP_NOTSENT_LOWAT, 524_288i32)
+    }
+}
+
+/// Backpressure policy: never drop CONFIG, KEYFRAME, PING, or STOP. Drop DELTA frames immediately
+/// when the TV socket send queue is busy or waiting for a clean keyframe, and rate-limit
+/// REQUEST_IDR notifications.
+priv fn mirror_decide_forward(kind: u8, tv_tx_busy: bool, need_keyframe: bool, now_ns: u64, last_idr_ns: u64) -> ForwardDecision {
+    if kind == CMIR_KIND_VIDEO_DELTA && (tv_tx_busy || need_keyframe) {
+        if last_idr_ns == 0u64 || now_ns >= last_idr_ns + MIRROR_IDR_COOLDOWN_NS {
+            return ForwardDecision.DropAndRequestIdr
+        }
+        return ForwardDecision.DropQuietly
+    }
+    ForwardDecision.Forward
+}
+
+priv fn mirror_step_of(err: std.sys.IoError) -> RelayIoStep {
+    match err.kind {
+        .WouldBlock => RelayIoStep.Blocked,
+        .Other { code } => if code == std.os.EINTR { RelayIoStep.Blocked } else { RelayIoStep.Failed },
+        _ => RelayIoStep.Failed,
+    }
+}
+
+priv fn mirror_watch(mut poll: std.sys.Poller, fd: i32, raw_tok: u64, interest: std.sys.Interest) -> bool
+    needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw_tok }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+}
+
+priv fn mirror_close_raw(fd: i32) needs { std.sys.Net } {
+    if fd < 0 { return }
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn mirror_read_raw(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> RelayIoStep
+    needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: RelayIoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, max_bytes)?
+        if n == 0u64 { RelayIoStep.Ended } else { RelayIoStep.Moved { n } }
+    } catch {
+        err => mirror_step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn mirror_write_from_raw(fd: i32, tx: std.bytes.Bytes, from: u64) -> RelayIoStep
+    needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: RelayIoStep = try {
+        RelayIoStep.Moved { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch {
+        err => mirror_step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn mirror_write_slice_raw(fd: i32, data: [u8]) -> RelayIoStep needs { std.sys.Net } {
+    if data.len == 0u64 { return RelayIoStep.Moved { n: 0u64 } }
+    let f = std.os.from_raw(fd)
+    let put: RelayIoStep = try {
+        RelayIoStep.Moved { n: std.sys.Net.send_vectored2(f, data, b"")? }
+    } catch {
+        err => mirror_step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn mirror_flush_buf(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    tok: u64,
+    mut tx: std.bytes.Bytes,
+    mut watch_write: bool,
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: RelayIoStep = loop (at: u64 = 0u64) {
+        if at >= tx.len() { break RelayIoStep.Moved { n: at } }
+        match mirror_write_from_raw(fd, tx, at) {
+            RelayIoStep.Moved { n } => {
+                if n == 0u64 { break RelayIoStep.Moved { n: at } }
+                continue(at + n)
+            }
+            RelayIoStep.Blocked => break RelayIoStep.Moved { n: at },
+            _ => break RelayIoStep.Failed,
+        }
+    }
+    match sent {
+        RelayIoStep.Moved { n } => {
+            tx.consume(n)
+            let want_write = tx.len() > 0u64
+            if want_write != watch_write {
+                let interest = if want_write {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                if !mirror_watch(mut poll, fd, tok, interest) { return false }
+                watch_write = want_write
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn mirror_write_all_blocking(fd: i32, data: [u8], deadline_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock } {
+    let at: u64 = 0u64
+    while at < data.len {
+        if std.sys.Clock.now() >= deadline_ns { return false }
+        match mirror_write_slice_raw(fd, data[at..data.len]) {
+            RelayIoStep.Moved { n } => at += n,
+            RelayIoStep.Blocked => { let _ = pause_ms(5u64) }
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn mirror_send_http_text(fd: i32, status: str, content_type: str, body: str)
+    needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\n\r\n")
+    out.push_str(body)
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    let _ = mirror_write_all_blocking(fd, out.view_of(), deadline)
+}
+
+priv fn mirror_http_header_values(head: [u8], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let first_eol = http.line_end_of(head, 0u64, head.len)
+    let at = if first_eol + 2u64 <= head.len { first_eol + 2u64 } else { head.len }
+    while at < head.len {
+        let eol = http.line_end_of(head, at, head.len)
+        if eol == at { break }
+        let colon = std.bytes.find_byte(head, at, eol, ':')
+        if colon < eol && std.bytes.eq_ignore_ascii_case(head, at, colon, name) {
+            let (a, b) = gateway_trim_ows(head, colon + 1u64, eol)
+            if (try std.bytes.to_str(head[a..b])) is .Ok(v) {
+                out.push(v)
+            }
+        }
+        if eol + 2u64 <= head.len { at = eol + 2u64 } else { break }
+    }
+    out
+}
+
+priv fn mirror_send_ws_text(fd: i32, text: str, deadline_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16u64)
+    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, text, .None)
+    mirror_write_all_blocking(fd, out.view_of(), deadline_ns)
+}
+
+priv fn mirror_enqueue_ws_cmir(mut ws_tx: std.bytes.Bytes, kind: u8, pts_us: u64) {
+    if ws_tx.len() + 32u64 > MIRROR_MAX_WS_TX { return }
+    let frame = std.bytes.Bytes.with_capacity(CMIR_HEADER_LEN)
+    cmir_write_header(mut frame, kind, 0u16, pts_us, 0u32)
+    http.ws_encode_frame_into(mut ws_tx, true, http.WS_OPCODE_BINARY, frame.view_of(), .None)
+}
+
+priv fn mirror_forward_ws_cmir(
+    mut poll: std.sys.Poller,
+    ws_fd: i32,
+    tv_fd: i32,
+    ws_rx: std.bytes.Bytes,
+    payload_off: u64,
+    payload_len: u64,
+    mut tv_tx: std.bytes.Bytes,
+    mut ws_tx: std.bytes.Bytes,
+    mut tv_watch_write: bool,
+    mut ws_watch_write: bool,
+    mut need_keyframe: bool,
+    mut last_idr_ns: u64,
+) -> (bool, bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if payload_len < CMIR_HEADER_LEN { return (true, false) }
+    let slice = ws_rx.view_range(payload_off, payload_off + payload_len)
+    let .Some(hdr) = cmir_parse_header(slice) else { return (true, false) }
+    if hdr.kind == CMIR_KIND_STOP { return (true, true) }
+
+    // If waiting for a clean keyframe or previous frame still has unsent tail, apply policy.
+    if tv_tx.len() > 0u64 || (need_keyframe && hdr.kind == CMIR_KIND_VIDEO_DELTA) {
+        let now_ns = std.sys.Clock.now()
+        match mirror_decide_forward(hdr.kind, tv_tx.len() > 0u64, need_keyframe, now_ns, last_idr_ns) {
+            ForwardDecision.DropAndRequestIdr => {
+                need_keyframe = true
+                last_idr_ns = now_ns
+                mirror_enqueue_ws_cmir(mut ws_tx, CMIR_KIND_REQUEST_IDR, 0u64)
+                let _ = mirror_flush_buf(mut poll, ws_fd, MIRROR_TOKEN_WS, mut ws_tx, mut ws_watch_write)
+                return (true, false)
+            }
+            ForwardDecision.DropQuietly => {
+                need_keyframe = true
+                return (true, false)
+            }
+            ForwardDecision.Forward => {
+                if tv_tx.len() + payload_len > MIRROR_MAX_TV_TX {
+                    // Send queue overflowed even for a keyframe/config; drop cleanly.
+                    return (false, false)
+                }
+                tv_tx.push_bytes(slice)
+                let ok_f = mirror_flush_buf(mut poll, tv_fd, MIRROR_TOKEN_TV, mut tv_tx, mut tv_watch_write)
+                if ok_f && hdr.kind == CMIR_KIND_VIDEO_KEYFRAME {
+                    need_keyframe = false
+                }
+                return (ok_f, false)
+            }
+        }
+    }
+
+    // Fast path: write straight from ws_rx with zero payload copy and no clock syscall.
+    match mirror_write_slice_raw(tv_fd, slice) {
+        RelayIoStep.Moved { n } => {
+            if n == payload_len {
+                if hdr.kind == CMIR_KIND_VIDEO_KEYFRAME { need_keyframe = false }
+                return (true, false)
+            }
+            // Partial write: preserve exact remaining bytes in tv_tx to keep TCP framing intact.
+            tv_tx.push_bytes(ws_rx.view_range(payload_off + n, payload_off + payload_len))
+            if !tv_watch_write {
+                if !mirror_watch(mut poll, tv_fd, MIRROR_TOKEN_TV, std.sys.Interest.of(.Readable).with(.Writable)) {
+                    return (false, false)
+                }
+                tv_watch_write = true
+            }
+            if hdr.kind == CMIR_KIND_VIDEO_KEYFRAME { need_keyframe = false }
+            (true, false)
+        }
+        RelayIoStep.Blocked => {
+            let now_ns = std.sys.Clock.now()
+            match mirror_decide_forward(hdr.kind, true, need_keyframe, now_ns, last_idr_ns) {
+                ForwardDecision.DropAndRequestIdr => {
+                    need_keyframe = true
+                    last_idr_ns = now_ns
+                    mirror_enqueue_ws_cmir(mut ws_tx, CMIR_KIND_REQUEST_IDR, 0u64)
+                    let _ = mirror_flush_buf(mut poll, ws_fd, MIRROR_TOKEN_WS, mut ws_tx, mut ws_watch_write)
+                    (true, false)
+                }
+                ForwardDecision.DropQuietly => {
+                    need_keyframe = true
+                    (true, false)
+                }
+                ForwardDecision.Forward => {
+                    tv_tx.push_bytes(slice)
+                    if !tv_watch_write {
+                        if !mirror_watch(mut poll, tv_fd, MIRROR_TOKEN_TV, std.sys.Interest.of(.Readable).with(.Writable)) {
+                            return (false, false)
+                        }
+                        tv_watch_write = true
+                    }
+                    if hdr.kind == CMIR_KIND_VIDEO_KEYFRAME { need_keyframe = false }
+                    (true, false)
+                }
+            }
+        }
+        _ => (false, false),
+    }
+}
+
+priv fn mirror_read_start_command(ws_fd: i32, mut rx: std.bytes.Bytes, deadline_ns: u64) -> Option<MirrorStartCommand>
+    needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let scan = ws_parse_frame_header(rx.view_of(), 16_384u64)
+        match scan {
+            WsHeaderScan.Ready { fin, opcode, masked, mask_key, payload_off, payload_len, total_len } => {
+                if !fin || !masked { return .None }
+                if masked && payload_len > 0u64 {
+                    ws_unmask_inplace(mut rx.slice_mut(payload_off, payload_off + payload_len), mask_key)
+                }
+                if opcode == http.WS_OPCODE_PING {
+                    let pong = std.bytes.Bytes.with_capacity(payload_len + 8u64)
+                    http.ws_encode_frame_into(mut pong, true, http.WS_OPCODE_PONG, rx.view_range(payload_off, payload_off + payload_len), .None)
+                    let _ = mirror_write_all_blocking(ws_fd, pong.view_of(), deadline_ns)
+                    rx.consume(total_len)
+                    continue
+                }
+                if opcode != http.WS_OPCODE_TEXT { return .None }
+                let text = match try std.bytes.to_str(rx.view_range(payload_off, payload_off + payload_len)) {
+                    .Ok(s) => s,
+                    .Err(_) => return .None,
+                }
+                rx.consume(total_len)
+                return match try std.json.decode<MirrorStartCommand>(text) {
+                    .Ok(c) => .Some(c),
+                    .Err(_) => .None,
+                }
+            }
+            WsHeaderScan.Incomplete => {
+                if std.sys.Clock.now() >= deadline_ns { return .None }
+                if rx.len() >= 16_384u64 { return .None }
+                match mirror_read_raw(ws_fd, mut rx, 4096u64) {
+                    RelayIoStep.Moved { .. } => continue,
+                    RelayIoStep.Blocked => { let _ = pause_ms(10u64); continue }
+                    _ => return .None,
+                }
+            }
+            _ => return .None,
+        }
+    }
+}
+
+priv fn mirror_stopped(stop: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex(stop) { s => s }
+}
+
+priv fn mirror_relay_loop(
+    ws_fd: i32,
+    tv_fd: i32,
+    mut ws_rx: std.bytes.Bytes,
+    stop: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let .Ok(poll) = try std.sys.Poll.open() else { return "poll_open_failed" }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+
+    if !mirror_watch(mut poll, ws_fd, MIRROR_TOKEN_WS, std.sys.Interest.of(.Readable)) { return "ws_watch_failed" }
+    if !mirror_watch(mut poll, tv_fd, MIRROR_TOKEN_TV, std.sys.Interest.of(.Readable)) { return "tv_watch_failed" }
+
+    let tv_rx = std.bytes.Bytes.with_capacity(4096u64)
+    let tv_tx = std.bytes.Bytes.with_capacity(65_536u64)
+    let ws_tx = std.bytes.Bytes.with_capacity(4096u64)
+    let frag_buf = std.bytes.Bytes.with_capacity(0u64)
+    let frag_active = false
+    let ws_watch_write = false
+    let tv_watch_write = false
+    let need_keyframe = false
+    let ready = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    let last_idr_ns: u64 = 0u64
+    let alive = true
+    let end_reason: str = "shutdown"
+
+    while alive && !mirror_stopped(stop) {
+        // Process any buffered WebSocket bytes first (e.g. frames pipelined behind `start`).
+        let mut_stopped = false
+        while alive && !mut_stopped && ws_rx.len() > 0u64 {
+            match ws_parse_frame_header(ws_rx.view_of(), MIRROR_MAX_WS_FRAME) {
+                WsHeaderScan.Incomplete => break,
+                WsHeaderScan.TooLarge => { end_reason = "ws_frame_too_large"; alive = false; break }
+                WsHeaderScan.Malformed => { end_reason = "ws_malformed"; alive = false; break }
+                WsHeaderScan.Ready { fin, opcode, masked, mask_key, payload_off, payload_len, total_len } => {
+                    if !masked { end_reason = "ws_unmasked"; alive = false; break }
+                    if masked && payload_len > 0u64 {
+                        ws_unmask_inplace(mut ws_rx.slice_mut(payload_off, payload_off + payload_len), mask_key)
+                    }
+                    match opcode {
+                        http.WS_OPCODE_BINARY => {
+                            if frag_active {
+                                end_reason = "ws_bad_frag"
+                                alive = false
+                                mut_stopped = true
+                            } else if fin {
+                                // Fast path: unfragmented binary frame forwarded straight from ws_rx.
+                                let (ok_fwd, saw_stop) = mirror_forward_ws_cmir(
+                                    mut poll,
+                                    ws_fd,
+                                    tv_fd,
+                                    ws_rx,
+                                    payload_off,
+                                    payload_len,
+                                    mut tv_tx,
+                                    mut ws_tx,
+                                    mut tv_watch_write,
+                                    mut ws_watch_write,
+                                    mut need_keyframe,
+                                    mut last_idr_ns,
+                                )
+                                if saw_stop {
+                                    end_reason = "stop_frame"
+                                    alive = false
+                                    mut_stopped = true
+                                } else if !ok_fwd {
+                                    end_reason = "tv_forward_error"
+                                    alive = false
+                                    mut_stopped = true
+                                }
+                            } else if payload_len > MIRROR_MAX_WS_FRAME {
+                                end_reason = "ws_frag_too_large"
+                                alive = false
+                                mut_stopped = true
+                            } else {
+                                frag_buf.clear()
+                                frag_buf.push_bytes(ws_rx.view_range(payload_off, payload_off + payload_len))
+                                frag_active = true
+                            }
+                        }
+                        MIRROR_WS_OPCODE_CONT => {
+                            if !frag_active {
+                                end_reason = "ws_unexpected_cont"
+                                alive = false
+                                mut_stopped = true
+                            } else if frag_buf.len() + payload_len > MIRROR_MAX_WS_FRAME {
+                                end_reason = "ws_frag_too_large"
+                                alive = false
+                                mut_stopped = true
+                            } else {
+                                frag_buf.push_bytes(ws_rx.view_range(payload_off, payload_off + payload_len))
+                                if fin {
+                                    let (ok_fwd, saw_stop) = mirror_forward_ws_cmir(
+                                        mut poll,
+                                        ws_fd,
+                                        tv_fd,
+                                        frag_buf,
+                                        0u64,
+                                        frag_buf.len(),
+                                        mut tv_tx,
+                                        mut ws_tx,
+                                        mut tv_watch_write,
+                                        mut ws_watch_write,
+                                        mut need_keyframe,
+                                        mut last_idr_ns,
+                                    )
+                                    frag_buf.clear()
+                                    frag_active = false
+                                    if saw_stop {
+                                        end_reason = "stop_frame"
+                                        alive = false
+                                        mut_stopped = true
+                                    } else if !ok_fwd {
+                                        end_reason = "tv_forward_error"
+                                        alive = false
+                                        mut_stopped = true
+                                    }
+                                }
+                            }
+                        }
+                        http.WS_OPCODE_PING => {
+                            if ws_tx.len() + payload_len + 8u64 <= MIRROR_MAX_WS_TX {
+                                http.ws_encode_frame_into(
+                                    mut ws_tx,
+                                    true,
+                                    http.WS_OPCODE_PONG,
+                                    ws_rx.view_range(payload_off, payload_off + payload_len),
+                                    .None,
+                                )
+                                if !mirror_flush_buf(mut poll, ws_fd, MIRROR_TOKEN_WS, mut ws_tx, mut ws_watch_write) {
+                                    end_reason = "ws_flush_error"
+                                    alive = false
+                                }
+                            }
+                        }
+                        http.WS_OPCODE_PONG => (),
+                        http.WS_OPCODE_CLOSE => {
+                            end_reason = "ws_close"
+                            alive = false
+                            mut_stopped = true
+                        }
+                        _ => {
+                            end_reason = "ws_bad_opcode"
+                            alive = false
+                            mut_stopped = true
+                        }
+                    }
+                    ws_rx.consume(total_len)
+                }
+            }
+        }
+        if !alive { break }
+
+        let _ = try std.sys.Poll.wait(mut poll, mut ready, .Some(MIRROR_POLL_TIMEOUT_NS))
+        for i in 0u64..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == MIRROR_TOKEN_WS {
+                if ev.writable && ws_tx.len() > 0u64 {
+                    if !mirror_flush_buf(mut poll, ws_fd, MIRROR_TOKEN_WS, mut ws_tx, mut ws_watch_write) {
+                        end_reason = "ws_flush_error"
+                        alive = false
+                        break
+                    }
+                }
+                if ev.readable {
+                    let reads: u64 = 0u64
+                    while reads < 4u64 && ws_rx.len() < 1_048_576u64 {
+                        match mirror_read_raw(ws_fd, mut ws_rx, 262_144u64) {
+                            RelayIoStep.Moved { .. } => { reads += 1u64 }
+                            RelayIoStep.Blocked => break,
+                            RelayIoStep.Ended => { end_reason = "ws_eof"; alive = false; break }
+                            _ => { end_reason = "ws_read_error"; alive = false; break }
+                        }
+                    }
+                    if !alive { break }
+                }
+                if ev.hangup || ev.error { end_reason = "ws_hangup"; alive = false; break }
+            } else if ev.token.raw == MIRROR_TOKEN_TV {
+                if ev.writable && tv_tx.len() > 0u64 {
+                    if !mirror_flush_buf(mut poll, tv_fd, MIRROR_TOKEN_TV, mut tv_tx, mut tv_watch_write) {
+                        end_reason = "tv_flush_error"
+                        alive = false
+                        break
+                    }
+                }
+                if ev.readable {
+                    match mirror_read_raw(tv_fd, mut tv_rx, 4096u64) {
+                        RelayIoStep.Moved { .. } => {
+                            if std.os.TCP_QUICKACK != 0i32 {
+                                mirror_setsockopt_int(tv_fd, std.os.IPPROTO_TCP, std.os.TCP_QUICKACK, 1i32)
+                            }
+                            let consumed: u64 = 0u64
+                            while tv_rx.len() - consumed >= CMIR_HEADER_LEN {
+                                let avail = tv_rx.view_range(consumed, tv_rx.len())
+                                let .Some(hdr) = cmir_parse_stream_header(avail) else {
+                                    end_reason = "tv_bad_cmir"
+                                    alive = false
+                                    break
+                                }
+                                let frame_len = CMIR_HEADER_LEN + hdr.payload_len.to_u64()
+                                if avail.len < frame_len { break }
+                                if hdr.kind == CMIR_KIND_STOP {
+                                    mirror_enqueue_ws_cmir(mut ws_tx, CMIR_KIND_STOP, 0u64)
+                                    let _ = mirror_flush_buf(mut poll, ws_fd, MIRROR_TOKEN_WS, mut ws_tx, mut ws_watch_write)
+                                    end_reason = "tv_stop_frame"
+                                    alive = false
+                                    consumed += frame_len
+                                    break
+                                }
+                                if ws_tx.len() + frame_len + 16u64 <= MIRROR_MAX_WS_TX {
+                                    http.ws_encode_frame_into(
+                                        mut ws_tx,
+                                        true,
+                                        http.WS_OPCODE_BINARY,
+                                        avail[0u64..frame_len],
+                                        .None,
+                                    )
+                                }
+                                consumed += frame_len
+                            }
+                            if consumed > 0u64 { tv_rx.consume(consumed) }
+                            if ws_tx.len() > 0u64 && !mirror_flush_buf(mut poll, ws_fd, MIRROR_TOKEN_WS, mut ws_tx, mut ws_watch_write) {
+                                end_reason = "ws_flush_error"
+                                alive = false
+                                break
+                            }
+                        }
+                        RelayIoStep.Blocked => (),
+                        RelayIoStep.Ended => { end_reason = "tv_eof"; alive = false; break }
+                        _ => { end_reason = "tv_read_error"; alive = false; break }
+                    }
+                }
+                if ev.hangup || ev.error { end_reason = "tv_hangup"; alive = false; break }
+            }
+        }
+    }
+    end_reason
+}
+
+priv fn mirror_handle_ws(
+    ws_fd: i32,
+    cfg: GatewayConfig,
+    tvs: Vec<TvDevice>,
+    mut ws_rx: std.bytes.Bytes,
+    stop: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.sys.Stdio, std.os.Libc } {
+    let deadline = std.sys.Clock.now() + MIRROR_ROUTE_ACCEPT_TIMEOUT_MS * 1_000_000u64
+    let .Some(cmd) = mirror_read_start_command(ws_fd, mut ws_rx, deadline) else {
+        let _ = mirror_send_ws_text(ws_fd, r#"{"type":"error","error":"invalid_start"}"#, deadline)
+        return
+    }
+    if cmd.r#type != "start" || !std.crypto.ct_eq(cmd.token, cfg.token) {
+        let _ = mirror_send_ws_text(ws_fd, r#"{"type":"error","error":"unauthorized"}"#, deadline)
+        return
+    }
+    let .Some(idx) = device_index(tvs, cmd.device) else {
+        let _ = mirror_send_ws_text(ws_fd, r#"{"type":"error","error":"unknown_device"}"#, deadline)
+        return
+    }
+    let direct = tvs[idx].direct.clone()
+    let .Some(tv_ip) = extract_direct_ipv4(direct.url) else {
+        let _ = mirror_send_ws_text(ws_fd, r#"{"type":"error","error":"bridge_unavailable"}"#, deadline)
+        return
+    }
+    let req_body = std.json.encode(BridgeMirrorStartBody {
+        codec: cmd.codec.clone(),
+        width: cmd.width,
+        height: cmd.height,
+        fps: cmd.fps,
+    })
+    let start_resp = direct_exchange(direct, "/mirror/start", req_body, 5_000u64)
+    if field(start_resp, "ok").as_bool() != .Some(true) {
+        let err = field(start_resp, "error").as_str() ?? "bridge_start_failed"
+        let _ = mirror_send_ws_text(ws_fd, "{\"type\":\"error\",\"error\":${std.json.encode(err)}}", deadline)
+        return
+    }
+    let .Some(tv_port_u64) = field(start_resp, "port").as_u64() else {
+        let _ = direct_exchange(direct, "/mirror/stop", "{}", 2_000u64)
+        return
+    }
+    let .Some(tv_token) = field(start_resp, "token").as_str() else {
+        let _ = direct_exchange(direct, "/mirror/stop", "{}", 2_000u64)
+        return
+    }
+    if tv_port_u64 == 0u64 || tv_port_u64 > 65_535u64 || tv_token.len() != 32u64 {
+        let _ = direct_exchange(direct, "/mirror/stop", "{}", 2_000u64)
+        return
+    }
+    defer { let _ = direct_exchange(direct, "/mirror/stop", "{}", 2_000u64) }
+
+    let tv_sock = match try std.sys.Net.connect(
+        std.sys.SocketAddr.v4(tv_ip, tv_port_u64.to_u16()),
+        .Some(std.os.Timespec { sec: 5, nsec: 0 }),
+    ) {
+        .Ok(s) => move s,
+        .Err(_) => {
+            let _ = mirror_send_ws_text(ws_fd, r#"{"type":"error","error":"tv_connect_failed"}"#, std.sys.Clock.now() + 2_000_000_000u64)
+            return
+        }
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(tv_sock, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    let tv_fd = std.os.into_raw(move tv_sock)
+    defer mirror_close_raw(tv_fd)
+    if !nb_ok {
+        return
+    }
+    mirror_tune_tcp(tv_fd, true)
+
+    let auth_frame = std.bytes.Bytes.with_capacity(CMIR_HEADER_LEN + 32u64)
+    cmir_write_header(mut auth_frame, CMIR_KIND_SESSION_AUTH, 0u16, 0u64, 32u32)
+    auth_frame.push_str(tv_token)
+    let auth_deadline = std.sys.Clock.now() + 3_000_000_000u64
+    if !mirror_write_all_blocking(tv_fd, auth_frame.view_of(), auth_deadline) {
+        let _ = mirror_send_ws_text(ws_fd, r#"{"type":"error","error":"tv_auth_failed"}"#, std.sys.Clock.now() + 2_000_000_000u64)
+        return
+    }
+    if !mirror_send_ws_text(ws_fd, r#"{"type":"ready"}"#, std.sys.Clock.now() + 2_000_000_000u64) {
+        return
+    }
+
+    std.sys.Stdio.eprintln("cathode: mirror session started for ${tvs[idx].name} (${cmd.codec} ${cmd.width}x${cmd.height}@${cmd.fps})")
+    let reason = mirror_relay_loop(ws_fd, tv_fd, mut ws_rx, stop)
+    std.sys.Stdio.eprintln("cathode: mirror session ended for ${tvs[idx].name} ($reason)")
+}
+
+priv fn mirror_handle_client(
+    client_fd: i32,
+    cfg: GatewayConfig,
+    tvs: Vec<TvDevice>,
+    stop: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.sys.Stdio, std.os.Libc } {
+    defer mirror_close_raw(client_fd)
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    let head_end: u64 = loop {
+        let found = std.bytes.find(rx.view_of(), 0u64, rx.len(), "\r\n\r\n")
+        if found < rx.len() { break found + 4u64 }
+        if rx.len() >= MIRROR_MAX_HTTP_HEAD || std.sys.Clock.now() >= deadline {
+            mirror_send_http_text(client_fd, "400 Bad Request", "text/plain", "invalid request")
+            return
+        }
+        match mirror_read_raw(client_fd, mut rx, 4096u64) {
+            RelayIoStep.Moved { .. } => continue,
+            RelayIoStep.Blocked => { let _ = pause_ms(5u64); continue }
+            _ => return,
+        }
+    }
+
+    let head = rx.view_range(0u64, head_end)
+    let origins = mirror_http_header_values(head, "Origin")
+    if origins.len() > 1u64 || (origins.len() == 1u64 && !is_trusted_origin(origins[0u64], cfg.bind_text)) {
+        mirror_send_http_text(client_fd, "403 Forbidden", "text/plain", "untrusted origin")
+        return
+    }
+
+    let line_end = http.line_end_of(head, 0u64, head.len)
+    let req_line = match try std.bytes.to_str(head[0u64..line_end]) {
+        .Ok(s) => s,
+        .Err(_) => {
+            mirror_send_http_text(client_fd, "400 Bad Request", "text/plain", "invalid request line")
+            return
+        }
+    }
+    let parts = req_line.split(" ")
+    if parts.len() < 2u64 || parts[0u64] != "GET" {
+        mirror_send_http_text(client_fd, "405 Method Not Allowed", "text/plain", "GET required")
+        return
+    }
+    let target = parts[1u64].clone()
+    let q = std.text.find_byte_in(target, 0u64, target.len(), '?')
+    let path = target[0u64..q].clone()
+
+    if path == "/" || path == "/mirror" {
+        mirror_send_http_text(client_fd, "200 OK", "text/html; charset=utf-8", MIRROR_UI_HTML)
+        return
+    }
+
+    if path == "/ws" {
+        let upgrades = mirror_http_header_values(head, "Upgrade")
+        let keys = mirror_http_header_values(head, "Sec-WebSocket-Key")
+        if upgrades.len() != 1u64 || !upgrades[0u64].eq_ignore_ascii_case("websocket") || keys.len() != 1u64 {
+            mirror_send_http_text(client_fd, "400 Bad Request", "text/plain", "websocket upgrade required")
+            return
+        }
+        let resp = std.bytes.Bytes.with_capacity(256u64)
+        if !http.write_websocket_upgrade(
+            mut resp,
+            keys[0u64],
+            "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
+            b"",
+        ) {
+            mirror_send_http_text(client_fd, "400 Bad Request", "text/plain", "invalid websocket key")
+            return
+        }
+        if !mirror_write_all_blocking(client_fd, resp.view_of(), std.sys.Clock.now() + 2_000_000_000u64) {
+            return
+        }
+        mirror_tune_tcp(client_fd, false)
+        rx.consume(head_end)
+        let ws_rx = std.bytes.Bytes.with_capacity(262_144u64)
+        if rx.len() > 0u64 {
+            ws_rx.push_bytes(rx.view_of())
+        }
+        mirror_handle_ws(client_fd, cfg, tvs, mut ws_rx, stop)
+        return
+    }
+
+    mirror_send_http_text(client_fd, "404 Not Found", "text/plain", "not found")
+}
+
+/// Runs the mirror HTTP + binary WebSocket relay server until `stop` becomes true.
+priv fn run_mirror_relay(
+    cfg: GatewayConfig,
+    port_opt: Option<u16>,
+    tvs: Vec<TvDevice>,
+    stop: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.sys.Stdio, std.os.Libc } {
+    let .Some(port) = port_opt else { return }
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.v4(cfg.bind_addr, port),
+        std.sys.ListenOptions {},
+    ) {
+        .Ok(s) => move s,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("cathode: mirror failed to bind ${cfg.bind_text}:$port: ${std.text.show(err)}")
+            return
+        }
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    let listen_fd = std.os.into_raw(move listener)
+    defer mirror_close_raw(listen_fd)
+    if !nb_ok { return }
+
+    let .Ok(poll) = try std.sys.Poll.open() else { return }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    if !mirror_watch(mut poll, listen_fd, MIRROR_TOKEN_LISTENER, std.sys.Interest.of(.Readable)) {
+        return
+    }
+    std.sys.Stdio.eprintln("cathode: mirror UI listening on http://${cfg.bind_text}:$port/")
+
+    let ready = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    while !mirror_stopped(stop) {
+        let _ = try std.sys.Poll.wait(mut poll, mut ready, .Some(MIRROR_POLL_TIMEOUT_NS))
+        for i in 0u64..ready.len() {
+            if ready[i].token.raw != MIRROR_TOKEN_LISTENER { continue }
+            loop {
+                if mirror_stopped(stop) { break }
+                let l = std.os.from_raw(listen_fd)
+                let next: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept_nonblocking(l)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                let _ = std.os.into_raw(move l)
+                let .Some(client) = next else { break }
+                let c_nb = try {
+                    std.sys.Net.set_nonblocking(client, true)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                let c_fd = std.os.into_raw(move client)
+                if c_nb {
+                    mirror_handle_client(c_fd, cfg, tvs, stop)
+                } else {
+                    mirror_close_raw(c_fd)
+                }
+            }
+        }
+    }
+}

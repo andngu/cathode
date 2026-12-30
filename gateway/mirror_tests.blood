@@ -1,0 +1,197 @@
+namespace cathode
+
+priv fn mirror_test_cmir_roundtrip() -> bool {
+    let buf = std.bytes.Bytes.with_capacity(CMIR_HEADER_LEN + 4u64)
+    cmir_write_header(mut buf, CMIR_KIND_VIDEO_KEYFRAME, 1u16, 123_456_789u64, 4u32)
+    buf.push_bytes(b"\x00\x00\x00\x01")
+    let .Some(hdr) = cmir_parse_header(buf.view_of()) else { return false }
+    hdr.kind == CMIR_KIND_VIDEO_KEYFRAME
+        && hdr.flags == 1u16
+        && hdr.pts_us == 123_456_789u64
+        && hdr.payload_len == 4u32
+}
+
+test "mirror: cmir header encode, parse, and validation" {
+    assert mirror_test_cmir_roundtrip()
+
+    let bad = std.bytes.Bytes.with_capacity(CMIR_HEADER_LEN)
+    cmir_write_header(mut bad, CMIR_KIND_PING, 0u16, 42u64, 0u32)
+    assert cmir_parse_header(bad.view_of()[0u64..19u64]) is .None
+
+    let bad_magic = bad.clone()
+    let m = bad_magic.slice_mut(0u64, 1u64)
+    m[0u64] = 'X'
+    assert cmir_parse_header(bad_magic.view_of()) is .None
+
+    let bad_ver = bad.clone()
+    let v = bad_ver.slice_mut(4u64, 5u64)
+    v[0u64] = 2u8
+    assert cmir_parse_header(bad_ver.view_of()) is .None
+
+    let bad_kind = bad.clone()
+    let k = bad_kind.slice_mut(5u64, 6u64)
+    k[0u64] = 99u8
+    assert cmir_parse_header(bad_kind.view_of()) is .None
+
+    let oversized = std.bytes.Bytes.with_capacity(CMIR_HEADER_LEN)
+    cmir_write_header(mut oversized, CMIR_KIND_VIDEO_DELTA, 0u16, 0u64, 8_000_000u32)
+    assert cmir_parse_stream_header(oversized.view_of()) is .None
+
+    let truncated = std.bytes.Bytes.with_capacity(CMIR_HEADER_LEN)
+    cmir_write_header(mut truncated, CMIR_KIND_VIDEO_CONFIG, 0u16, 0u64, 10u32)
+    assert cmir_parse_stream_header(truncated.view_of()) is .Some(_)
+    assert cmir_parse_header(truncated.view_of()) is .None
+}
+
+test "mirror: ws header scanner and in-place unmask match http.ws_decode_frame" {
+    let key: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+
+    // 7-bit length payload
+    let small_payload = b"hello cathode mirror"
+    let small_frame = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, small_payload, .Some(key))
+    let .Some(small_ref) = (match http.ws_decode_frame(small_frame.view_of(), MIRROR_MAX_WS_FRAME) {
+        http.WsDecoded.Frame { frame, .. } => .Some(frame),
+        _ => .None,
+    }) else { assert false; return }
+    let small_mut = small_frame.clone()
+    match ws_parse_frame_header(small_mut.view_of(), MIRROR_MAX_WS_FRAME) {
+        WsHeaderScan.Ready { fin, opcode, masked, mask_key, payload_off, payload_len, total_len } => {
+            assert fin && masked && opcode == http.WS_OPCODE_BINARY
+            assert total_len == small_mut.len()
+            ws_unmask_inplace(mut small_mut.slice_mut(payload_off, payload_off + payload_len), mask_key)
+            assert small_mut.view_range(payload_off, payload_off + payload_len) == small_ref.payload.view_of()
+        }
+        _ => assert false,
+    }
+
+    // 16-bit length payload
+    let med = std.bytes.Bytes.zeroed(300u64)
+    let med_frame = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, med.view_of(), .Some(key))
+    let med_mut = med_frame.clone()
+    match ws_parse_frame_header(med_mut.view_of(), MIRROR_MAX_WS_FRAME) {
+        WsHeaderScan.Ready { payload_off, payload_len, total_len, mask_key, .. } => {
+            assert payload_len == 300u64 && total_len == med_mut.len()
+            ws_unmask_inplace(mut med_mut.slice_mut(payload_off, payload_off + payload_len), mask_key)
+            assert med_mut.view_range(payload_off, payload_off + payload_len) == med.view_of()
+        }
+        _ => assert false,
+    }
+
+    // 64-bit length payload
+    let big = std.bytes.Bytes.zeroed(70_000u64)
+    let big_frame = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, big.view_of(), .Some(key))
+    let big_mut = big_frame.clone()
+    match ws_parse_frame_header(big_mut.view_of(), MIRROR_MAX_WS_FRAME) {
+        WsHeaderScan.Ready { payload_off, payload_len, total_len, mask_key, .. } => {
+            assert payload_len == 70_000u64 && total_len == big_mut.len()
+            ws_unmask_inplace(mut big_mut.slice_mut(payload_off, payload_off + payload_len), mask_key)
+            assert big_mut.view_range(payload_off, payload_off + payload_len) == big.view_of()
+        }
+        _ => assert false,
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn mirror_hot_path_zero_alloc(mut ws_buf: std.bytes.Bytes) -> bool {
+    match ws_parse_frame_header(ws_buf.view_of(), MIRROR_MAX_WS_FRAME) {
+        WsHeaderScan.Ready { mask_key, payload_off, payload_len, .. } => {
+            ws_unmask_inplace(mut ws_buf.slice_mut(payload_off, payload_off + payload_len), mask_key)
+            match cmir_parse_header(ws_buf.view_range(payload_off, payload_off + payload_len)) {
+                .Some(hdr) => hdr.kind == CMIR_KIND_VIDEO_KEYFRAME && hdr.payload_len == 4u32,
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+test "mirror: hot-path scan, unmask, and cmir parse allocate zero bytes" {
+    let key: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let cmir = std.bytes.Bytes.with_capacity(CMIR_HEADER_LEN + 4u64)
+    cmir_write_header(mut cmir, CMIR_KIND_VIDEO_KEYFRAME, 0u16, 1000u64, 4u32)
+    cmir.push_bytes(b"\x00\x00\x00\x01")
+    let ws = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, cmir.view_of(), .Some(key))
+    assert mirror_hot_path_zero_alloc(mut ws)
+}
+
+test "mirror: backpressure drops delta frames with IDR cooldown and preserves critical frames" {
+    assert mirror_decide_forward(CMIR_KIND_VIDEO_CONFIG, true, true, 1_000_000_000u64, 0u64) == ForwardDecision.Forward
+    assert mirror_decide_forward(CMIR_KIND_VIDEO_KEYFRAME, true, true, 1_000_000_000u64, 0u64) == ForwardDecision.Forward
+    assert mirror_decide_forward(CMIR_KIND_PING, true, true, 1_000_000_000u64, 0u64) == ForwardDecision.Forward
+    assert mirror_decide_forward(CMIR_KIND_STOP, true, true, 1_000_000_000u64, 0u64) == ForwardDecision.Forward
+    assert mirror_decide_forward(CMIR_KIND_VIDEO_DELTA, false, false, 1_000_000_000u64, 0u64) == ForwardDecision.Forward
+    assert mirror_decide_forward(CMIR_KIND_VIDEO_DELTA, true, false, 1_000_000_000u64, 0u64) == ForwardDecision.DropAndRequestIdr
+    assert mirror_decide_forward(CMIR_KIND_VIDEO_DELTA, false, true, 1_000_000_000u64, 0u64) == ForwardDecision.DropAndRequestIdr
+    assert mirror_decide_forward(CMIR_KIND_VIDEO_DELTA, false, true, 1_200_000_000u64, 1_000_000_000u64) == ForwardDecision.DropQuietly
+    assert mirror_decide_forward(CMIR_KIND_VIDEO_DELTA, true, true, 1_200_000_000u64, 1_000_000_000u64) == ForwardDecision.DropQuietly
+    assert mirror_decide_forward(CMIR_KIND_VIDEO_DELTA, true, true, 1_500_000_000u64, 1_000_000_000u64) == ForwardDecision.DropAndRequestIdr
+}
+
+test "mirror: ws header scanner accepts fragmented data frames and rejects fragmented control" {
+    let key: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+    let f1 = http.ws_encode_frame(false, http.WS_OPCODE_BINARY, b"part1", .Some(key))
+    match ws_parse_frame_header(f1.view_of(), MIRROR_MAX_WS_FRAME) {
+        WsHeaderScan.Ready { fin, opcode, masked, payload_len, .. } => {
+            assert !fin && masked && opcode == http.WS_OPCODE_BINARY && payload_len == 5u64
+        }
+        _ => assert false,
+    }
+
+    let f2 = http.ws_encode_frame(false, MIRROR_WS_OPCODE_CONT, b"part2", .Some(key))
+    match ws_parse_frame_header(f2.view_of(), MIRROR_MAX_WS_FRAME) {
+        WsHeaderScan.Ready { fin, opcode, masked, payload_len, .. } => {
+            assert !fin && masked && opcode == MIRROR_WS_OPCODE_CONT && payload_len == 5u64
+        }
+        _ => assert false,
+    }
+
+    let f3 = http.ws_encode_frame(true, MIRROR_WS_OPCODE_CONT, b"part3", .Some(key))
+    match ws_parse_frame_header(f3.view_of(), MIRROR_MAX_WS_FRAME) {
+        WsHeaderScan.Ready { fin, opcode, masked, payload_len, .. } => {
+            assert fin && masked && opcode == MIRROR_WS_OPCODE_CONT && payload_len == 5u64
+        }
+        _ => assert false,
+    }
+
+    let bad_ping = http.ws_encode_frame(false, http.WS_OPCODE_PING, b"x", .Some(key))
+    assert ws_parse_frame_header(bad_ping.view_of(), MIRROR_MAX_WS_FRAME) is WsHeaderScan.Malformed
+}
+
+test "mirror: 64-bit ws_unmask_inplace matches http.ws_decode_frame across all alignments" {
+    let key: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+    let lengths: [u64; 11] = [0u64, 1u64, 3u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 300u64, 70_000u64]
+    for idx in 0u64..11u64 {
+        let len = lengths[idx]
+        let payload = std.bytes.Bytes.with_capacity(len)
+        let j: u64 = 0u64
+        while j < len {
+            payload.push_byte(((j * 37u64 + idx * 13u64) & 0xffu64).to_u8())
+            j += 1u64
+        }
+        let frame = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, payload.view_of(), .Some(key))
+        let .Some(ref_frame) = (match http.ws_decode_frame(frame.view_of(), MIRROR_MAX_WS_FRAME) {
+            http.WsDecoded.Frame { frame, .. } => .Some(frame),
+            _ => .None,
+        }) else { assert false; return }
+        let mut_frame = frame.clone()
+        match ws_parse_frame_header(mut_frame.view_of(), MIRROR_MAX_WS_FRAME) {
+            WsHeaderScan.Ready { payload_off, payload_len, mask_key, .. } => {
+                assert payload_len == len
+                if payload_len > 0u64 {
+                    ws_unmask_inplace(mut mut_frame.slice_mut(payload_off, payload_off + payload_len), mask_key)
+                }
+                assert mut_frame.view_range(payload_off, payload_off + payload_len) == ref_frame.payload.view_of()
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "mirror: extract_direct_ipv4 enforces private IPv4 allowlist" {
+    assert extract_direct_ipv4("http://192.168.1.114:8765") is .Some(_)
+    assert extract_direct_ipv4("http://127.0.0.1:8765/") is .Some(_)
+    assert extract_direct_ipv4("http://100.64.1.2:8765") is .Some(_)
+    assert extract_direct_ipv4("http://8.8.8.8:8765") is .None
+    assert extract_direct_ipv4("https://192.168.1.114:8765") is .None
+    assert extract_direct_ipv4("http://example.com:8765") is .None
+}

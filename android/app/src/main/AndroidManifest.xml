@@ -97,6 +97,13 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".mirror.MirrorActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.CathodeMirror" />
+
         <service
             android:name=".accessibility.CathodeAccessibilityService"
             android:exported="true"

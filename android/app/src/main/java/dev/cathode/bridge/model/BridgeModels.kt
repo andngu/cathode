@@ -46,6 +46,22 @@ data class OverlayRequestDto(
 )
 
 @Serializable
+data class MirrorStartRequestDto(
+    val codec: String? = "avc",
+    val width: Int = 1920,
+    val height: Int = 1080,
+    val fps: Int = 60,
+)
+
+@Serializable
+data class MirrorStartResponseDto(
+    val ok: Boolean,
+    val port: Int? = null,
+    val token: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
 data class AppInfoDto(
     val packageName: String,
     val label: String,

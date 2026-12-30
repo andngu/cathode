@@ -1147,6 +1147,7 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, tvs: Vec<TvDev
     std.sys.Clock,
     std.sys.Signals,
     std.sys.Random,
+    std.os.Libc,
     std.sys.TlsRoots,
     http.HostLookup,
     std.sys.Fs,
@@ -1186,6 +1187,9 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, tvs: Vec<TvDev
     let task_queue = std.sync.Channel.new<TaskJob>(MAX_QUEUED_TASKS)
     defer std.sync.Channel.release(move task_queue)
     let carto_path = resolve_cartographer_path()
+    let mirror_port = resolve_mirror_port(handle.port())
+    let mirror_stop = std.sync.Shared.new_mutex(false)
+    defer std.sync.Shared.release_mutex(move mirror_stop)
     let resumes = std.sync.Channel.new<LauncherResume>(4u64)
     defer std.sync.Channel.release(move resumes)
     let allowed = std.json.decode<Vec<str>>(std.sys.Env.var("CATHODE_LAUNCHER_MACROS") ?? "[]") ?? []
@@ -1207,6 +1211,7 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, tvs: Vec<TvDev
             let workers = fork { pool.run() }
             let task_runner = fork { run_task_jobs(task_queue) }
             let timer_runner = fork { run_timers(tvs, book) }
+            let mirror_runner = fork { run_mirror_relay(cfg, mirror_port, tvs, mirror_stop) }
             defer pool.close()
             let status: u8 = provide { http.WorkerLane.FromPool(pool) } {
                 try {
@@ -1230,6 +1235,8 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, tvs: Vec<TvDev
             timer_runner.cancel()
             std.sync.Channel.close(resumes)
             launcher.cancel()
+            std.sync.Shared.with_mutex(mirror_stop) { mut s => s = true }
+            mirror_runner.join_ok()
             stop_devices(tvs)
             bg.join_ok()
             status

@@ -77,6 +77,9 @@ priv fn cli_help_text() -> str {
     b.push_str("  graph <subcommand>        Inspect or clear the learned navigation graph\n")
     b.push_str("      show [app]            Show learned screens and verified transitions\n")
     b.push_str("      clear [app]           Clear learned graph (all apps or one package)\n")
+    b.push_str("  mirror [options]          Print the browser URL for PC → TV mirroring\n")
+    b.push_str("      --device <name>       Target TV device name (reserved for UI hint)\n")
+    b.push_str("      --no-token            Omit #token=... fragment from the printed URL\n")
     b.push_str("  help, --help, -h          Show this help message\n")
     b.push_str("\nTry without a TV from a checkout: uv run tests/demo.py doctor\n")
     b.into_str_lossy()
@@ -845,6 +848,73 @@ priv fn cli_run_graph(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std
     }
     std.sys.Stdio.eprintln("cathode graph: unknown subcommand \"$sub\"")
     2u8
+}
+
+priv fn cli_run_mirror(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let device = ""
+    let include_token = true
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--no-token" {
+            include_token = false
+            i += 1u64
+        } else if args[i] == "--device" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("cathode mirror: missing value for --device")
+                return 2u8
+            }
+            device = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            std.sys.Stdio.eprintln("cathode mirror: unknown option \"${args[i]}\"")
+            return 2u8
+        }
+    }
+    let file_pairs = cli_load_env_file_pairs()
+    let bind_raw = std.sys.Env.var("CATHODE_BIND") ?? cli_env_lookup(file_pairs, "CATHODE_BIND")
+    let port_raw = std.sys.Env.var("CATHODE_PORT") ?? cli_env_lookup(file_pairs, "CATHODE_PORT")
+    let mirror_raw = std.sys.Env.var("CATHODE_MIRROR_PORT") ?? cli_env_lookup(file_pairs, "CATHODE_MIRROR_PORT")
+    let token = std.sys.Env.var("CATHODE_TOKEN") ?? cli_env_lookup(file_pairs, "CATHODE_TOKEN")
+
+    let bind_text: str = if bind_raw.is_empty() {
+        "127.0.0.1"
+    } else {
+        let .Ok(ip) = try std.sys.Ipv4Addr.parse(bind_raw) else {
+            std.sys.Stdio.eprintln("cathode mirror: invalid CATHODE_BIND: $bind_raw")
+            return 1u8
+        }
+        if !is_allowed_bind_ipv4(ip) {
+            std.sys.Stdio.eprintln("cathode mirror: CATHODE_BIND must be loopback/private/Tailscale IPv4: $bind_raw")
+            return 1u8
+        }
+        ip.text()
+    }
+    let gw_port: u16 = if port_raw.is_empty() {
+        GATEWAY_DEFAULT_PORT
+    } else {
+        parse_strict_port(port_raw) ?? {
+            std.sys.Stdio.eprintln("cathode mirror: invalid CATHODE_PORT: $port_raw")
+            return 1u8
+        }
+    }
+    let mirror_port: u16 = if mirror_raw.is_empty() {
+        if gw_port < 65_535u16 { gw_port + 1u16 } else { 8788u16 }
+    } else if mirror_raw.trim() == "off" || mirror_raw.trim() == "0" {
+        std.sys.Stdio.eprintln("cathode mirror: disabled by CATHODE_MIRROR_PORT=$mirror_raw")
+        return 1u8
+    } else {
+        parse_strict_port(mirror_raw.trim()) ?? {
+            std.sys.Stdio.eprintln("cathode mirror: invalid CATHODE_MIRROR_PORT: $mirror_raw")
+            return 1u8
+        }
+    }
+    if include_token && !token.is_empty() {
+        std.sys.Stdio.write_out("http://$bind_text:$mirror_port/#token=$token\n")?
+    } else {
+        let _ = device
+        std.sys.Stdio.write_out("http://$bind_text:$mirror_port/\n")?
+    }
+    0u8
 }
 
 test "cli: env file parser handles comments, export, and quotes" {

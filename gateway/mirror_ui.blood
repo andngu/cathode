@@ -1,0 +1,907 @@
+/// Browser WebCodecs sender UI served at `GET /` and `GET /mirror` on the Cathode mirror port.
+///
+/// Captures a screen/window/tab via `getDisplayMedia()`, encodes H.264 Annex-B in real time with
+/// hardware-accelerated `VideoEncoder` (`latencyMode: "realtime"`), and streams 20-byte `CMIR`
+/// binary frames over WebSocket straight into the Blood zero-copy relay.
+namespace cathode
+
+priv const MIRROR_UI_HTML: str = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cathode Mirror — PC to TV</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #090b10;
+    --card: #121722;
+    --card-2: #182030;
+    --border: #253047;
+    --accent: #7aa2f7;
+    --gold: #f5cb86;
+    --ok: #34d399;
+    --err: #f87171;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, sans-serif; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(circle at 50% 0%, #141c2f 0%, var(--bg) 60%);
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .shell {
+    width: 100%;
+    max-width: 680px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 26px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  }
+  .top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 18px;
+  }
+  .brand { font-size: 13px; letter-spacing: 0.2em; color: var(--muted); font-weight: 600; }
+  .pill {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .pill.live { color: var(--ok); border-color: rgba(52, 211, 153, 0.45); background: rgba(6, 95, 70, 0.35); }
+  .pill.err { color: var(--err); border-color: rgba(248, 113, 113, 0.45); }
+  h1 { margin: 0 0 6px; font-size: 22px; font-weight: 500; }
+  .sub { margin: 0 0 20px; font-size: 13.5px; color: var(--muted); }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .full { grid-column: 1 / -1; }
+  label { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 5px; letter-spacing: 0.04em; text-transform: uppercase; }
+  input, select {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--card-2);
+    color: var(--text);
+    font-size: 14px;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+  .actions { display: flex; gap: 10px; margin-top: 16px; }
+  button {
+    flex: 1;
+    padding: 12px 18px;
+    border-radius: 11px;
+    border: 1px solid var(--border);
+    background: var(--card-2);
+    color: var(--text);
+    font-size: 14.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  button.primary {
+    background: linear-gradient(135deg, #2b4b8c, #1f335c);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  button.primary:hover { background: linear-gradient(135deg, #355aa8, #274074); }
+  button.stop {
+    background: rgba(127, 29, 29, 0.45);
+    border-color: rgba(248, 113, 113, 0.55);
+    color: #fecaca;
+  }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+  }
+  .stat {
+    background: #0d121c;
+    border: 1px solid #1e273a;
+    border-radius: 10px;
+    padding: 10px;
+    text-align: center;
+  }
+  .stat-k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .stat-v { margin-top: 4px; font-size: 15px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+  .log {
+    margin-top: 12px;
+    font-size: 12px;
+    color: var(--muted);
+    min-height: 18px;
+  }
+  .log.err { color: var(--err); }
+  @media (max-width: 560px) {
+    .grid { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+</style>
+</head>
+<body>
+<main class="shell">
+  <div class="top">
+    <span class="brand">CATHODE MIRROR</span>
+    <span id="statusPill" class="pill">Idle</span>
+  </div>
+  <h1>PC &rarr; TV Low-Latency Mirror</h1>
+  <p class="sub">Hardware WebCodecs (HEVC / VP9 / H.264) in a dedicated Worker over the Blood zero-copy relay to MediaCodec.</p>
+
+  <div class="grid">
+    <div class="full">
+      <label for="token">Gateway Bearer Token</label>
+      <input id="token" type="password" placeholder="Paste CATHODE_TOKEN or launch via cathode mirror" autocomplete="off">
+    </div>
+    <div>
+      <label for="codec">Codec</label>
+      <select id="codec">
+        <option value="auto" selected>Auto &mdash; Fastest (HEVC &rarr; AV1 &rarr; VP9 &rarr; H.264)</option>
+        <option value="hevc">HEVC / H.265 (4K60 Hardware)</option>
+        <option value="av1">AV1 (4K60 Hardware)</option>
+        <option value="vp9">VP9 (4K60 Hardware)</option>
+        <option value="avc">H.264 / AVC (Universal)</option>
+      </select>
+    </div>
+    <div>
+      <label for="res">Resolution</label>
+      <select id="res">
+        <option value="1920x1080" selected>1920 &times; 1080 (1080p)</option>
+        <option value="2560x1440">2560 &times; 1440 (1440p)</option>
+        <option value="3840x2160">3840 &times; 2160 (4K)</option>
+        <option value="1280x720">1280 &times; 720 (720p)</option>
+      </select>
+    </div>
+    <div>
+      <label for="fps">Frame Rate</label>
+      <select id="fps">
+        <option value="60" selected>60 fps</option>
+        <option value="30">30 fps</option>
+      </select>
+    </div>
+    <div>
+      <label for="bitrate">Bitrate</label>
+      <select id="bitrate">
+        <option value="8">8 Mbps</option>
+        <option value="14" selected>14 Mbps</option>
+        <option value="22">22 Mbps</option>
+        <option value="35">35 Mbps</option>
+      </select>
+    </div>
+    <div class="full">
+      <label for="device">TV Device</label>
+      <input id="device" type="text" value="default" autocomplete="off">
+    </div>
+  </div>
+
+  <div class="actions">
+    <button id="startBtn" class="primary">Start Mirroring</button>
+    <button id="stopBtn" class="stop" disabled>Stop</button>
+  </div>
+
+  <section class="stats">
+    <div class="stat"><div class="stat-k">FPS</div><div id="statFps" class="stat-v">&mdash;</div></div>
+    <div class="stat"><div class="stat-k">Bitrate</div><div id="statBitrate" class="stat-v">&mdash;</div></div>
+    <div class="stat"><div class="stat-k">RTT</div><div id="statRtt" class="stat-v">&mdash;</div></div>
+    <div class="stat"><div class="stat-k">Keyframes</div><div id="statKey" class="stat-v">0</div></div>
+    <div class="stat"><div class="stat-k">Dropped</div><div id="statDrop" class="stat-v">0 / 0</div></div>
+    <div class="stat"><div class="stat-k">Codec</div><div id="statCodec" class="stat-v">&mdash;</div></div>
+  </section>
+
+  <div id="log" class="log"></div>
+</main>
+
+<script>
+(() => {
+  const CMIR_HEADER = 20;
+  const CMIR_VERSION = 1;
+  const KIND_CONFIG = 1;
+  const KIND_KEYFRAME = 2;
+  const KIND_DELTA = 3;
+  const KIND_REQUEST_IDR = 4;
+  const KIND_PING = 5;
+  const KIND_PONG = 6;
+  const KIND_STOP = 8;
+
+  const $ = (id) => document.getElementById(id);
+  const tokenEl = $("token");
+  const startBtn = $("startBtn");
+  const stopBtn = $("stopBtn");
+  const pill = $("statusPill");
+  const logEl = $("log");
+
+  // Load #token=... from URL fragment once, store in sessionStorage, and scrub the URL.
+  if (location.hash.startsWith("#token=")) {
+    const t = decodeURIComponent(location.hash.slice(7));
+    if (t) {
+      sessionStorage.setItem("cathode_mirror_token", t);
+      tokenEl.value = t;
+    }
+    history.replaceState(null, "", location.pathname);
+  } else {
+    const saved = sessionStorage.getItem("cathode_mirror_token");
+    if (saved) tokenEl.value = saved;
+  }
+
+  let running = false;
+  let ws = null;
+  let worker = null;
+  let workerUrl = null;
+  let stream = null;
+  let encoder = null;
+  let reader = null;
+  let videoEl = null;
+  let pingTimer = null;
+  let statsTimer = null;
+  let forceNextKey = true;
+  let frameIndex = 0;
+  let framesSent = 0;
+  let bytesSent = 0;
+  let keyframeCount = 0;
+  let senderDropped = 0;
+  let relayDropped = 0;
+  let lastRttMs = null;
+  let activeCodec = "";
+  let txSlab = new Uint8Array(512 * 1024);
+
+  function setStatus(text, cls) {
+    pill.textContent = text;
+    pill.className = "pill" + (cls ? " " + cls : "");
+  }
+
+  function setLog(msg, isErr) {
+    logEl.textContent = msg || "";
+    logEl.className = "log" + (isErr ? " err" : "");
+  }
+
+  function updateStats(fpsVal, bpsVal, rttVal, keysVal, sDrop, rDrop, codecLabel) {
+    $("statFps").textContent = String(fpsVal);
+    $("statBitrate").textContent = ((bpsVal * 8) / 1_000_000).toFixed(1) + " Mb/s";
+    $("statRtt").textContent = rttVal !== null ? rttVal.toFixed(1) + " ms" : "—";
+    $("statKey").textContent = String(keysVal);
+    $("statDrop").textContent = sDrop + " / " + rDrop;
+    if (codecLabel) $("statCodec").textContent = codecLabel;
+  }
+
+  function ensureSlab(totalBytes) {
+    if (totalBytes <= txSlab.byteLength) return;
+    let next = txSlab.byteLength;
+    while (next < totalBytes) next *= 2;
+    txSlab = new Uint8Array(next);
+  }
+
+  function extractAnnexBConfig(descBuf, wireCodec) {
+    if (!descBuf || wireCodec === "vp9" || wireCodec === "av1") return null;
+    const u = descBuf instanceof Uint8Array ? descBuf : new Uint8Array(descBuf);
+    if (u.length < 4) return null;
+    if (u[0] === 0 && u[1] === 0 && (u[2] === 1 || (u[2] === 0 && u[3] === 1))) {
+      return u;
+    }
+    if (wireCodec === "hevc") {
+      if (u[0] !== 1 || u.length < 23) return null;
+      const numArrays = u[22];
+      let p = 23;
+      const parts = [];
+      let total = 0;
+      for (let a = 0; a < numArrays; a++) {
+        if (p + 3 > u.length) return null;
+        p += 1; // array_completeness + NAL_unit_type
+        const numNalus = (u[p] << 8) | u[p + 1];
+        p += 2;
+        for (let i = 0; i < numNalus; i++) {
+          if (p + 2 > u.length) return null;
+          const n = (u[p] << 8) | u[p + 1];
+          p += 2;
+          if (p + n > u.length) return null;
+          parts.push(u.subarray(p, p + n));
+          total += 4 + n;
+          p += n;
+        }
+      }
+      if (total === 0) return null;
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const part of parts) {
+        out[off] = 0; out[off + 1] = 0; out[off + 2] = 0; out[off + 3] = 1;
+        out.set(part, off + 4);
+        off += 4 + part.length;
+      }
+      return out;
+    }
+    if (u[0] !== 1 || u.length < 7) return null;
+    const parts = [];
+    let total = 0;
+    let p = 5;
+    const numSps = u[p++] & 0x1f;
+    for (let i = 0; i < numSps; i++) {
+      if (p + 2 > u.length) return null;
+      const n = (u[p] << 8) | u[p + 1];
+      p += 2;
+      if (p + n > u.length) return null;
+      parts.push(u.subarray(p, p + n));
+      total += 4 + n;
+      p += n;
+    }
+    if (p >= u.length) return null;
+    const numPps = u[p++];
+    for (let i = 0; i < numPps; i++) {
+      if (p + 2 > u.length) return null;
+      const n = (u[p] << 8) | u[p + 1];
+      p += 2;
+      if (p + n > u.length) return null;
+      parts.push(u.subarray(p, p + n));
+      total += 4 + n;
+      p += n;
+    }
+    if (total === 0) return null;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const part of parts) {
+      out[off] = 0; out[off + 1] = 0; out[off + 2] = 0; out[off + 3] = 1;
+      out.set(part, off + 4);
+      off += 4 + part.length;
+    }
+    return out;
+  }
+
+  function packCmir(kind, flags, ptsUs, payloadBytes) {
+    const len = payloadBytes ? payloadBytes.byteLength : 0;
+    const buf = new ArrayBuffer(CMIR_HEADER + len);
+    const dv = new DataView(buf);
+    dv.setUint8(0, 0x43);
+    dv.setUint8(1, 0x4d);
+    dv.setUint8(2, 0x49);
+    dv.setUint8(3, 0x52);
+    dv.setUint8(4, CMIR_VERSION);
+    dv.setUint8(5, kind);
+    dv.setUint16(6, flags, false);
+    dv.setBigUint64(8, BigInt(Math.max(0, Math.round(ptsUs))), false);
+    dv.setUint32(16, len, false);
+    if (len > 0) new Uint8Array(buf, CMIR_HEADER).set(payloadBytes);
+    return buf;
+  }
+
+  function sendChunk(sock, kind, flags, ptsUs, chunk) {
+    if (!sock || sock.readyState !== WebSocket.OPEN) return;
+    const len = chunk.byteLength;
+    const total = CMIR_HEADER + len;
+    ensureSlab(total);
+    const dv = new DataView(txSlab.buffer, txSlab.byteOffset, CMIR_HEADER);
+    dv.setUint8(0, 0x43);
+    dv.setUint8(1, 0x4d);
+    dv.setUint8(2, 0x49);
+    dv.setUint8(3, 0x52);
+    dv.setUint8(4, CMIR_VERSION);
+    dv.setUint8(5, kind);
+    dv.setUint16(6, flags, false);
+    dv.setBigUint64(8, BigInt(Math.max(0, Math.round(ptsUs))), false);
+    dv.setUint32(16, len, false);
+    chunk.copyTo(txSlab.subarray(CMIR_HEADER, total));
+    sock.send(txSlab.subarray(0, total));
+    bytesSent += len;
+    framesSent += 1;
+    if (kind === KIND_KEYFRAME) keyframeCount += 1;
+  }
+
+  async function tryProfiles(wireCodec, flags, profiles, hwModes, extra, width, height, fps, bitrateBps) {
+    for (const hw of hwModes) {
+      for (const codec of profiles) {
+        const cfg = Object.assign({
+          codec,
+          width,
+          height,
+          bitrate: bitrateBps,
+          framerate: fps,
+          latencyMode: "realtime",
+          hardwareAcceleration: hw,
+        }, extra);
+        try {
+          const sup = await VideoEncoder.isConfigSupported(cfg);
+          if (sup.supported) {
+            return { wireCodec, flags, config: sup.config || cfg };
+          }
+        } catch (_) {}
+      }
+    }
+    return null;
+  }
+
+  async function pickEncoderConfig(codecChoice, width, height, fps, bitrateBps) {
+    const hevcProfiles = [
+      "hvc1.1.6.L153.B0", "hvc1.1.6.L150.B0", "hvc1.1.6.L123.B0",
+      "hev1.1.6.L153.B0", "hev1.1.6.L150.B0",
+    ];
+    const av1Profiles = ["av01.0.12M.08", "av01.0.08M.08"];
+    const vp9Profiles = ["vp09.00.51.08", "vp09.00.50.08", "vp09.00.41.08"];
+    const avcProfiles = [
+      "avc1.42002a", "avc1.4d002a", "avc1.64002a",
+      "avc1.420033", "avc1.4d0033", "avc1.640033",
+      "avc1.640034", "avc1.42001f",
+    ];
+    const hwOnly = ["prefer-hardware"];
+    const hwThenAny = ["prefer-hardware", "no-preference"];
+
+    if (codecChoice === "auto") {
+      return (await tryProfiles("hevc", 1, hevcProfiles, hwOnly, { hevc: { format: "annexb" } }, width, height, fps, bitrateBps))
+        || (await tryProfiles("av1", 0, av1Profiles, hwOnly, {}, width, height, fps, bitrateBps))
+        || (await tryProfiles("vp9", 0, vp9Profiles, hwOnly, {}, width, height, fps, bitrateBps))
+        || (await tryProfiles("avc", 0, avcProfiles, hwThenAny, { avc: { format: "annexb" } }, width, height, fps, bitrateBps));
+    }
+    if (codecChoice === "hevc") {
+      return tryProfiles("hevc", 1, hevcProfiles, hwThenAny, { hevc: { format: "annexb" } }, width, height, fps, bitrateBps);
+    }
+    if (codecChoice === "av1") {
+      return tryProfiles("av1", 0, av1Profiles, hwThenAny, {}, width, height, fps, bitrateBps);
+    }
+    if (codecChoice === "vp9") {
+      return tryProfiles("vp9", 0, vp9Profiles, hwThenAny, {}, width, height, fps, bitrateBps);
+    }
+    return tryProfiles("avc", 0, avcProfiles, hwThenAny, { avc: { format: "annexb" } }, width, height, fps, bitrateBps);
+  }
+
+  function createSenderWorker() {
+    const workerSrc = [
+      "const CMIR_HEADER = 20, CMIR_VERSION = 1;",
+      "const KIND_CONFIG = 1, KIND_KEYFRAME = 2, KIND_DELTA = 3, KIND_REQUEST_IDR = 4, KIND_PING = 5, KIND_PONG = 6, KIND_STOP = 8;",
+      "let running = false, ws = null, encoder = null, reader = null;",
+      "let pingTimer = null, statsTimer = null;",
+      "let forceNextKey = true, frameIndex = 0, framesSent = 0, bytesSent = 0, keyframeCount = 0, senderDropped = 0, relayDropped = 0, lastRttMs = null;",
+      "let txSlab = new Uint8Array(512 * 1024);",
+      "function ensureSlab(n) { if (n <= txSlab.byteLength) return; let next = txSlab.byteLength; while (next < n) next *= 2; txSlab = new Uint8Array(next); }",
+      "function packCmir(kind, flags, ptsUs, payload) {",
+      "  const len = payload ? payload.byteLength : 0;",
+      "  const buf = new ArrayBuffer(CMIR_HEADER + len);",
+      "  const dv = new DataView(buf);",
+      "  dv.setUint8(0, 0x43); dv.setUint8(1, 0x4d); dv.setUint8(2, 0x49); dv.setUint8(3, 0x52);",
+      "  dv.setUint8(4, CMIR_VERSION); dv.setUint8(5, kind); dv.setUint16(6, flags, false);",
+      "  dv.setBigUint64(8, BigInt(Math.max(0, Math.round(ptsUs))), false); dv.setUint32(16, len, false);",
+      "  if (len > 0) new Uint8Array(buf, CMIR_HEADER).set(payload);",
+      "  return buf;",
+      "}",
+      extractAnnexBConfig.toString(),
+      "async function shutdown(sendStop, preserve, statusMsg, logMsg, isErr) {",
+      "  running = false;",
+      "  clearInterval(pingTimer); clearInterval(statsTimer); pingTimer = null; statsTimer = null;",
+      "  if (reader) { try { await reader.cancel(); } catch (_) {} reader = null; }",
+      "  if (encoder) { try { if (encoder.state !== 'closed') encoder.close(); } catch (_) {} encoder = null; }",
+      "  if (ws) {",
+      "    const s = ws; ws = null;",
+      "    try { if (sendStop && s.readyState === WebSocket.OPEN) s.send(packCmir(KIND_STOP, 0, 0, null)); s.close(1000, 'stopped'); } catch (_) {}",
+      "  }",
+      "  self.postMessage({ type: 'stopped', preserve, statusMsg, logMsg, isErr });",
+      "}",
+      "self.onmessage = async (ev) => {",
+      "  const m = ev.data;",
+      "  if (m.type === 'stop') { await shutdown(!!m.sendStop, false, 'Idle', '', false); return; }",
+      "  if (m.type !== 'start') return;",
+      "  const { wsUrl, token, device, wireCodec, flags, encCfg, capW, capH, fps, readable } = m;",
+      "  forceNextKey = true; frameIndex = 0; framesSent = 0; bytesSent = 0; keyframeCount = 0; senderDropped = 0; relayDropped = 0; lastRttMs = null;",
+      "  try {",
+      "    ws = new WebSocket(wsUrl); ws.binaryType = 'arraybuffer';",
+      "    await new Promise((resolve, reject) => {",
+      "      const timer = setTimeout(() => reject(new Error('WebSocket connect timeout')), 6000);",
+      "      ws.onopen = () => { clearTimeout(timer); resolve(); };",
+      "      ws.onerror = () => { clearTimeout(timer); reject(new Error('WebSocket connection failed')); };",
+      "    });",
+      "    const readyPromise = new Promise((resolve, reject) => {",
+      "      const timer = setTimeout(() => reject(new Error('TV did not accept mirror session')), 10000);",
+      "      ws.onmessage = (e) => {",
+      "        if (typeof e.data === 'string') {",
+      "          let msg; try { msg = JSON.parse(e.data); } catch (_) { return; }",
+      "          if (msg.type === 'ready') { clearTimeout(timer); resolve(msg); }",
+      "          else if (msg.type === 'error') { clearTimeout(timer); reject(new Error(msg.error || 'relay error')); }",
+      "        } else if (e.data instanceof ArrayBuffer && e.data.byteLength >= CMIR_HEADER) {",
+      "          const dv = new DataView(e.data); const kind = dv.getUint8(5);",
+      "          if (kind === KIND_REQUEST_IDR) { forceNextKey = true; relayDropped += 1; }",
+      "          else if (kind === KIND_PONG) { const sentUs = Number(dv.getBigUint64(8, false)); lastRttMs = Math.max(0, (performance.now() * 1000 - sentUs) / 1000); }",
+      "          else if (kind === KIND_STOP) { shutdown(false, false, 'Idle', 'Stopped by TV.', false); }",
+      "        }",
+      "      };",
+      "    });",
+      "    ws.onclose = (e) => { if (running) shutdown(false, true, 'Disconnected', 'Connection closed (' + e.code + (e.reason ? ': ' + e.reason : '') + ').', true); };",
+      "    ws.send(JSON.stringify({ type: 'start', token, device, codec: wireCodec, width: capW, height: capH, fps }));",
+      "    await readyPromise;",
+      "    running = true;",
+      "    self.postMessage({ type: 'live', wireCodec, capW, capH, fps, codec: encCfg.codec, hw: encCfg.hardwareAcceleration || 'auto' });",
+      "    encoder = new VideoEncoder({",
+      "      output: (chunk, metadata) => {",
+      "        if (!running || !ws || ws.readyState !== WebSocket.OPEN) return;",
+      "        if (metadata && metadata.decoderConfig && metadata.decoderConfig.description) {",
+      "          const desc = extractAnnexBConfig(metadata.decoderConfig.description, wireCodec);",
+      "          if (desc) ws.send(packCmir(KIND_CONFIG, flags, chunk.timestamp, desc));",
+      "        }",
+      "        const kind = chunk.type === 'key' ? KIND_KEYFRAME : KIND_DELTA;",
+      "        const len = chunk.byteLength; const total = CMIR_HEADER + len; ensureSlab(total);",
+      "        const dv = new DataView(txSlab.buffer, txSlab.byteOffset, CMIR_HEADER);",
+      "        dv.setUint8(0, 0x43); dv.setUint8(1, 0x4d); dv.setUint8(2, 0x49); dv.setUint8(3, 0x52);",
+      "        dv.setUint8(4, CMIR_VERSION); dv.setUint8(5, kind); dv.setUint16(6, flags, false);",
+      "        dv.setBigUint64(8, BigInt(Math.max(0, Math.round(chunk.timestamp))), false); dv.setUint32(16, len, false);",
+      "        chunk.copyTo(txSlab.subarray(CMIR_HEADER, total));",
+      "        ws.send(txSlab.subarray(0, total));",
+      "        bytesSent += len; framesSent += 1; if (kind === KIND_KEYFRAME) keyframeCount += 1;",
+      "      },",
+      "      error: (err) => shutdown(true, true, 'Encoder error', String(err.message || err), true),",
+      "    });",
+      "    encoder.configure(encCfg);",
+      "    pingTimer = setInterval(() => { if (running && ws && ws.readyState === WebSocket.OPEN) ws.send(packCmir(KIND_PING, 0, performance.now() * 1000, null)); }, 500);",
+      "    statsTimer = setInterval(() => {",
+      "      self.postMessage({ type: 'stats', fps: framesSent, bytes: bytesSent, rtt: lastRttMs, keys: keyframeCount, sDrop: senderDropped, rDrop: relayDropped });",
+      "      framesSent = 0; bytesSent = 0;",
+      "    }, 1000);",
+      "    reader = readable.getReader();",
+      "    while (running && reader) {",
+      "      const res = await reader.read();",
+      "      if (res.done || !res.value) break;",
+      "      const frame = res.value;",
+      "      if (!running || !encoder || !ws || ws.readyState !== WebSocket.OPEN) { frame.close(); continue; }",
+      "      if (encoder.encodeQueueSize > 2 || ws.bufferedAmount > 512 * 1024) { frame.close(); senderDropped += 1; continue; }",
+      "      const isKey = forceNextKey || (frameIndex % (fps * 4) === 0); forceNextKey = false; frameIndex += 1;",
+      "      try { encoder.encode(frame, { keyFrame: isKey }); } finally { frame.close(); }",
+      "    }",
+      "  } catch (err) {",
+      "    await shutdown(false, true, 'Error', String(err.message || err), true);",
+      "  }",
+      "};",
+    ].join(String.fromCharCode(10));
+    const blob = new Blob([workerSrc], { type: "text/javascript" });
+    workerUrl = URL.createObjectURL(blob);
+    return new Worker(workerUrl);
+  }
+
+  async function stop(sendStopFrame, preserveStatus = false) {
+    if (!running && !ws && !worker && !stream && !encoder) return;
+    running = false;
+    clearInterval(pingTimer);
+    clearInterval(statsTimer);
+    pingTimer = null;
+    statsTimer = null;
+
+    if (worker) {
+      const w = worker;
+      worker = null;
+      try { w.postMessage({ type: "stop", sendStop: !!sendStopFrame }); } catch (_) {}
+      setTimeout(() => {
+        try { w.terminate(); } catch (_) {}
+        if (workerUrl) { try { URL.revokeObjectURL(workerUrl); } catch (_) {} workerUrl = null; }
+      }, 250);
+    }
+    if (reader) {
+      try { await reader.cancel(); } catch (_) {}
+      reader = null;
+    }
+    if (videoEl) {
+      try { videoEl.srcObject = null; } catch (_) {}
+      videoEl = null;
+    }
+    if (encoder) {
+      try { if (encoder.state !== "closed") encoder.close(); } catch (_) {}
+      encoder = null;
+    }
+    if (stream) {
+      for (const t of stream.getTracks()) {
+        try { t.stop(); } catch (_) {}
+      }
+      stream = null;
+    }
+    if (ws) {
+      const sock = ws;
+      ws = null;
+      try {
+        if (sendStopFrame && sock.readyState === WebSocket.OPEN) {
+          sock.send(packCmir(KIND_STOP, 0, 0, null));
+        }
+        sock.close(1000, "stopped");
+      } catch (_) {}
+    }
+
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    if (!preserveStatus) setStatus("Idle", "");
+  }
+
+  async function start() {
+    if (!("VideoEncoder" in window)) {
+      setStatus("Unsupported", "err");
+      setLog("WebCodecs VideoEncoder is required (use Chrome or Edge on localhost / HTTPS).", true);
+      return;
+    }
+    const token = tokenEl.value.trim();
+    if (!token) {
+      setLog("Enter CATHODE_TOKEN (or open the URL printed by `cathode mirror`).", true);
+      return;
+    }
+    sessionStorage.setItem("cathode_mirror_token", token);
+
+    const codecChoice = $("codec").value;
+    const [maxW, maxH] = $("res").value.split("x").map(Number);
+    const fps = Number($("fps").value);
+    const bitrateBps = Number($("bitrate").value) * 1_000_000;
+    const device = $("device").value.trim() || "default";
+
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+    setStatus("Selecting screen…", "");
+    setLog("", false);
+    $("statCodec").textContent = "—";
+    framesSent = 0;
+    bytesSent = 0;
+    keyframeCount = 0;
+    senderDropped = 0;
+    relayDropped = 0;
+    frameIndex = 0;
+    forceNextKey = true;
+    lastRttMs = null;
+
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { width: { ideal: maxW }, height: { ideal: maxH }, frameRate: { ideal: fps } },
+        audio: false,
+      });
+      const track = stream.getVideoTracks()[0];
+      if (!track) throw new Error("No video track returned by getDisplayMedia.");
+      try { track.contentHint = "motion"; } catch (_) {}
+      track.onended = () => {
+        if (running) {
+          setLog("Screen share ended.", false);
+          stop(true, false);
+        }
+      };
+
+      const settings = track.getSettings();
+      let srcW = settings.width || maxW;
+      let srcH = settings.height || maxH;
+      if (srcW > maxW || srcH > maxH) {
+        const scale = Math.min(maxW / srcW, maxH / srcH);
+        srcW = Math.round(srcW * scale);
+        srcH = Math.round(srcH * scale);
+      }
+      const capW = Math.max(320, Math.min(3840, srcW & ~1));
+      const capH = Math.max(240, Math.min(2160, srcH & ~1));
+
+      const picked = await pickEncoderConfig(codecChoice, capW, capH, fps, bitrateBps);
+      if (!picked) {
+        throw new Error("No supported VideoEncoder profile (" + codecChoice + ") for " + capW + "x" + capH + "@" + fps + ".");
+      }
+      const encCfg = picked.config;
+      const wireCodec = picked.wireCodec;
+      const wireFlags = picked.flags;
+      activeCodec = encCfg.codec + " (" + (encCfg.hardwareAcceleration || "auto") + ")";
+      const proto = location.protocol === "https:" ? "wss://" : "ws://";
+      const wsUrl = proto + location.host + "/ws";
+
+      setStatus("Connecting…", "");
+
+      // Prefer off-main-thread Web Worker when MediaStreamTrackProcessor streams are transferable.
+      if (typeof Worker !== "undefined" && "MediaStreamTrackProcessor" in window) {
+        try {
+          const processor = new MediaStreamTrackProcessor({ track });
+          const readable = processor.readable;
+          const w = createSenderWorker();
+          worker = w;
+          w.onmessage = (ev) => {
+            const msg = ev.data;
+            if (!msg) return;
+            if (msg.type === "live") {
+              running = true;
+              setStatus("Live", "live");
+              $("statCodec").textContent = msg.wireCodec.toUpperCase();
+              setLog("Worker · " + msg.capW + "x" + msg.capH + "@" + msg.fps + " · " + msg.codec + " (" + msg.hw + ")", false);
+            } else if (msg.type === "stats") {
+              updateStats(msg.fps, msg.bytes, msg.rtt, msg.keys, msg.sDrop, msg.rDrop, wireCodec.toUpperCase());
+            } else if (msg.type === "stopped") {
+              if (worker === w) {
+                if (msg.statusMsg) setStatus(msg.statusMsg, msg.isErr ? "err" : "");
+                if (msg.logMsg) setLog(msg.logMsg, !!msg.isErr);
+                stop(false, !!msg.preserve);
+              }
+            }
+          };
+          w.onerror = (err) => {
+            setStatus("Worker error", "err");
+            setLog(String(err.message || "Worker error"), true);
+            stop(false, true);
+          };
+          w.postMessage({
+            type: "start",
+            wsUrl,
+            token,
+            device,
+            wireCodec,
+            flags: wireFlags,
+            encCfg,
+            capW,
+            capH,
+            fps,
+            readable,
+          }, [readable]);
+          return;
+        } catch (_) {
+          if (worker) { try { worker.terminate(); } catch (__) {} worker = null; }
+          if (workerUrl) { try { URL.revokeObjectURL(workerUrl); } catch (__) {} workerUrl = null; }
+        }
+      }
+
+      // Main-thread fallback (still uses HEVC/VP9/AVC, zero-alloc txSlab, and infinite GOP).
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("WebSocket connect timeout")), 6000);
+        ws.onopen = () => { clearTimeout(timer); resolve(); };
+        ws.onerror = () => { clearTimeout(timer); reject(new Error("WebSocket connection failed")); };
+      });
+
+      const readyPromise = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("TV did not accept mirror session")), 10000);
+        ws.onmessage = (ev) => {
+          if (typeof ev.data === "string") {
+            let msg;
+            try { msg = JSON.parse(ev.data); } catch (_) { return; }
+            if (msg.type === "ready") {
+              clearTimeout(timer);
+              resolve(msg);
+            } else if (msg.type === "error") {
+              clearTimeout(timer);
+              reject(new Error(msg.error || "relay error"));
+            }
+          } else if (ev.data instanceof ArrayBuffer && ev.data.byteLength >= CMIR_HEADER) {
+            const dv = new DataView(ev.data);
+            const kind = dv.getUint8(5);
+            if (kind === KIND_REQUEST_IDR) {
+              forceNextKey = true;
+              relayDropped += 1;
+            } else if (kind === KIND_PONG) {
+              const sentUs = Number(dv.getBigUint64(8, false));
+              lastRttMs = Math.max(0, (performance.now() * 1000 - sentUs) / 1000);
+            } else if (kind === KIND_STOP) {
+              setLog("Stopped by TV.", false);
+              stop(false, false);
+            }
+          }
+        };
+      });
+
+      ws.onclose = (ev) => {
+        if (running) {
+          setStatus("Disconnected", "err");
+          setLog("Connection closed (" + ev.code + (ev.reason ? ": " + ev.reason : "") + ").", true);
+          stop(false, true);
+        }
+      };
+
+      ws.send(JSON.stringify({
+        type: "start",
+        token,
+        device,
+        codec: wireCodec,
+        width: capW,
+        height: capH,
+        fps,
+      }));
+
+      await readyPromise;
+      running = true;
+      setStatus("Live", "live");
+      $("statCodec").textContent = wireCodec.toUpperCase();
+      setLog("Mirroring " + capW + "x" + capH + "@" + fps + " · " + activeCodec, false);
+
+      encoder = new VideoEncoder({
+        output: (chunk, metadata) => {
+          if (!running || !ws || ws.readyState !== WebSocket.OPEN) return;
+          if (metadata && metadata.decoderConfig && metadata.decoderConfig.description) {
+            const desc = extractAnnexBConfig(metadata.decoderConfig.description, wireCodec);
+            if (desc) ws.send(packCmir(KIND_CONFIG, wireFlags, chunk.timestamp, desc));
+          }
+          const kind = chunk.type === "key" ? KIND_KEYFRAME : KIND_DELTA;
+          sendChunk(ws, kind, wireFlags, chunk.timestamp, chunk);
+        },
+        error: (err) => {
+          setStatus("Encoder error", "err");
+          setLog(String(err.message || err), true);
+          stop(true, true);
+        },
+      });
+      encoder.configure(encCfg);
+
+      const handleFrame = (frame) => {
+        if (!running || !encoder || !ws || ws.readyState !== WebSocket.OPEN) {
+          frame.close();
+          return;
+        }
+        if (encoder.encodeQueueSize > 2 || ws.bufferedAmount > 512 * 1024) {
+          frame.close();
+          senderDropped += 1;
+          return;
+        }
+        const isKey = forceNextKey || (frameIndex % (fps * 4) === 0);
+        forceNextKey = false;
+        frameIndex += 1;
+        try {
+          encoder.encode(frame, { keyFrame: isKey });
+        } finally {
+          frame.close();
+        }
+      };
+
+      if ("MediaStreamTrackProcessor" in window) {
+        const processor = new MediaStreamTrackProcessor({ track });
+        reader = processor.readable.getReader();
+        (async () => {
+          while (running && reader) {
+            const res = await reader.read();
+            if (res.done || !res.value) break;
+            handleFrame(res.value);
+          }
+        })().catch((err) => {
+          if (running) {
+            setStatus("Capture error", "err");
+            setLog("Capture error: " + String(err.message || err), true);
+            stop(true, true);
+          }
+        });
+      } else {
+        videoEl = document.createElement("video");
+        videoEl.srcObject = stream;
+        videoEl.muted = true;
+        await videoEl.play();
+        const pump = () => {
+          if (!running || !videoEl) return;
+          try {
+            handleFrame(new VideoFrame(videoEl));
+          } catch (_) {}
+          if (videoEl && "requestVideoFrameCallback" in videoEl) {
+            videoEl.requestVideoFrameCallback(pump);
+          } else {
+            setTimeout(pump, Math.round(1000 / fps));
+          }
+        };
+        pump();
+      }
+
+      pingTimer = setInterval(() => {
+        if (running && ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(packCmir(KIND_PING, 0, performance.now() * 1000, null));
+        }
+      }, 500);
+
+      statsTimer = setInterval(() => {
+        updateStats(framesSent, bytesSent, lastRttMs, keyframeCount, senderDropped, relayDropped, wireCodec.toUpperCase());
+        framesSent = 0;
+        bytesSent = 0;
+      }, 1000);
+    } catch (err) {
+      setStatus("Error", "err");
+      setLog(String(err.message || err), true);
+      await stop(false, true);
+    }
+  }
+
+  startBtn.addEventListener("click", () => start());
+  stopBtn.addEventListener("click", () => stop(true));
+  window.addEventListener("beforeunload", () => stop(true));
+})();
+</script>
+</body>
+</html>
+""";

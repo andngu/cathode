@@ -30,11 +30,14 @@ import dev.cathode.bridge.config.BridgeConfigStore
 import dev.cathode.bridge.config.NetworkInterfaceDiscoverer
 import dev.cathode.bridge.media.MediaPlaybackController
 import dev.cathode.bridge.launcher.LauncherCard
+import dev.cathode.bridge.mirror.MirrorSessionManager
+import dev.cathode.bridge.mirror.ValidatedMirrorStart
 import dev.cathode.bridge.model.AccessibilityBridgeEvent
 import dev.cathode.bridge.model.ActionResponseDto
 import dev.cathode.bridge.model.AppInfoDto
 import dev.cathode.bridge.model.IntentRequestDto
 import dev.cathode.bridge.model.IntentResponseDto
+import dev.cathode.bridge.model.MirrorStartResponseDto
 import dev.cathode.bridge.model.NodeAction
 import dev.cathode.bridge.model.PlaybackStateDto
 import dev.cathode.bridge.model.TreeNodeDto
@@ -283,6 +286,20 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         }
     }
 
+    override suspend fun startMirror(config: ValidatedMirrorStart): MirrorStartResponseDto {
+        val host = activeBoundHost
+            ?: return MirrorStartResponseDto(ok = false, error = "bridge_not_bound")
+        return withContext(Dispatchers.IO) {
+            MirrorSessionManager.startSession(applicationContext, host, config)
+        }
+    }
+
+    override suspend fun stopMirror(): Boolean {
+        return withContext(Dispatchers.IO) {
+            MirrorSessionManager.stopSession(notifyRemote = true)
+        }
+    }
+
     private fun obtainBestActiveRoot(afterKey: Boolean): AccessibilityNodeInfo? {
         val activeRoot = try {
             if (Build.VERSION.SDK_INT >= 33 && (afterKey || SystemClock.uptimeMillis() < prefetchUntilMs)) {
@@ -407,6 +424,7 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         waitingHost: String? = null,
         waitingPort: Int? = null,
     ) {
+        MirrorSessionManager.stopSession(notifyRemote = true)
         if (::overlayController.isInitialized) {
             overlayController.hide(animate = false)
         }
@@ -431,6 +449,7 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
 
     private fun teardown() {
         unregisterNetworkObserver()
+        MirrorSessionManager.stopSession(notifyRemote = true)
         if (::overlayController.isInitialized) {
             overlayController.hide(animate = false)
         }

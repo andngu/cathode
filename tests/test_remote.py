@@ -3190,3 +3190,194 @@ async def test_catalog_worker_publishes_to_bridge_and_caches_calendar(tmp_path: 
             assert pushes[0]["continue_watching"] == []
             assert pushes[0]["upcoming_calendar"] == result["upcoming_calendar"] == []
         assert gw.proc.returncode == 0
+
+
+async def test_mirror_relay_end_to_end(tmp_path: Path) -> None:
+    """Verifies GET /, auth rejection, CMIR forwarding, PING->PONG echo, and /mirror/stop cleanup."""
+    import struct
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    def cmir_pack(kind: int, payload: bytes = b"", flags: int = 0, pts_us: int = 0) -> bytes:
+        return struct.pack(">4sBBHQI", b"CMIR", 1, kind, flags, pts_us, len(payload)) + payload
+
+    async def cmir_read(reader: asyncio.StreamReader) -> tuple[int, int, int, bytes]:
+        hdr = await reader.readexactly(20)
+        magic, ver, kind, flags, pts_us, length = struct.unpack(">4sBBHQI", hdr)
+        assert magic == b"CMIR" and ver == 1
+        data = await reader.readexactly(length) if length else b""
+        return kind, flags, pts_us, data
+
+    bridge_token = secrets.token_hex(32)
+    session_token = secrets.token_hex(16)  # 32 ASCII hex chars
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        mirror_port = s.getsockname()[1]
+    starts: list[dict[str, Any]] = []
+    stops = asyncio.Event()
+    received_frames: list[tuple[int, int, bytes]] = []
+    tv_done = asyncio.Event()
+
+    async def handle_tv_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            kind, _flags, _pts, auth = await cmir_read(reader)
+            assert kind == 7 and auth == session_token.encode("ascii")
+            for _ in range(5):
+                k, _f, pts, data = await cmir_read(reader)
+                received_frames.append((k, pts, data))
+                if k == 5:  # PING -> PONG
+                    writer.write(cmir_pack(6, b"", 0, pts))
+                    await writer.drain()
+        finally:
+            writer.close()
+            tv_done.set()
+
+    tv_server = await asyncio.start_server(handle_tv_client, "127.0.0.1", 0)
+    tv_tcp_port = tv_server.sockets[0].getsockname()[1]
+
+    async def mirror_start(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == f"Bearer {bridge_token}"
+        starts.append(await request.json())
+        return web.json_response({"ok": True, "port": tv_tcp_port, "token": session_token})
+
+    async def mirror_stop(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == f"Bearer {bridge_token}"
+        stops.set()
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    app.router.add_post("/mirror/start", mirror_start)
+    app.router.add_post("/mirror/stop", mirror_stop)
+
+    async with tv_server, TestServer(app) as server, asyncio.timeout(15):
+        with MockAndroidTV() as tv, _pair_and_start(
+            tmp_path, tv,
+            CATHODE_INSPECTION_URL=str(server.make_url("/")),
+            CATHODE_INSPECTION_TOKEN=bridge_token,
+            CATHODE_MIRROR_PORT=str(mirror_port),
+            CATHODE_HISTORY="off",
+        ) as gw:
+            for _ in range(100):
+                if any("mirror UI listening on" in line for line in gw.stderr_lines):
+                    break
+                await asyncio.sleep(0.03)
+            else:
+                pytest.fail(f"mirror relay did not start: {gw.stderr_lines}")
+
+            base = f"http://127.0.0.1:{mirror_port}"
+            async with aiohttp.ClientSession() as http_sess:
+                async with http_sess.get(f"{base}/") as resp:
+                    assert resp.status == 200
+                    body = await resp.text()
+                    assert "Cathode Mirror" in body and "VideoEncoder" in body
+
+                # Unauthenticated WebSocket start must be rejected.
+                async with http_sess.ws_connect(f"ws://127.0.0.1:{mirror_port}/ws") as ws:
+                    await ws.send_json({"type": "start", "token": "wrong", "width": 1280, "height": 720, "fps": 60})
+                    msg = await ws.receive_json()
+                    assert msg == {"type": "error", "error": "unauthorized"}
+
+                assert starts == []
+
+                # Authenticated session relays unfragmented + 3-fragment 200 KB binary WS frames
+                # with an interleaved WS PING->PONG, plus CMIR PING->PONG.
+                import base64
+                import json as _json
+                import os as _os
+
+                def ws_send_raw(fin: bool, opcode: int, payload: bytes) -> bytes:
+                    b0 = (0x80 if fin else 0x00) | opcode
+                    hdr = bytearray([b0])
+                    n = len(payload)
+                    if n < 126:
+                        hdr.append(0x80 | n)
+                    elif n < 65536:
+                        hdr.append(0x80 | 126)
+                        hdr.extend(struct.pack(">H", n))
+                    else:
+                        hdr.append(0x80 | 127)
+                        hdr.extend(struct.pack(">Q", n))
+                    mask = _os.urandom(4)
+                    hdr.extend(mask)
+                    return bytes(hdr) + bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+
+                async def ws_recv_raw(r: asyncio.StreamReader) -> tuple[int, bytes]:
+                    b0, b1 = await r.readexactly(2)
+                    op = b0 & 0x0F
+                    length = b1 & 0x7F
+                    if length == 126:
+                        (length,) = struct.unpack(">H", await r.readexactly(2))
+                    elif length == 127:
+                        (length,) = struct.unpack(">Q", await r.readexactly(8))
+                    return op, await r.readexactly(length)
+
+                raw_r, raw_w = await asyncio.open_connection("127.0.0.1", mirror_port)
+                ws_key = base64.b64encode(_os.urandom(16)).decode()
+                raw_w.write((
+                    f"GET /ws HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{mirror_port}\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {ws_key}\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode())
+                await raw_w.drain()
+                assert b"101 Switching Protocols" in await raw_r.readuntil(b"\r\n\r\n")
+
+                start_bytes = _json.dumps({
+                    "type": "start",
+                    "token": gw.token,
+                    "device": "default",
+                    "codec": "avc",
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 60,
+                }).encode()
+                raw_w.write(ws_send_raw(True, 0x1, start_bytes))
+                await raw_w.drain()
+                op, ready_raw = await ws_recv_raw(raw_r)
+                assert op == 0x1 and _json.loads(ready_raw) == {"type": "ready"}
+                assert starts == [{"codec": "avc", "width": 1280, "height": 720, "fps": 60}]
+
+                cfg = b"\x00\x00\x00\x01\x67\x42\x00\x1f"
+                idr = b"\x00\x00\x00\x01\x65\x88\x84\x21"
+                delta = b"\x00\x00\x00\x01\x41\x9a\x22\x33"
+                big_idr = b"\x00\x00\x00\x01\x65" + bytes(range(256)) * 800  # 204,805 bytes
+                big_pkt = cmir_pack(2, big_idr, 0, 250)
+                c1, c2 = 65_536, 131_072
+
+                raw_w.write(ws_send_raw(True, 0x2, cmir_pack(1, cfg, 0, 100)))
+                raw_w.write(ws_send_raw(True, 0x2, cmir_pack(2, idr, 0, 200)))
+                # 3-fragment binary message with interleaved WS PING control frame.
+                raw_w.write(ws_send_raw(False, 0x2, big_pkt[:c1]))
+                raw_w.write(ws_send_raw(False, 0x0, big_pkt[c1:c2]))
+                raw_w.write(ws_send_raw(True, 0x9, b"midfrag"))
+                raw_w.write(ws_send_raw(True, 0x0, big_pkt[c2:]))
+                raw_w.write(ws_send_raw(True, 0x2, cmir_pack(3, delta, 0, 300)))
+                raw_w.write(ws_send_raw(True, 0x2, cmir_pack(5, b"", 0, 424242)))
+                await raw_w.drain()
+
+                ws_op, ws_pong = await ws_recv_raw(raw_r)
+                assert ws_op == 0xA and ws_pong == b"midfrag"
+
+                cmir_op, pong = await ws_recv_raw(raw_r)
+                assert cmir_op == 0x2
+                magic, ver, kind, _flags, pts, length = struct.unpack(">4sBBHQI", pong)
+                assert (magic, ver, kind, pts, length) == (b"CMIR", 1, 6, 424242, 0)
+                await asyncio.wait_for(tv_done.wait(), 3)
+                raw_w.write(ws_send_raw(True, 0x2, cmir_pack(8, b"")))
+                raw_w.write(ws_send_raw(True, 0x8, b""))
+                await raw_w.drain()
+                raw_w.close()
+                await raw_w.wait_closed()
+
+            await asyncio.wait_for(stops.wait(), 3)
+            assert received_frames == [
+                (1, 100, cfg),
+                (2, 200, idr),
+                (2, 250, big_idr),
+                (3, 300, delta),
+                (5, 424242, b""),
+            ]
+        assert gw.proc.returncode == 0
