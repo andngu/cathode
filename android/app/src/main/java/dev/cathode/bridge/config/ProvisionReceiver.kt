@@ -12,6 +12,12 @@ import android.util.Log
  *     -a dev.cathode.bridge.ACTION_PROVISION \
  *     --es host 100.x.y.z --ei port 8765 --es token "<32+ char token>" --ez enable true
  *
+ * Optional Goodnight button setup (non-power keycode):
+ *   adb shell am broadcast -n dev.cathode.bridge/.config.ProvisionReceiver \
+ *     -a dev.cathode.bridge.ACTION_PROVISION --ei goodnight_key_code <KEYCODE>
+ *   adb shell am broadcast -n dev.cathode.bridge/.config.ProvisionReceiver \
+ *     -a dev.cathode.bridge.ACTION_PROVISION --ez clear_goodnight_key true
+ *
  * Protected in AndroidManifest.xml with android.permission.DUMP so third-party apps cannot
  * invoke it. Never logs token plaintext.
  */
@@ -63,6 +69,19 @@ class ProvisionReceiver : BroadcastReceiver() {
             }
         }
 
+        if (intent.getBooleanExtra(EXTRA_CLEAR_GOODNIGHT_KEY, false)) {
+            store.setGoodnightKeyCode(null)
+            Log.i(TAG, "Provisioning cleared Goodnight key")
+        } else if (intent.hasExtra(EXTRA_GOODNIGHT_KEY_CODE)) {
+            val keyCode = intent.getIntExtra(EXTRA_GOODNIGHT_KEY_CODE, -1)
+            val err = store.setGoodnightKeyCode(keyCode)
+            if (err != null) {
+                Log.w(TAG, "Provisioning rejected Goodnight key code: $err")
+                return
+            }
+            Log.i(TAG, "Provisioning configured Goodnight key code=$keyCode")
+        }
+
         if (intent.hasExtra(EXTRA_ENABLE)) {
             val enable = intent.getBooleanExtra(EXTRA_ENABLE, false)
             val err = store.setEnabled(enable)
@@ -83,5 +102,7 @@ class ProvisionReceiver : BroadcastReceiver() {
         const val EXTRA_GENERATE_TOKEN = "generate_token"
         const val EXTRA_ENABLE = "enable"
         const val EXTRA_CLEAR_TOKEN = "clear_token"
+        const val EXTRA_GOODNIGHT_KEY_CODE = "goodnight_key_code"
+        const val EXTRA_CLEAR_GOODNIGHT_KEY = "clear_goodnight_key"
     }
 }

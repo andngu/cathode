@@ -20,6 +20,7 @@ priv const HISTORY_SCHEMA: str = "CREATE TABLE IF NOT EXISTS plays(id INTEGER PR
 /// The local database. `path` is empty when it is turned off. The mutex serializes its users.
 priv struct Store {
     path: str
+    revisions: Vec<CatalogRevision> = []
 }
 
 /// The part of a Bridge `/playback` reply that identifies and places a video.
@@ -158,7 +159,11 @@ priv fn write_play(store: Store, device: str, mut play: Play) needs { std.sys.Fs
 priv fn save_play(store: std.sync.Shared<std.sync.Mutex<Store>>, device: str, mut play: Play, now: i64)
     needs { std.sys.Fs, std.sys.Stdio } {
     if play.watched_ms < PLAY_MIN_WATCHED_MS { return }
-    let written = std.sync.Shared.with_mutex(store) { s => try write_play(s, device, mut play) }
+    let written = std.sync.Shared.with_mutex(store) { mut s =>
+        let result = try write_play(s, device, mut play)
+        if result is .Ok(_) { bump_catalog(mut s, device) }
+        result
+    }
     match written {
         .Ok(_) => { play.saved_ms = now }
         .Err(err) => std.sys.Stdio.eprintln("cathode: can't save watch history: ${bsqlite.error_text(err)}"),
@@ -314,6 +319,22 @@ priv struct HistoryEntry {
     watched_ms: i64
 }
 
+priv fn history_entries(rows: bsqlite.RowSet) -> Vec<HistoryEntry> needs { std.sys.Clock } {
+    let entries: Vec<HistoryEntry> = []
+    for i in 0..rows.len() {
+        entries.push(HistoryEntry {
+            title: cell_text(rows, i, 0),
+            package: cell_text(rows, i, 1),
+            started_at: local_time_text(cell_int(rows, i, 2)),
+            ended_at: local_time_text(cell_int(rows, i, 3)),
+            position_ms: cell_int(rows, i, 4),
+            duration_ms: cell_int(rows, i, 5),
+            watched_ms: cell_int(rows, i, 6),
+        })
+    }
+    entries
+}
+
 /// The gateway's own memory for one TV, behind `tv.history()`, timers, and the navigation graph.
 priv shareable service TvMemory {
     fn history(args: Vec<std.json.Value>) -> str
@@ -400,19 +421,7 @@ priv layer TvMemoryLive(
         let query = parse_history_query(args) ?? return failure("invalid_arguments")
         let found = std.sync.Shared.with_mutex(store) { s => try find_plays(s, device, query) }
         let .Ok(rows) = found else { return failure("history_unavailable") }
-        let entries: Vec<HistoryEntry> = []
-        for i in 0..rows.len() {
-            entries.push(HistoryEntry {
-                title: cell_text(rows, i, 0),
-                package: cell_text(rows, i, 1),
-                started_at: local_time_text(cell_int(rows, i, 2)),
-                ended_at: local_time_text(cell_int(rows, i, 3)),
-                position_ms: cell_int(rows, i, 4),
-                duration_ms: cell_int(rows, i, 5),
-                watched_ms: cell_int(rows, i, 6),
-            })
-        }
-        std.json.encode(entries)
+        std.json.encode(history_entries(rows))
     }
 }
 

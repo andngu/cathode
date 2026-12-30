@@ -1,0 +1,651 @@
+/// Deterministic offline tests for `gateway/catalog.blood` using stubbed TMDB HTTPS fixtures.
+namespace cathode
+
+// Fixed clock: 2026-12-29T18:00:00Z (UTC).
+priv const CATALOG_TEST_NOW_MS: i64 = 1_798_567_200_000i64
+priv const CATALOG_TEST_TMDB_TOKEN: str = "tmdb_v4_test_read_token_abc123"
+priv const CATALOG_TEST_BRIDGE_TOKEN: str = "bridge_secret_token_9876543210"
+priv const CATALOG_TEST_BRIDGE_URL: str = "http://127.0.0.1:8765"
+
+priv layer CatalogUtcClock: std.sys.Clock {
+    fn now() -> u64 { 1_000_000_000u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: CATALOG_TEST_NOW_MS * 1_000_000i64 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn catalog_test_device(url: str = CATALOG_TEST_BRIDGE_URL, token: str = CATALOG_TEST_BRIDGE_TOKEN) -> TvDevice {
+    TvDevice {
+        name: "living-room",
+        paired: true,
+        remote: atv.Config { host: "127.0.0.1", port: 6466u16, dir: "", pin: [] },
+        direct: DirectConfig { url: url.clone(), token: token.clone() },
+        session: atv.open_session(),
+        events: std.sync.Shared.new_mutex(BridgeEvents {}),
+        event_wake: std.sync.Channel.new<u8>(1u64),
+        last_nodes: std.sync.Shared.new_mutex<Vec<Node>>([]),
+    }
+}
+
+priv fn catalog_close_test_device(move tv: TvDevice) {
+    let devices: Vec<TvDevice> = []
+    devices.push(move tv)
+    close_devices(move devices)
+}
+
+priv fn catalog_make_test_png(w: u32, h: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for y in 0u32..h {
+        for x in 0u32..w {
+            pixels.push(((x * 255u32) / std.num.max(w, 1u32)).to_u8())
+            pixels.push(((y * 255u32) / std.num.max(h, 1u32)).to_u8())
+            pixels.push(128u8)
+            pixels.push(255u8)
+        }
+    }
+    let img = image.Image { w, h, pixels }
+    (try image.png_encode(img)).ok() ?? []
+}
+
+test "catalog: parses noisy media session titles into clean title, year, season, episode" {
+    let p1 = parse_media_title("Severance - S02E03 - Who Is Alive?")
+    assert p1.clean_title == "Severance"
+    assert p1.has_episode && p1.season == 2i64 && p1.episode == 3i64 && p1.year == 0i64
+
+    let p2 = parse_media_title("The.Last.of.Us.S01E09.1080p.WEB-DL.H264")
+    assert p2.clean_title == "The Last of Us"
+    assert p2.has_episode && p2.season == 1i64 && p2.episode == 9i64
+
+    let p3 = parse_media_title("Breaking Bad 5x14 Ozymandias")
+    assert p3.clean_title == "Breaking Bad"
+    assert p3.has_episode && p3.season == 5i64 && p3.episode == 14i64
+
+    let p4 = parse_media_title("Andor Season 2 Episode 4")
+    assert p4.clean_title == "Andor"
+    assert p4.has_episode && p4.season == 2i64 && p4.episode == 4i64
+
+    let p5 = parse_media_title("Shogun: Season 1, Ep. 10")
+    assert p5.clean_title == "Shogun"
+    assert p5.has_episode && p5.season == 1i64 && p5.episode == 10i64
+
+    let p6 = parse_media_title("Dune: Part Two (2024) 4K HDR10+")
+    assert p6.clean_title == "Dune: Part Two"
+    assert !p6.has_episode && p6.year == 2024i64
+
+    let p7 = parse_media_title("1917")
+    assert p7.clean_title == "1917"
+    assert !p7.has_episode && p7.year == 0i64
+
+    let p8 = parse_media_title("Mr. Robot S04E13 [2160p]")
+    assert p8.clean_title == "Mr. Robot"
+    assert p8.has_episode && p8.season == 4i64 && p8.episode == 13i64
+
+    let p9 = parse_media_title("The Bear - S03E01 | Hulu")
+    assert p9.clean_title == "The Bear"
+    assert p9.has_episode && p9.season == 3i64 && p9.episode == 1i64
+
+    let p10 = parse_media_title("Fallout (2024) S01E01 1080p")
+    assert p10.clean_title == "Fallout"
+    assert p10.has_episode && p10.season == 1i64 && p10.episode == 1i64 && p10.year == 2024i64
+
+    let p11 = parse_media_title("Fargo - Episode 5")
+    assert p11.clean_title == "Fargo"
+    assert p11.has_episode && p11.season == 1i64 && p11.episode == 5i64
+
+    let p12 = parse_media_title("Oppenheimer - Netflix")
+    assert p12.clean_title == "Oppenheimer"
+    assert !p12.has_episode && p12.year == 0i64
+
+    let p13 = parse_media_title("Slow Horses \u{2014} S4:E6")
+    assert p13.clean_title == "Slow Horses"
+    assert p13.has_episode && p13.season == 4i64 && p13.episode == 6i64
+
+    let p14 = parse_media_title("Silo S02E01-E02")
+    assert p14.clean_title == "Silo"
+    assert p14.has_episode && p14.season == 2i64 && p14.episode == 1i64
+}
+
+test "catalog: digital-first release date selection prefers type 4 over theatrical" {
+    let raw_digital = r#"{
+        "release_date": "2026-10-01",
+        "release_dates": {
+            "results": [
+                {"iso_3166_1":"US","release_dates":[
+                    {"type":3,"release_date":"2026-10-01T00:00:00.000Z"},
+                    {"type":4,"release_date":"2027-01-03T00:00:00.000Z"}
+                ]},
+                {"iso_3166_1":"GB","release_dates":[
+                    {"type":4,"release_date":"2026-12-20T00:00:00.000Z"}
+                ]}
+            ]
+        }
+    }"#
+    let v1 = std.json.Value.parse(raw_digital)?
+    let (d1, k1) = pick_movie_release_date(v1)
+    assert d1 == "2027-01-03"
+    assert k1 == "digital"
+
+    let raw_fallback_physical = r#"{
+        "release_date": "2026-09-01",
+        "release_dates": {
+            "results": [
+                {"iso_3166_1":"US","release_dates":[
+                    {"type":3,"release_date":"2026-09-01T00:00:00.000Z"},
+                    {"type":5,"release_date":"2026-12-29T00:00:00.000Z"}
+                ]}
+            ]
+        }
+    }"#
+    let v2 = std.json.Value.parse(raw_fallback_physical)?
+    let (d2, k2) = pick_movie_release_date(v2)
+    assert d2 == "2026-12-29"
+    assert k2 == "physical"
+
+    let raw_theatrical_only = r#"{
+        "release_date": "2027-03-14",
+        "release_dates": {
+            "results": [
+                {"iso_3166_1":"US","release_dates":[
+                    {"type":3,"release_date":"2027-03-14T00:00:00.000Z"}
+                ]}
+            ]
+        }
+    }"#
+    let v3 = std.json.Value.parse(raw_theatrical_only)?
+    let (d3, k3) = pick_movie_release_date(v3)
+    assert d3 == "2027-03-14"
+    assert k3 == "theatrical"
+
+    let raw_plain = r#"{"release_date":"2027-02-01"}"#
+    let v4 = std.json.Value.parse(raw_plain)?
+    let (d4, k4) = pick_movie_release_date(v4)
+    assert d4 == "2027-02-01"
+    assert k4 == "primary"
+}
+
+test "catalog: date buckets and pill labels" {
+    provide { CatalogUtcClock } {
+        let (_today, today_days, today_str) = catalog_local_today(CATALOG_TEST_NOW_MS)
+        assert today_str == "2026-12-29"
+        assert catalog_date_bucket("2026-12-20", today_days) == "available_now"
+        assert catalog_date_bucket("2026-12-29", today_days) == "available_now"
+        assert catalog_date_bucket("2026-12-30", today_days) == "this_week"
+        assert catalog_date_bucket("2027-01-05", today_days) == "this_week"
+        assert catalog_date_bucket("2027-01-06", today_days) == "coming_soon"
+
+        assert catalog_calendar_label("2026-12-29", today_days, "available_now", false) == "Tonight"
+        assert catalog_calendar_label("2026-12-20", today_days, "available_now", false) == "Available Now"
+        assert catalog_calendar_label("2026-12-30", today_days, "this_week", false) == "Tomorrow"
+        assert catalog_calendar_label("2027-01-14", today_days, "coming_soon", false) == "Jan 14"
+        assert catalog_calendar_label("2027-01-14", today_days, "coming_soon", true) == "Jan 14 · Theatrical"
+        assert catalog_calendar_label("", today_days, "coming_soon", false) == "TBA"
+    }
+}
+
+test "catalog: package routes expand URI templates and enforce safety rules" {
+    let routes: Vec<CatalogRoute> = [
+        CatalogRoute {
+            package: "com.nuvio.tv",
+            uri: "nuvio://play/{media_type}/{tmdb_id}?s={season}&e={episode}",
+            macro: "resume_nuvio",
+        },
+        CatalogRoute {
+            package: "com.bad.scheme",
+            uri: "javascript:alert({tmdb_id})",
+            macro: "safe_fallback",
+        },
+        CatalogRoute {
+            package: "com.bad.macro",
+            uri: "stremio://detail/{media_type}/{tmdb_id}",
+            macro: "../rm",
+        },
+    ]
+    let (u1, m1) = catalog_resolve_route(routes, "com.nuvio.tv", "tv", 100i64, 2i64, 1i64)
+    assert u1 == "nuvio://play/tv/100?s=2&e=1"
+    assert m1 == "resume_nuvio"
+
+    let (u2, m2) = catalog_resolve_route(routes, "com.bad.scheme", "movie", 42i64, 0i64, 0i64)
+    assert u2 == ""
+    assert m2 == "safe_fallback"
+
+    let (u3, m3) = catalog_resolve_route(routes, "com.bad.macro", "movie", 42i64, 0i64, 0i64)
+    assert u3 == "stremio://detail/movie/42"
+    assert m3 == ""
+
+    assert catalog_is_valid_package("com.nuvio.tv")
+    assert !catalog_is_valid_package("dev.cathode.bridge")
+    assert !catalog_is_valid_package("singleword")
+    assert !catalog_is_valid_package("com.bad..pkg")
+    assert !catalog_is_valid_uri("file:///etc/passwd")
+    assert !catalog_is_valid_uri("nuvio://play/{tmdb_id}")
+    assert !catalog_is_safe_image_path("/../etc/passwd")
+    assert catalog_is_safe_image_path("/backdrop_123.jpg")
+}
+
+test "catalog: resizes artwork to 320x180 JPEG within Bridge byte limit" {
+    let png = catalog_make_test_png(480u32, 360u32)
+    assert !png.is_empty()
+    let jpg = catalog_encode_thumbnail_jpeg(png.view_of()).get()?
+    assert catalog_is_jpeg_bytes(jpg.view_of())
+    assert jpg.len() <= CATALOG_MAX_ART_BYTES
+    let decoded = image.decode(jpg.view_of(), image.Caps { max_pixels: CATALOG_MAX_IMAGE_PIXELS })?
+    assert decoded.w == 320u32 && decoded.h == 180u32
+}
+
+test "catalog: end-to-end publish merges apps, advances seasons, applies overrides, and pushes artwork" {
+    let png = catalog_make_test_png(320u32, 180u32)
+    assert !png.is_empty()
+
+    provide { CatalogUtcClock, http.Client.Stub(.empty()) } {
+        // Search fixtures (exact HTTPS URLs including query params).
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://api.themoviedb.org/3/search/tv?query=CrossApp&include_adult=false" },
+            200u16,
+            r#"{"results":[{"id":100,"name":"CrossApp Show","first_air_date":"2025-01-01","popularity":90.0}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://api.themoviedb.org/3/search/tv?query=ManualShow&include_adult=false" },
+            200u16,
+            r#"{"results":[{"id":200,"name":"Manual Show","first_air_date":"2025-05-01","popularity":80.0}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://api.themoviedb.org/3/search/tv?query=InProgress&include_adult=false" },
+            200u16,
+            r#"{"results":[{"id":300,"name":"InProgress Show","first_air_date":"2026-01-01","popularity":70.0}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://api.themoviedb.org/3/search/multi?query=DoneMovie&include_adult=false" },
+            200u16,
+            r#"{"results":[{"id":400,"media_type":"movie","title":"Done Movie","release_date":"2025-01-01","popularity":50.0}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://api.themoviedb.org/3/search/multi?query=TinyPreview&include_adult=false" },
+            200u16,
+            r#"{"results":[{"id":401,"media_type":"movie","title":"Tiny Preview","release_date":"2025-01-01","popularity":10.0}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://api.themoviedb.org/3/search/tv?query=HiddenShow&include_adult=false" },
+            200u16,
+            r#"{"results":[{"id":500,"name":"Hidden Show","first_air_date":"2026-01-01","popularity":60.0}]}"#,
+        )
+
+        // TV details fixtures
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/tv/100" },
+            200u16,
+            r#"{
+                "id":100,"name":"CrossApp Show","status":"Returning Series","in_production":true,
+                "backdrop_path":"/cross.png",
+                "seasons":[
+                    {"season_number":1,"episode_count":10,"air_date":"2025-01-01"},
+                    {"season_number":2,"episode_count":8,"air_date":"2026-12-01"}
+                ],
+                "last_episode_to_air":{"season_number":2,"episode_number":1,"air_date":"2026-12-20","runtime":52,"still_path":"/cross_ep.png"},
+                "next_episode_to_air":{"season_number":2,"episode_number":2,"air_date":"2027-01-02","runtime":50}
+            }"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/tv/100/season/1" },
+            200u16,
+            r#"{"episodes":[{"season_number":1,"episode_number":10,"name":"Finale","air_date":"2025-03-10","runtime":55}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/tv/100/season/2" },
+            200u16,
+            r#"{"episodes":[
+                {"season_number":2,"episode_number":1,"name":"Premiere","air_date":"2026-12-20","runtime":52,"still_path":"/cross_ep.png"},
+                {"season_number":2,"episode_number":2,"name":"Next","air_date":"2027-01-02","runtime":50}
+            ]}"#,
+        )
+
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/tv/200" },
+            200u16,
+            r#"{
+                "id":200,"name":"Manual Show","status":"Ended","in_production":false,
+                "backdrop_path":"/manual.png",
+                "seasons":[{"season_number":1,"episode_count":4,"air_date":"2025-05-01"}]
+            }"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/tv/200/season/1" },
+            200u16,
+            r#"{"episodes":[
+                {"season_number":1,"episode_number":1,"air_date":"2025-05-01","runtime":45},
+                {"season_number":1,"episode_number":2,"air_date":"2025-05-08","runtime":45},
+                {"season_number":1,"episode_number":3,"air_date":"2025-05-15","runtime":48}
+            ]}"#,
+        )
+
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/tv/300" },
+            200u16,
+            r#"{
+                "id":300,"name":"InProgress Show","status":"Returning Series","in_production":true,
+                "backdrop_path":"/missing.png",
+                "seasons":[{"season_number":1,"episode_count":6,"air_date":"2026-11-01"}],
+                "next_episode_to_air":{"season_number":1,"episode_number":4,"air_date":"2027-01-12","runtime":40}
+            }"#,
+        )
+
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/tv/500" },
+            200u16,
+            r#"{
+                "id":500,"name":"Hidden Show","status":"Returning Series","in_production":true,
+                "next_episode_to_air":{"season_number":2,"episode_number":1,"air_date":"2027-01-01"}
+            }"#,
+        )
+
+        // Movie fixtures (watched movie, preview movie, watchlisted upcoming digital movie, watchlisted available movie)
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/movie/400" },
+            200u16,
+            r#"{"id":400,"title":"Done Movie","runtime":120,"release_date":"2025-01-01"}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/movie/401" },
+            200u16,
+            r#"{"id":401,"title":"Tiny Preview","runtime":100,"release_date":"2025-01-01"}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/movie/600" },
+            200u16,
+            r#"{
+                "id":600,"title":"Digital Drop","runtime":115,"release_date":"2026-10-15",
+                "backdrop_path":"/digital.png",
+                "release_dates":{"results":[{"iso_3166_1":"US","release_dates":[
+                    {"type":3,"release_date":"2026-10-15T00:00:00.000Z"},
+                    {"type":4,"release_date":"2027-01-02T00:00:00.000Z"}
+                ]}]}
+            }"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/movie/601" },
+            200u16,
+            r#"{
+                "id":601,"title":"Out Tonight","runtime":95,"release_date":"2026-11-01",
+                "release_dates":{"results":[{"iso_3166_1":"US","release_dates":[
+                    {"type":4,"release_date":"2026-12-29T00:00:00.000Z"}
+                ]}]}
+            }"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/3/tv/700" },
+            200u16,
+            r#"{
+                "id":700,"name":"Watchlist Series","status":"Returning Series","in_production":true,
+                "next_episode_to_air":{"season_number":1,"episode_number":1,"air_date":"2027-02-10"}
+            }"#,
+        )
+
+        // Artwork CDN fixtures (note /missing.png returns 404 to prove graceful omission).
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/t/p/w500/cross_ep.png" }, 200u16, png.clone())
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/t/p/w500/manual.png" }, 200u16, png.clone())
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/t/p/w500/digital.png" }, 200u16, png.clone())
+        http.ClientStubCtrl.on(.Get, .Exact { path: "/t/p/w500/missing.png" }, 404u16, "not found")
+
+        // Bridge PUT fixture
+        http.ClientStubCtrl.on(
+            .Put,
+            .Exact { path: "/launcher/feed" },
+            200u16,
+            r#"{"ok":true,"continue_watching":3,"upcoming_calendar":5,"artwork":3,"dropped_fields":0}"#,
+        )
+
+        let plays: Vec<HistoryEntry> = [
+            // CrossApp S1E10 watched at 90% on nuvio (newest) -> advances across season boundary to S2E1
+            HistoryEntry {
+                title: "CrossApp - S01E10 - Finale",
+                package: "com.nuvio.tv",
+                started_at: "2026-12-29T17:00:00Z",
+                ended_at: "2026-12-29T17:50:00Z",
+                position_ms: 2_700_000i64,
+                duration_ms: 3_000_000i64,
+                watched_ms: 2_700_000i64,
+            },
+            // Same episode earlier on stremio at 40% -> merges cleanly
+            HistoryEntry {
+                title: "CrossApp S1E10",
+                package: "com.stremio.one",
+                started_at: "2026-12-28T20:00:00Z",
+                ended_at: "2026-12-28T20:20:00Z",
+                position_ms: 1_200_000i64,
+                duration_ms: 3_000_000i64,
+                watched_ms: 1_200_000i64,
+            },
+            // ManualShow S1E1 at 30%, overridden by CatalogItem watched S1E2 -> advances to S1E3
+            HistoryEntry {
+                title: "ManualShow S01E01",
+                package: "com.nuvio.tv",
+                started_at: "2026-12-29T16:00:00Z",
+                ended_at: "2026-12-29T16:15:00Z",
+                position_ms: 900_000i64,
+                duration_ms: 3_000_000i64,
+                watched_ms: 900_000i64,
+            },
+            // InProgress S1E2 at 40% -> stays in Continue Watching (missing artwork omitted cleanly)
+            HistoryEntry {
+                title: "InProgress S01E02",
+                package: "com.stremio.one",
+                started_at: "2026-12-29T15:00:00Z",
+                ended_at: "2026-12-29T15:20:00Z",
+                position_ms: 1_200_000i64,
+                duration_ms: 3_000_000i64,
+                watched_ms: 1_200_000i64,
+            },
+            // Movie at 86% -> retired
+            HistoryEntry {
+                title: "DoneMovie",
+                package: "com.nuvio.tv",
+                started_at: "2026-12-29T14:00:00Z",
+                ended_at: "2026-12-29T14:50:00Z",
+                position_ms: 6_192_000i64,
+                duration_ms: 7_200_000i64,
+                watched_ms: 6_192_000i64,
+            },
+            // Movie at 3% -> skipped as preview
+            HistoryEntry {
+                title: "TinyPreview",
+                package: "com.nuvio.tv",
+                started_at: "2026-12-29T13:00:00Z",
+                ended_at: "2026-12-29T13:03:00Z",
+                position_ms: 180_000i64,
+                duration_ms: 6_000_000i64,
+                watched_ms: 180_000i64,
+            },
+            // Hidden show -> muted in Continue Watching, still subscribed to upcoming releases
+            HistoryEntry {
+                title: "HiddenShow S01E01",
+                package: "com.nuvio.tv",
+                started_at: "2026-12-29T12:00:00Z",
+                ended_at: "2026-12-29T12:20:00Z",
+                position_ms: 1_000_000i64,
+                duration_ms: 3_000_000i64,
+                watched_ms: 1_000_000i64,
+            },
+        ]
+
+        let items: Vec<CatalogItem> = [
+            CatalogItem { media_type: "tv", tmdb_id: 200i64, season: 1i64, episode: 2i64, watched: true },
+            CatalogItem { media_type: "tv", tmdb_id: 500i64, hidden: true },
+            CatalogItem { media_type: "movie", tmdb_id: 600i64, watchlisted: true, package: "com.nuvio.tv" },
+            CatalogItem { media_type: "movie", tmdb_id: 601i64, watchlisted: true, package: "com.nuvio.tv" },
+            CatalogItem { media_type: "tv", tmdb_id: 700i64, watchlisted: true, package: "com.stremio.one" },
+        ]
+
+        let routes: Vec<CatalogRoute> = [
+            CatalogRoute {
+                package: "com.nuvio.tv",
+                uri: "nuvio://play/{media_type}/{tmdb_id}/{season}/{episode}",
+                macro: "nuvio_resume",
+            },
+            CatalogRoute {
+                package: "com.stremio.one",
+                uri: "",
+                macro: "stremio_resume",
+            },
+        ]
+
+        let tv = catalog_test_device()
+        defer catalog_close_test_device(move tv)
+        let compact = publish_catalog(tv, CATALOG_TEST_TMDB_TOKEN, plays, items, routes)
+        assert !compact.is_empty()
+        assert !std.text.contains(compact, "\"artwork\"")
+        assert !std.text.contains(compact, "\"error\"")
+
+        let doc = std.json.Value.parse(compact)?
+        assert json_i64(doc, "version") == 1i64
+        assert json_i64(doc, "updated_at_ms") == CATALOG_TEST_NOW_MS
+
+        let .Ok(.List { items: cw }) = try doc.get("continue_watching") else { assert false; return }
+        assert cw.len() == 3u64
+        // Order: CrossApp S2E1 (17:50), ManualShow S1E3 (16:15), InProgress S1E2 (15:20).
+        assert json_str(cw[0u64], "id") == "tv_100_2_1"
+        assert json_i64(cw[0u64], "season") == 2i64 && json_i64(cw[0u64], "episode") == 1i64
+        assert json_str(cw[0u64], "label") == "Up Next · S2E1"
+        assert json_str(cw[0u64], "packageName") == "com.nuvio.tv"
+        assert json_str(cw[0u64], "uri") == "nuvio://play/tv/100/2/1"
+        assert json_str(cw[0u64], "macro") == "nuvio_resume"
+        assert json_str(cw[0u64], "art_id") == "ep_100_2_1"
+
+        assert json_str(cw[1u64], "id") == "tv_200_1_3"
+        assert json_str(cw[1u64], "label") == "Up Next · S1E3"
+        assert json_str(cw[1u64], "uri") == "nuvio://play/tv/200/1/3"
+
+        assert json_str(cw[2u64], "id") == "tv_300_1_2"
+        assert json_i64(cw[2u64], "progress") == 40i64
+        assert json_i64(cw[2u64], "remaining_ms") == 1_800_000i64
+        assert json_str(cw[2u64], "uri") == ""
+        assert json_str(cw[2u64], "macro") == "stremio_resume"
+        assert json_str(cw[2u64], "art_id") == ""
+
+        let .Ok(.List { items: up }) = try doc.get("upcoming_calendar") else { assert false; return }
+        assert up.len() == 6u64
+        // Bucket & date sort: Out Tonight (available_now, 2026-12-29), Hidden Show (2027-01-01), Digital Drop (2027-01-02),
+        // CrossApp S2E2 (this_week, 2027-01-02), InProgress S1E4 (coming_soon, 2027-01-12),
+        // Watchlist Series (coming_soon, 2027-02-10).
+        assert json_str(up[0u64], "id") == "movie_601"
+        assert json_str(up[0u64], "bucket") == "available_now"
+        assert json_bool(up[0u64], "available")
+        assert json_str(up[0u64], "label") == "Tonight"
+
+        assert json_str(up[1u64], "id") == "tv_500_2_1"
+
+        // Both movie_600 and tv_100_2_2 are on 2027-01-02; tie-break by id ("movie_600" < "tv_100_2_2").
+        assert json_str(up[2u64], "id") == "movie_600"
+        assert json_str(up[2u64], "date") == "2027-01-02"
+        assert json_str(up[2u64], "bucket") == "this_week"
+        assert !json_bool(up[2u64], "available")
+        assert json_str(up[2u64], "art_id") == "movie_600"
+
+        assert json_str(up[3u64], "id") == "tv_100_2_2"
+        assert json_str(up[3u64], "bucket") == "this_week"
+        assert !json_bool(up[3u64], "available")
+
+        assert json_str(up[4u64], "id") == "tv_300_1_4"
+        assert json_str(up[4u64], "bucket") == "coming_soon"
+        assert !json_bool(up[4u64], "available")
+        assert json_str(up[4u64], "label") == "Jan 12"
+
+        assert json_str(up[5u64], "id") == "tv_700_1_1"
+        assert json_str(up[5u64], "bucket") == "coming_soon"
+        assert !json_bool(up[5u64], "available")
+        assert json_str(up[5u64], "label") == "Feb 10"
+
+        // Verify auth separation & artwork in PUT body.
+        let reqs = http.ClientStubCtrl.requests()
+        let saw_tmdb_auth = false
+        let saw_put = false
+        for i in 0u64..reqs.len() {
+            let r = reqs[i]
+            if std.text.starts_with(r.url, "https://api.themoviedb.org/") {
+                assert r.headers.get("authorization") == .Some("Bearer $CATALOG_TEST_TMDB_TOKEN")
+                saw_tmdb_auth = true
+            }
+            if r.method == .Put {
+                assert r.url == "$CATALOG_TEST_BRIDGE_URL/launcher/feed"
+                assert r.headers.get("authorization") == .Some("Bearer $CATALOG_TEST_BRIDGE_TOKEN")
+                let http.ClientBody.Json { data: body } = r.body else { assert false; return }
+                let put_doc = std.json.Value.parse(body)?
+                let .Ok(art) = try put_doc.get("artwork") else { assert false; return }
+                let b64 = json_str(art, "ep_100_2_1")
+                assert !b64.is_empty()
+                let decoded_bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)).ok().get()?
+                assert catalog_is_jpeg_bytes(decoded_bytes.view_of())
+                assert !json_str(art, "tv_200").is_empty()
+                assert !json_str(art, "movie_600").is_empty()
+                saw_put = true
+            }
+        }
+        assert saw_tmdb_auth && saw_put
+    }
+}
+
+test "catalog: fails closed on missing config, bad token, and Bridge PUT errors" {
+    provide { CatalogUtcClock, http.Client.Stub(.empty()) } {
+        let bad_tv = catalog_test_device("", "")
+        defer catalog_close_test_device(move bad_tv)
+        assert publish_catalog(bad_tv, CATALOG_TEST_TMDB_TOKEN, [], [], []) == failure("inspection_unavailable")
+
+        let tv = catalog_test_device()
+        defer catalog_close_test_device(move tv)
+        assert publish_catalog(tv, "", [], [], []) == failure("tmdb_unconfigured")
+        assert publish_catalog(tv, "bad token", [], [], []) == failure("tmdb_unconfigured")
+
+        http.ClientStubCtrl.on(.Put, .Exact { path: "/launcher/feed" }, 401u16, r#"{"error":"unauthorized"}"#)
+        assert publish_catalog(tv, CATALOG_TEST_TMDB_TOKEN, [], [], []) == failure("unauthorized")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Put, .Exact { path: "/launcher/feed" }, 302u16, "")
+        assert publish_catalog(tv, CATALOG_TEST_TMDB_TOKEN, [], [], []) == failure("inspection_unavailable")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Put, .Exact { path: "/launcher/feed" }, .Timeout { phase: .Header })
+        assert publish_catalog(tv, CATALOG_TEST_TMDB_TOKEN, [], [], []) == failure("timeout")
+
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "catalog: a past cinema release is not home availability" {
+    let today = std.time.days_from_civil(std.time.parse_date("2026-12-29")?)
+    for kind in ["theatrical", "primary"] {
+        let card = make_movie_calendar_card(TmdbMovieDetails {
+            tmdb_id: 42, title: "Cinema", release_date: "2026-12-01", release_kind: kind.clone(),
+        }, "", [], today)
+        assert !card.available
+        assert card.date.is_empty()
+        assert card.bucket == "coming_soon"
+        assert card.label == "Home release TBA"
+    }
+}
+
+test "catalog: a metadata outage does not replace the last good feed" {
+    provide { CatalogUtcClock, http.Client.Stub(.empty()) } {
+        let tv = catalog_test_device()
+        defer catalog_close_test_device(move tv)
+        let items: Vec<CatalogItem> = [CatalogItem { media_type: "movie", tmdb_id: 600i64, watchlisted: true }]
+        http.ClientStubCtrl.on(.Get, .Exact { path: "/3/movie/600" }, 503u16, "")
+        assert publish_catalog(tv, CATALOG_TEST_TMDB_TOKEN, [], items, []) == failure("tmdb_unavailable")
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}

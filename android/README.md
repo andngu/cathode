@@ -16,7 +16,8 @@ Native Kotlin Android TV `AccessibilityService` with an embedded Ktor CIO HTTP &
 ## Security Defaults & Design
 
 - **Fail-Closed by Default**: Fresh installs do **not** have a Bearer token and do **not** start any network listener until explicitly provisioned and enabled.
-- **Bearer Auth on All Routes**: Every HTTP route and WebSocket upgrade (including unknown paths) requires `Authorization: Bearer <token>` verified in constant time via SHA-256 + `MessageDigest.isEqual`.
+- **Bearer authentication** on the configured Bridge port covers every HTTP route and WebSocket upgrade (including unknown paths and `PUT /launcher/feed`). The server checks `Authorization: Bearer <token>` in constant time via SHA-256 + `MessageDigest.isEqual`.
+- **Launcher access** uses a separate read-only listener at `127.0.0.1:8766`. Local apps can read titles, progress and artwork without a token. Deep links and macros remain private. Only an app signed with the Bridge certificate can request resume by card ID. See [launcher setup](launcher/README.md).
 - **Encrypted Secret Storage**: Bearer tokens (minimum 32 printable ASCII characters; generated tokens are 256-bit `SecureRandom` URL-safe Base64) are encrypted at rest with **AndroidKeyStore AES-256-GCM** and excluded from Android backups (`allowBackup="false"`, `backup_rules.xml`, `data_extraction_rules.xml`). Tokens are never written to logcat.
 - **Explicit Private Bind Addresses Only**:
   - Default host is `127.0.0.1` (loopback), default port is `8765`.

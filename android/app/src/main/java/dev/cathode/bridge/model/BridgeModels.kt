@@ -1,5 +1,6 @@
 package dev.cathode.bridge.model
 
+import dev.cathode.bridge.launcher.LauncherCard
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -95,6 +96,7 @@ data class AccessibilityBridgeEvent(
     val windowId: Int? = null,
     val text: String? = null,
     val contentDescription: String? = null,
+    val media: LauncherCard? = null,
 )
 
 enum class NodeAction(val wireName: String) {

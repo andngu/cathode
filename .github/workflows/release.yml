@@ -53,7 +53,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build R8-minified Android Bridge APK
+      - name: Build R8-minified Bridge and Launcher APKs
         run: cd android && ./gradlew assembleRelease
 
       - name: Stage release artifacts and checksums
@@ -61,7 +61,8 @@ jobs:
           mkdir -p dist
           cp build/cathode dist/cathode-linux-x86_64
           cp android/app/build/outputs/apk/release/app-release.apk dist/cathode-bridge-release.apk
-          (cd dist && sha256sum cathode-linux-x86_64 cathode-bridge-release.apk > SHA256SUMS.txt)
+          cp android/launcher/build/outputs/apk/release/launcher-release.apk dist/cathode-launcher-release.apk
+          (cd dist && sha256sum cathode-linux-x86_64 cathode-bridge-release.apk cathode-launcher-release.apk > SHA256SUMS.txt)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -70,4 +71,5 @@ jobs:
           files: |
             dist/cathode-linux-x86_64
             dist/cathode-bridge-release.apk
+            dist/cathode-launcher-release.apk
             dist/SHA256SUMS.txt

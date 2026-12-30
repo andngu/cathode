@@ -1,0 +1,2095 @@
+/// Cross-app Continue Watching and Release Calendar catalog compiler and Bridge feed publisher.
+///
+/// Resolves `HistoryEntry` sessions and persisted `CatalogItem` overrides through TMDB over HTTPS,
+/// merges playback across apps by canonical `(media_type, tmdb_id)`, applies 5%..85% / >=85%
+/// completion thresholds with season-boundary TV advancement, builds a digital-first upcoming
+/// release calendar, pre-sizes JPEG thumbnails (320x180), and publishes the feed with
+/// authenticated `PUT /launcher/feed` matching `LauncherFeed.kt` limits.
+namespace cathode
+
+priv const TMDB_API_BASE: str = "https://api.themoviedb.org/3"
+priv const TMDB_IMAGE_WIDE_BASE: str = "https://image.tmdb.org/t/p/w500"
+priv const TMDB_IMAGE_POSTER_BASE: str = "https://image.tmdb.org/t/p/w342"
+
+priv const CATALOG_HTTP_TIMEOUT_MS: u64 = 8_000u64
+priv const CATALOG_HTTP_CONNECT_MS: u64 = 5_000u64
+priv const CATALOG_PUT_TIMEOUT_MS: u64 = 10_000u64
+priv const CATALOG_MAX_JSON_BYTES: u64 = 1_048_576u64
+priv const CATALOG_MAX_IMAGE_BYTES: u64 = 2_097_152u64
+priv const CATALOG_MAX_IMAGE_PIXELS: u64 = 4_000_000u64
+
+// Wire limits mirrored from `android/.../launcher/LauncherFeed.kt`.
+priv const CATALOG_MAX_BODY_BYTES: u64 = 6_291_456u64
+priv const CATALOG_MAX_CARDS_PER_LIST: u64 = 40u64
+priv const CATALOG_MAX_ARTWORK_ENTRIES: u64 = 100u64
+priv const CATALOG_MAX_ART_BYTES: u64 = 393_216u64
+priv const CATALOG_MAX_TITLE_LEN: u64 = 200u64
+priv const CATALOG_MAX_LABEL_LEN: u64 = 40u64
+priv const CATALOG_MAX_URI_LEN: u64 = 2_048u64
+priv const CATALOG_BRIDGE_PACKAGE: str = "dev.cathode.bridge"
+
+priv const CATALOG_THUMB_W: u32 = 320u32
+priv const CATALOG_THUMB_H: u32 = 180u32
+
+priv const CATALOG_PROGRESS_MIN: i64 = 5i64
+priv const CATALOG_WATCHED_PERCENT: i64 = 85i64
+priv const CATALOG_DAY_MS: i64 = 86_400_000i64
+
+priv struct ParsedTitle {
+    raw: str
+    clean_title: str
+    year: i64 = 0
+    season: i64 = 0
+    episode: i64 = 0
+    has_episode: bool = false
+}
+
+priv struct TmdbMatch {
+    media_type: str
+    tmdb_id: i64
+    title: str
+    release_date: str = ""
+    backdrop_path: str = ""
+    poster_path: str = ""
+}
+
+priv struct TmdbEpisode {
+    season_number: i64
+    episode_number: i64
+    name: str = ""
+    air_date: str = ""
+    runtime_min: i64 = 0
+    still_path: str = ""
+}
+
+priv struct TmdbSeasonSummary {
+    season_number: i64
+    episode_count: i64
+    air_date: str = ""
+}
+
+priv struct TmdbTvDetails {
+    tmdb_id: i64
+    name: str
+    status: str = ""
+    in_production: bool = false
+    backdrop_path: str = ""
+    poster_path: str = ""
+    last_air_date: str = ""
+    last_episode: Option<TmdbEpisode> = .None
+    next_episode: Option<TmdbEpisode> = .None
+    seasons: Vec<TmdbSeasonSummary> = []
+}
+
+priv struct TmdbMovieDetails {
+    tmdb_id: i64
+    title: str
+    runtime_min: i64 = 0
+    release_date: str = ""
+    release_kind: str = ""
+    backdrop_path: str = ""
+    poster_path: str = ""
+}
+
+priv struct CatalogCard {
+    id: str
+    title: str
+    media_type: str
+    tmdb_id: i64
+    season: i64 = 0
+    episode: i64 = 0
+    has_episode: bool = false
+    package_name: str = ""
+    uri: str = ""
+    macro_name: str = ""
+    art_id: str = ""
+    art_path: str = ""
+    art_is_poster: bool = false
+    progress: i64 = 0
+    has_progress: bool = false
+    remaining_ms: i64 = 0
+    has_remaining: bool = false
+    label: str = ""
+    date: str = ""
+    bucket: str = ""
+    available: bool = true
+    is_continue: bool = false
+    sort_ms: i64 = 0
+}
+
+priv struct MergedEpisode {
+    season: i64
+    episode: i64
+    package_name: str = ""
+    position_ms: i64 = 0
+    duration_ms: i64 = 0
+    watched_ms: i64 = 0
+    event_ms: i64 = 0
+    order_idx: u64 = 0
+    watched: bool = false
+    progress: i64 = 0
+    has_progress: bool = false
+}
+
+priv struct MergedTitle {
+    media_type: str
+    tmdb_id: i64
+    package_name: str = ""
+    last_event_ms: i64 = 0
+    last_order_idx: u64 = 0
+    has_play: bool = false
+    episodes: Vec<MergedEpisode> = []
+    unnumbered_pos_ms: i64 = 0
+    unnumbered_dur_ms: i64 = 0
+    unnumbered_watched_ms: i64 = 0
+    unnumbered_progress: i64 = 0
+    unnumbered_has_progress: bool = false
+    unnumbered_watched: bool = false
+    unnumbered_present: bool = false
+    movie_pos_ms: i64 = 0
+    movie_dur_ms: i64 = 0
+    movie_watched_ms: i64 = 0
+    movie_progress: i64 = 0
+    movie_has_progress: bool = false
+    movie_watched: bool = false
+}
+
+priv struct SearchCacheEntry {
+    key: str
+    found: bool
+    value: TmdbMatch
+}
+
+priv struct TvCacheEntry {
+    tmdb_id: i64
+    found: bool
+    value: TmdbTvDetails
+}
+
+priv struct SeasonCacheEntry {
+    tmdb_id: i64
+    season_number: i64
+    found: bool
+    episodes: Vec<TmdbEpisode>
+}
+
+priv struct MovieCacheEntry {
+    tmdb_id: i64
+    found: bool
+    value: TmdbMovieDetails
+}
+
+priv struct ArtCacheEntry {
+    art_id: str
+    path: str
+    ok: bool
+    b64: str
+}
+
+priv struct CatalogCache {
+    metadata_failed: bool = false
+    searches: Vec<SearchCacheEntry> = []
+    tvs: Vec<TvCacheEntry> = []
+    seasons: Vec<SeasonCacheEntry> = []
+    movies: Vec<MovieCacheEntry> = []
+    artwork: Vec<ArtCacheEntry> = []
+}
+
+// ============================================================================
+// Validation & Text Utilities
+// ============================================================================
+
+priv fn catalog_is_id_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn catalog_is_valid_id(id: str) -> bool {
+    let n = id.len()
+    if n == 0u64 || n > 64u64 { return false }
+    for i in 0u64..n {
+        if !catalog_is_id_char(id.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn catalog_is_valid_package(pkg: str) -> bool {
+    let trimmed = pkg.trim()
+    let n = trimmed.len()
+    if n == 0u64 || n > 256u64 || trimmed == CATALOG_BRIDGE_PACKAGE { return false }
+    let segments = 0u64
+    let seg_len = 0u64
+    for i in 0u64..n {
+        let b = trimmed.byte(i)
+        if b == '.' {
+            if seg_len == 0u64 { return false }
+            segments += 1u64
+            seg_len = 0u64
+        } else if seg_len == 0u64 {
+            if !std.text.is_ascii_alpha(b) { return false }
+            seg_len = 1u64
+        } else {
+            if !is_ascii_alnum(b) && b != '_' { return false }
+            seg_len += 1u64
+        }
+    }
+    seg_len > 0u64 && segments >= 1u64
+}
+
+priv fn catalog_is_blocked_scheme(scheme: str) -> bool {
+    scheme == "file"
+        || scheme == "content"
+        || scheme == "intent"
+        || scheme == "android-app"
+        || scheme == "package"
+        || scheme == "javascript"
+        || scheme == "data"
+        || scheme == "tel"
+        || scheme == "sms"
+        || scheme == "smsto"
+        || scheme == "mailto"
+        || scheme == "voicemail"
+        || scheme == "blob"
+        || scheme == "about"
+}
+
+priv fn catalog_is_valid_scheme(scheme: str) -> bool {
+    let n = scheme.len()
+    if n < 2u64 || n > 32u64 { return false }
+    let first = scheme.byte(0u64)
+    if !(first >= 'a' && first <= 'z') { return false }
+    for i in 1u64..n {
+        let b = scheme.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || std.text.is_ascii_digit(b) || b == '+' || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn catalog_is_valid_uri(uri: str) -> bool {
+    let trimmed = uri.trim()
+    let n = trimmed.len()
+    if n == 0u64 || n > CATALOG_MAX_URI_LEN { return false }
+    for i in 0u64..n {
+        let b = trimmed.byte(i)
+        if b <= ' ' || b == 127u8 { return false }
+    }
+    let colon = std.text.find_byte_in(trimmed, 0u64, n, ':')
+    if colon == 0u64 || colon >= n { return false }
+    let scheme = std.text.ascii_lower_str(trimmed[0u64..colon].clone())
+    if catalog_is_blocked_scheme(scheme) || !catalog_is_valid_scheme(scheme) { return false }
+    if std.text.contains(trimmed, "{tmdb_id}")
+        || std.text.contains(trimmed, "{media_type}")
+        || std.text.contains(trimmed, "{season}")
+        || std.text.contains(trimmed, "{episode}")
+    {
+        return false
+    }
+    true
+}
+
+priv fn catalog_is_safe_image_path(path: str) -> bool {
+    let n = path.len()
+    if n < 2u64 || path.byte(0u64) != '/' { return false }
+    if std.text.contains(path, "..") { return false }
+    for i in 1u64..n {
+        let b = path.byte(i)
+        let ok = is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn catalog_clamp_text(s: str, max_len: u64) -> str {
+    let t = s.trim()
+    if t.len() <= max_len { return t.clone() }
+    let end = max_len
+    // Step back to a UTF-8 char boundary.
+    while end > 0u64 && (t.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    t[0u64..end].trim().clone()
+}
+
+priv fn catalog_collapse_spaces(s: str) -> str {
+    let out: Vec<u8> = []
+    let prev_space = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if !prev_space {
+                out.push(' ')
+                prev_space = true
+            }
+        } else {
+            out.push(b)
+            prev_space = false
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1u64] == ' ' {
+        let _ = (try out.pop()).ok()
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn normalized_title_key(s: str) -> str {
+    let lower = std.text.ascii_lower_str(s.trim())
+    let out: Vec<u8> = []
+    let prev_space = true
+    for i in 0u64..lower.len() {
+        let b = lower.byte(i)
+        if is_ascii_alnum(b) {
+            out.push(b)
+            prev_space = false
+        } else if !prev_space {
+            out.push(' ')
+            prev_space = true
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1u64] == ' ' {
+        let _ = (try out.pop()).ok()
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_ascii_int(s: str, from: u64, to: u64) -> Option<i64> {
+    if from >= to || to > s.len() { return .None }
+    let val = 0i64
+    for i in from..to {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        val = val * 10i64 + (b - '0').to_i64()
+    }
+    .Some(val)
+}
+
+priv fn is_word_boundary(s: str, idx: u64) -> bool {
+    if idx >= s.len() { return true }
+    !is_ascii_alnum(s.byte(idx))
+}
+
+priv fn is_left_boundary(s: str, idx: u64) -> bool {
+    if idx == 0u64 { return true }
+    !is_ascii_alnum(s.byte(idx - 1u64))
+}
+
+priv fn read_digits_at(s: str, start: u64, max_digits: u64) -> (i64, u64) {
+    let i = start
+    let n = s.len()
+    let val = 0i64
+    let count = 0u64
+    while i < n && count < max_digits && std.text.is_ascii_digit(s.byte(i)) {
+        val = val * 10i64 + (s.byte(i) - '0').to_i64()
+        i += 1u64
+        count += 1u64
+    }
+    (val, i)
+}
+
+priv fn is_year_value(y: i64) -> bool {
+    y >= 1900i64 && y <= 2099i64
+}
+
+priv fn is_noise_token(tok: str) -> bool {
+    let l = std.text.ascii_lower_str(tok)
+    l == "2160p" || l == "1080p" || l == "1080i" || l == "720p" || l == "480p" || l == "576p"
+        || l == "4k" || l == "uhd" || l == "fhd" || l == "hd" || l == "sd"
+        || l == "hdr" || l == "hdr10" || l == "hdr10+" || l == "dv" || l == "dovi"
+        || l == "dolby" || l == "vision" || l == "atmos"
+        || l == "web" || l == "web-dl" || l == "webdl" || l == "webrip" || l == "dl"
+        || l == "bluray" || l == "blu-ray" || l == "bdrip" || l == "brrip" || l == "hdtv"
+        || l == "dvdrip" || l == "remux" || l == "cam" || l == "hdrip"
+        || l == "x264" || l == "x265" || l == "h264" || l == "h265" || l == "hevc" || l == "av1" || l == "avc"
+        || l == "aac" || l == "ac3" || l == "eac3" || l == "ddp" || l == "ddp5" || l == "dts" || l == "flac" || l == "truehd"
+        || l == "10bit" || l == "8bit" || l == "proper" || l == "repack" || l == "extended"
+        || l == "uncut" || l == "dircut" || l == "remastered" || l == "multi" || l == "sub" || l == "dub"
+        || l == "nf" || l == "amzn" || l == "atvp" || l == "dsnp" || l == "hmax" || l == "pcok"
+}
+
+priv fn is_app_suffix(s: str) -> bool {
+    let l = std.text.ascii_lower_str(s.trim())
+    l == "netflix" || l == "prime video" || l == "amazon prime" || l == "disney+" || l == "disney plus"
+        || l == "hulu" || l == "max" || l == "hbo max" || l == "apple tv+" || l == "apple tv"
+        || l == "peacock" || l == "paramount+" || l == "paramount plus" || l == "plex" || l == "kodi"
+        || l == "youtube" || l == "youtube tv" || l == "stremio" || l == "nuvio" || l == "jellyfin"
+}
+
+// ============================================================================
+// Title Parsing
+// ============================================================================
+
+/// Converts dot-separated scene names like `The.Last.of.Us.S01E09.1080p` to spaces.
+priv fn catalog_normalize_separators(s: str) -> str {
+    let trimmed = s.trim()
+    let has_space = std.text.contains(trimmed, " ")
+    let dots = std.text.count(trimmed, ".")
+    let underscores = std.text.count(trimmed, "_")
+    let work = trimmed.clone()
+    if !has_space && dots >= 2u64 {
+        work = std.text.replace_ascii_byte(work, '.', ' ')
+    }
+    if underscores >= 2u64 && !has_space {
+        work = std.text.replace_ascii_byte(work, '_', ' ')
+    }
+    // Replace UTF-8 en-dash/em-dash/bullet separators with ASCII space-padded hyphen/bar.
+    work = std.text.replace(work, "\u{2014}", " - ")
+    work = std.text.replace(work, "\u{2013}", " - ")
+    work = std.text.replace(work, "\u{2022}", " | ")
+    catalog_collapse_spaces(work)
+}
+
+/// Strips bracketed release/quality tags (`[4K]`, `(HD)`, `(2024)`), returning any extracted year.
+priv fn catalog_strip_brackets_and_year(s: str) -> (str, i64) {
+    let out: Vec<u8> = []
+    let year = 0i64
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '[' || b == '(' {
+            let close: u8 = if b == '[' { ']' } else { ')' }
+            let end = std.text.find_byte_in(s, i + 1u64, n, close)
+            if end < n {
+                let inner = s[i + 1u64..end].trim()
+                if inner.len() == 4u64 {
+                    if parse_ascii_int(inner, 0u64, 4u64) is .Some(y) {
+                        if is_year_value(y) {
+                            year = y
+                            i = end + 1u64
+                            out.push(' ')
+                            continue
+                        }
+                    }
+                }
+                let inner_l = std.text.ascii_lower_str(inner)
+                if is_noise_token(inner_l) || inner_l == "sub" || inner_l == "dub" || inner_l == "cc" {
+                    i = end + 1u64
+                    out.push(' ')
+                    continue
+                }
+            }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    let cleaned = catalog_collapse_spaces(std.text.from_utf8_lossy(out.view_of()))
+    // If stripping removed everything (e.g. title was "(2024)"), keep original.
+    if cleaned.is_empty() { (s.trim().clone(), 0i64) } else { (cleaned, year) }
+}
+
+priv fn catalog_strip_trailing_sep(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '-' || b == ':' || b == '|' || b == ',' || b == '.' || b == ';' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].trim().clone()
+}
+
+priv fn catalog_strip_app_suffix(s: str) -> str {
+    let n = s.len()
+    let seps = [" | ", " - "]
+    for sep in seps {
+        if (try std.text.rfind(s, sep)) is .Ok(pos) {
+            let tail = s[pos + sep.len()..n].trim()
+            if is_app_suffix(tail) && pos > 0u64 {
+                return s[0u64..pos].trim().clone()
+            }
+        }
+    }
+    s.clone()
+}
+
+/// Finds season/episode markers and returns `(prefix_end, season, episode)` when found.
+/// Handles `S01E02`, `S1 E2`, `S1.E2`, `S1:E2`, `S1-E2`, `1x02`, `Season 2 Episode 3`, `Ep. 5`.
+priv fn catalog_find_season_episode(s: str) -> Option<(u64, i64, i64)> {
+    let lower = std.text.ascii_lower_str(s)
+    let n = lower.len()
+
+    // 1. S01E02 / s1 e2 / s1:e2 / s1-e2 / s1.e2 / s1_e2
+    for i in 0u64..n {
+        if lower.byte(i) != 's' || !is_left_boundary(lower, i) { continue }
+        let (season, p) = read_digits_at(lower, i + 1u64, 2u64)
+        if p == i + 1u64 || season < 0i64 || season > 99i64 { continue }
+        let q = p
+        while q < n && (lower.byte(q) == ' ' || lower.byte(q) == '-' || lower.byte(q) == '.' || lower.byte(q) == '_' || lower.byte(q) == ':') {
+            q += 1u64
+        }
+        if q < n && lower.byte(q) == 'e' {
+            let after_e = q + 1u64
+            if after_e < n && lower.byte(after_e) == 'p' {
+                after_e += 1u64
+                if after_e < n && lower.byte(after_e) == '.' { after_e += 1u64 }
+                while after_e < n && lower.byte(after_e) == ' ' { after_e += 1u64 }
+            }
+            let (episode, r) = read_digits_at(lower, after_e, 3u64)
+            if r > after_e && episode > 0i64 && (is_word_boundary(lower, r) || lower.byte(r) == 'e' || lower.byte(r) == '-') {
+                return .Some((i, season, episode))
+            }
+        }
+    }
+
+    // 2. "season N[,] episode/ep[.] M"
+    if (try std.text.find(lower, "season ")) is .Ok(pos) {
+        if is_left_boundary(lower, pos) {
+            let (season, p) = read_digits_at(lower, pos + 7u64, 2u64)
+            if p > pos + 7u64 && season >= 0i64 && season <= 99i64 {
+                let q = p
+                while q < n && (lower.byte(q) == ' ' || lower.byte(q) == ',' || lower.byte(q) == ':' || lower.byte(q) == '-') {
+                    q += 1u64
+                }
+                let ep_start = 0u64
+                if q + 7u64 <= n && lower[q..q + 7u64] == "episode" {
+                    ep_start = q + 7u64
+                } else if q + 2u64 <= n && lower[q..q + 2u64] == "ep" {
+                    ep_start = q + 2u64
+                }
+                if ep_start > 0u64 {
+                    while ep_start < n && (lower.byte(ep_start) == '.' || lower.byte(ep_start) == ' ' || lower.byte(ep_start) == ':') {
+                        ep_start += 1u64
+                    }
+                    let (episode, r) = read_digits_at(lower, ep_start, 3u64)
+                    if r > ep_start && episode > 0i64 && is_word_boundary(lower, r) {
+                        return .Some((pos, season, episode))
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. "1x02" / "02x14" (require separator-bounded digits, season 1..=50, ep 1..=999)
+    for i in 0u64..n {
+        if lower.byte(i) != 'x' { continue }
+        let ls = i
+        while ls > 0u64 && std.text.is_ascii_digit(lower.byte(ls - 1u64)) {
+            ls -= 1u64
+        }
+        if ls == i || i - ls > 2u64 || !is_left_boundary(lower, ls) { continue }
+        let season = parse_ascii_int(lower, ls, i) ?? continue
+        if season <= 0i64 || season > 50i64 { continue }
+        let (episode, r) = read_digits_at(lower, i + 1u64, 3u64)
+        if r > i + 1u64 && episode > 0i64 && is_word_boundary(lower, r) {
+            return .Some((ls, season, episode))
+        }
+    }
+
+    // 4. Standalone "Episode N" / "Ep. N" / "Ep N" (defaults to season 1)
+    let ep_markers = ["episode ", "ep. ", "ep "]
+    for marker in ep_markers {
+        if (try std.text.find(lower, marker)) is .Ok(pos) {
+            if is_left_boundary(lower, pos) {
+                let (episode, r) = read_digits_at(lower, pos + marker.len(), 3u64)
+                if r > pos + marker.len() && episode > 0i64 && is_word_boundary(lower, r) {
+                    return .Some((pos, 1i64, episode))
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+/// Drops trailing release-noise tokens (e.g. `1080p WEB-DL H264`) and unbracketed trailing year.
+priv fn catalog_strip_trailing_noise(s: str, existing_year: i64) -> (str, i64) {
+    let words: Vec<str> = []
+    let n = s.len()
+    let start = 0u64
+    for i in 0u64..=n {
+        if i == n || s.byte(i) == ' ' {
+            if i > start {
+                words.push(s[start..i].clone())
+            }
+            start = i + 1u64
+        }
+    }
+    let year = existing_year
+    let end = words.len()
+    while end > 1u64 {
+        let w = words[end - 1u64].clone()
+        if is_noise_token(w) {
+            end -= 1u64
+            continue
+        }
+        if year == 0i64 && w.len() == 4u64 {
+            if parse_ascii_int(w, 0u64, 4u64) is .Some(y) {
+                if is_year_value(y) {
+                    year = y
+                    end -= 1u64
+                    continue
+                }
+            }
+        }
+        break
+    }
+    let out = ""
+    for i in 0u64..end {
+        if i > 0u64 { out.push(" ") }
+        out.push(words[i])
+    }
+    (catalog_strip_trailing_sep(out), year)
+}
+
+priv fn parse_media_title(raw: str) -> ParsedTitle {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ParsedTitle { raw: "", clean_title: "" }
+    }
+    let norm = catalog_normalize_separators(trimmed)
+    let stripped_app = catalog_strip_app_suffix(norm)
+    let (debracketed, year) = catalog_strip_brackets_and_year(stripped_app)
+
+    let season = 0i64
+    let episode = 0i64
+    let has_episode = false
+    let title_part = debracketed.clone()
+
+    if catalog_find_season_episode(debracketed) is .Some((cut, s, e)) {
+        has_episode = true
+        season = s
+        episode = e
+        if cut > 0u64 {
+            title_part = catalog_strip_trailing_sep(debracketed[0u64..cut])
+        }
+    }
+
+    let (clean, final_year) = catalog_strip_trailing_noise(title_part, year)
+    // Trim trailing bare year inside TV prefix like "Fallout 2024 S01E01".
+    let clean_final = if clean.is_empty() { catalog_strip_trailing_sep(debracketed) } else { clean }
+    ParsedTitle {
+        raw: trimmed.clone(),
+        clean_title: clean_final,
+        year: final_year,
+        season,
+        episode,
+        has_episode,
+    }
+}
+
+// ============================================================================
+// Dates, Buckets & Labels
+// ============================================================================
+
+priv fn catalog_local_today(now_ms: i64) -> (std.time.Date, i64, str) needs { std.sys.Clock } {
+    let offset = zone_offset_at(now_ms)
+    let dt = std.time.at_offset(
+        std.time.Timestamp { ns: std.i64.div_floor(now_ms, 1_000i64) * 1_000_000_000i64 },
+        offset,
+    )
+    (dt.date, std.time.days_from_civil(dt.date), std.time.format_date(dt.date))
+}
+
+priv fn catalog_iso_date_prefix(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() < 10u64 { return "" }
+    let prefix = trimmed[0u64..10u64].clone()
+    let _ = std.time.parse_date(prefix) ?? return ""
+    prefix
+}
+
+priv fn catalog_date_bucket(date_str: str, today_days: i64) -> str {
+    let d = std.time.parse_date(date_str) ?? return "coming_soon"
+    let diff = std.time.days_from_civil(d) - today_days
+    if diff <= 0i64 {
+        "available_now"
+    } else if diff <= 7i64 {
+        "this_week"
+    } else {
+        "coming_soon"
+    }
+}
+
+priv fn catalog_calendar_label(date_str: str, today_days: i64, bucket: str, theatrical_only: bool) -> str {
+    if date_str.is_empty() { return "TBA" }
+    let d = std.time.parse_date(date_str) ?? return ""
+    let diff = std.time.days_from_civil(d) - today_days
+    let base = if bucket == "available_now" {
+        if diff == 0i64 { "Tonight" } else { "Available Now" }
+    } else if bucket == "this_week" {
+        if diff == 1i64 { "Tomorrow" } else { std.time.weekday_short(std.time.weekday(d)) }
+    } else {
+        "${std.time.month_short(d.month)} ${d.day.to_u64()}"
+    }
+    let full = if theatrical_only && diff > 0i64 { "$base · Theatrical" } else { base }
+    catalog_clamp_text(full, CATALOG_MAX_LABEL_LEN)
+}
+
+priv fn catalog_format_remaining(remaining_ms: i64) -> str {
+    if remaining_ms <= 0i64 { return "" }
+    let total_min = 1i64 + (remaining_ms - 1i64) / 60_000i64
+    if total_min >= 60i64 {
+        let h = total_min / 60i64
+        let m = total_min % 60i64
+        if m == 0i64 { "${h}h left" } else { "${h}h ${m}m left" }
+    } else {
+        "${total_min}m left"
+    }
+}
+
+priv fn catalog_progress_label(has_episode: bool, season: i64, episode: i64, remaining_ms: i64, has_remaining: bool) -> str {
+    let rem = if has_remaining { catalog_format_remaining(remaining_ms) } else { "" }
+    let raw = if has_episode && season > 0i64 && episode > 0i64 {
+        if rem.is_empty() { "S${season}E${episode}" } else { "S${season}E${episode} · $rem" }
+    } else {
+        rem
+    }
+    catalog_clamp_text(raw, CATALOG_MAX_LABEL_LEN)
+}
+
+priv fn catalog_up_next_label(season: i64, episode: i64) -> str {
+    let raw = if season > 0i64 && episode > 0i64 {
+        "Up Next · S${season}E${episode}"
+    } else {
+        "Up Next"
+    }
+    catalog_clamp_text(raw, CATALOG_MAX_LABEL_LEN)
+}
+
+priv fn catalog_calc_progress(pos_ms: i64, dur_ms: i64, watched_ms: i64) -> (i64, bool, i64, bool) {
+    let eff_pos = if pos_ms > 0i64 { pos_ms } else { watched_ms }
+    if dur_ms <= 0i64 {
+        return (0i64, false, 0i64, false)
+    }
+    let pos = std.num.clamp(eff_pos, 0i64, dur_ms)
+    let pct = if dur_ms > 92_233_720_368_547_758i64 {
+        (pos / 100i64) * 100i64 / (dur_ms / 100i64)
+    } else { pos * 100i64 / dur_ms }
+    let rem = dur_ms - pos
+    (pct, true, rem, true)
+}
+
+// ============================================================================
+// Routes & URI Template Expansion
+// ============================================================================
+
+priv fn catalog_expand_uri(template: str, media_type: str, tmdb_id: i64, season: i64, episode: i64) -> str {
+    let s1 = std.text.replace(template, "{tmdb_id}", "$tmdb_id")
+    let s2 = std.text.replace(s1, "{media_type}", media_type)
+    let s3 = std.text.replace(s2, "{season}", "$season")
+    std.text.replace(s3, "{episode}", "$episode")
+}
+
+priv fn catalog_resolve_route(
+    routes: Vec<CatalogRoute>,
+    package_name: str,
+    media_type: str,
+    tmdb_id: i64,
+    season: i64,
+    episode: i64,
+) -> (str, str) {
+    if package_name.is_empty() { return ("", "") }
+    for i in 0u64..routes.len() {
+        if routes[i].package == package_name {
+            let uri = ""
+            if !routes[i].uri.trim().is_empty() {
+                let expanded = catalog_expand_uri(routes[i].uri.trim(), media_type, tmdb_id, season, episode)
+                if catalog_is_valid_uri(expanded) {
+                    uri = expanded
+                }
+            }
+            let macro_name = ""
+            let cand_macro = routes[i].macro.trim()
+            if is_valid_macro_name(cand_macro) {
+                macro_name = cand_macro.clone()
+            }
+            return (uri, macro_name)
+        }
+    }
+    ("", "")
+}
+
+// ============================================================================
+// HTTP Helpers (TMDB HTTPS & Image Fetch)
+// ============================================================================
+
+priv fn catalog_http_timeout(total_ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: std.num.min(total_ms, CATALOG_HTTP_CONNECT_MS),
+        headers_ms: total_ms,
+        total_ms,
+        idle_ms: total_ms,
+    }
+}
+
+/// Preserve the last good feed on outages, invalid credentials or malformed metadata.
+/// A missing title (404) is local to that title. Image failures are separately optional.
+priv fn tmdb_get_json(mut cache: CatalogCache, url: str, token: str) -> Option<std.json.Value> needs { http.Client } {
+    if cache.metadata_failed { return .None }
+    cache.metadata_failed = true
+    let req = http.ClientRequest.get(url)
+        .with_timeout(catalog_http_timeout(CATALOG_HTTP_TIMEOUT_MS))
+        .with_max_response_bytes(CATALOG_MAX_JSON_BYTES)
+        .with_bearer(token) ?? return .None
+    let accepted = req.with_header("Accept", "application/json") ?? return .None
+    let resp = (try http.Client.execute(accepted)).ok() ?? return .None
+    if resp.status == 404u16 {
+        cache.metadata_failed = false
+        return .None
+    }
+    if !resp.is_ok() { return .None }
+    let body = (try resp.text()).ok() ?? return .None
+    let root = (try std.json.Value.parse(body)).ok() ?? return .None
+    cache.metadata_failed = false
+    .Some(move root)
+}
+
+priv fn tmdb_get_bytes(url: str) -> Option<Vec<u8>> needs { http.Client } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(catalog_http_timeout(CATALOG_HTTP_TIMEOUT_MS))
+        .with_max_response_bytes(CATALOG_MAX_IMAGE_BYTES)
+    let resp = (try http.Client.execute(req)).ok() ?? return .None
+    if !resp.is_ok() { return .None }
+    let body = resp.body
+    if body.is_empty() { return .None }
+    .Some(move body)
+}
+
+// ============================================================================
+// TMDB Parsing & Caching
+// ============================================================================
+
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn json_i64(v: std.json.Value, key: str) -> i64 {
+    (v.get(key) ?? .Null).as_i64() ?? 0i64
+}
+
+priv fn json_bool(v: std.json.Value, key: str) -> bool {
+    (v.get(key) ?? .Null).as_bool() ?? false
+}
+
+priv fn json_f64(v: std.json.Value, key: str) -> f64 {
+    let f = v.get(key) ?? .Null
+    f.as_f64() ?? 0.0
+}
+
+priv fn parse_tmdb_episode(v: std.json.Value) -> Option<TmdbEpisode> {
+    if !v.is_object() { return .None }
+    let s = json_i64(v, "season_number")
+    let e = json_i64(v, "episode_number")
+    if e <= 0i64 { return .None }
+    .Some(TmdbEpisode {
+        season_number: s,
+        episode_number: e,
+        name: json_str(v, "name"),
+        air_date: catalog_iso_date_prefix(json_str(v, "air_date")),
+        runtime_min: json_i64(v, "runtime"),
+        still_path: json_str(v, "still_path"),
+    })
+}
+
+priv fn score_tmdb_candidate(item: std.json.Value, parsed: ParsedTitle, expect_type: str) -> (bool, i64, f64, TmdbMatch) {
+    let raw_mt = json_str(item, "media_type")
+    let media_type = if !raw_mt.is_empty() { raw_mt } else { expect_type.clone() }
+    if media_type != "tv" && media_type != "movie" {
+        return (false, 0i64, 0.0, TmdbMatch { media_type: "", tmdb_id: 0i64, title: "" })
+    }
+    let tmdb_id = json_i64(item, "id")
+    if tmdb_id <= 0i64 {
+        return (false, 0i64, 0.0, TmdbMatch { media_type: "", tmdb_id: 0i64, title: "" })
+    }
+    let title = if media_type == "tv" { json_str(item, "name") } else { json_str(item, "title") }
+    let orig_title = if media_type == "tv" { json_str(item, "original_name") } else { json_str(item, "original_title") }
+    if title.is_empty() { title = orig_title.clone() }
+    let date_raw = if media_type == "tv" { json_str(item, "first_air_date") } else { json_str(item, "release_date") }
+    let release_date = catalog_iso_date_prefix(date_raw)
+
+    let target_key = normalized_title_key(parsed.clean_title)
+    let title_key = normalized_title_key(title)
+    let orig_key = normalized_title_key(orig_title)
+    let score = 0i64
+    if !target_key.is_empty() && (title_key == target_key || orig_key == target_key) {
+        score += 100i64
+    } else if !target_key.is_empty() && (std.text.contains(title_key, target_key) || std.text.contains(orig_key, target_key)) {
+        score += 40i64
+    }
+    if parsed.has_episode && media_type == "tv" {
+        score += 50i64
+    }
+    if parsed.year > 0i64 && release_date.len() >= 4u64 {
+        if parse_ascii_int(release_date, 0u64, 4u64) is .Some(y) {
+            if y == parsed.year { score += 60i64 }
+        }
+    }
+    let pop = json_f64(item, "popularity")
+    (
+        true,
+        score,
+        pop,
+        TmdbMatch {
+            media_type,
+            tmdb_id,
+            title,
+            release_date,
+            backdrop_path: json_str(item, "backdrop_path"),
+            poster_path: json_str(item, "poster_path"),
+        },
+    )
+}
+
+priv fn pick_best_tmdb_match(root: std.json.Value, parsed: ParsedTitle, expect_type: str) -> Option<TmdbMatch> {
+    let .Ok(.List { items }) = try root.get("results") else { return .None }
+    let best_found = false
+    let best_score = -1i64
+    let best_pop = -1.0
+    let best = TmdbMatch { media_type: "", tmdb_id: 0i64, title: "" }
+    for i in 0u64..items.len() {
+        let (ok, score, pop, m) = score_tmdb_candidate(items[i], parsed, expect_type)
+        if !ok { continue }
+        if !best_found || score > best_score || (score == best_score && pop > best_pop) {
+            best_found = true
+            best_score = score
+            best_pop = pop
+            best = m
+        }
+    }
+    if best_found { .Some(best) } else { .None }
+}
+
+priv fn tmdb_search(mut cache: CatalogCache, token: str, parsed: ParsedTitle) -> Option<TmdbMatch> needs { http.Client } {
+    if parsed.clean_title.is_empty() { return .None }
+    let norm = normalized_title_key(parsed.clean_title)
+    if norm.is_empty() { return .None }
+    let mode = if parsed.has_episode { "tv" } else { "multi" }
+    let key = "$mode|$norm|${parsed.year}"
+    for i in 0u64..cache.searches.len() {
+        if cache.searches[i].key == key {
+            return if cache.searches[i].found { .Some(cache.searches[i].value.clone()) } else { .None }
+        }
+    }
+    let encoded = url_encode_query_component(parsed.clean_title)
+    let matched: Option<TmdbMatch> = .None
+    if parsed.has_episode {
+        let year_q = if parsed.year > 0i64 { "&first_air_date_year=${parsed.year}" } else { "" }
+        let url = "$TMDB_API_BASE/search/tv?query=$encoded&include_adult=false$year_q"
+        if tmdb_get_json(mut cache, url, token) is .Some(body) {
+            matched = pick_best_tmdb_match(body, parsed, "tv")
+        }
+        // Retry without year filter if year-scoped search yielded nothing.
+        if matched is .None && parsed.year > 0i64 {
+            let url2 = "$TMDB_API_BASE/search/tv?query=$encoded&include_adult=false"
+            if tmdb_get_json(mut cache, url2, token) is .Some(body2) {
+                matched = pick_best_tmdb_match(body2, parsed, "tv")
+            }
+        }
+    } else {
+        let url = "$TMDB_API_BASE/search/multi?query=$encoded&include_adult=false"
+        if tmdb_get_json(mut cache, url, token) is .Some(body) {
+            matched = pick_best_tmdb_match(body, parsed, "")
+        }
+    }
+    let stored = match matched {
+        .Some(m) => SearchCacheEntry { key, found: true, value: m.clone() },
+        .None => SearchCacheEntry { key, found: false, value: TmdbMatch { media_type: "", tmdb_id: 0i64, title: "" } },
+    }
+    cache.searches.push(stored)
+    matched
+}
+
+priv fn tmdb_tv_details(mut cache: CatalogCache, token: str, tmdb_id: i64) -> Option<TmdbTvDetails> needs { http.Client } {
+    if tmdb_id <= 0i64 { return .None }
+    for i in 0u64..cache.tvs.len() {
+        if cache.tvs[i].tmdb_id == tmdb_id {
+            return if cache.tvs[i].found { .Some(cache.tvs[i].value.clone()) } else { .None }
+        }
+    }
+    let url = "$TMDB_API_BASE/tv/$tmdb_id"
+    let found: Option<TmdbTvDetails> = .None
+    if tmdb_get_json(mut cache, url, token) is .Some(root) {
+        let name = json_str(root, "name")
+        if !name.is_empty() {
+            let seasons: Vec<TmdbSeasonSummary> = []
+            if (try root.get("seasons")) is .Ok(.List { items }) {
+                for i in 0u64..items.len() {
+                    seasons.push(TmdbSeasonSummary {
+                        season_number: json_i64(items[i], "season_number"),
+                        episode_count: json_i64(items[i], "episode_count"),
+                        air_date: catalog_iso_date_prefix(json_str(items[i], "air_date")),
+                    })
+                }
+            }
+            let last_ep: Option<TmdbEpisode> = match try root.get("last_episode_to_air") {
+                .Ok(v) => parse_tmdb_episode(v),
+                .Err(_) => .None,
+            }
+            let next_ep: Option<TmdbEpisode> = match try root.get("next_episode_to_air") {
+                .Ok(v) => parse_tmdb_episode(v),
+                .Err(_) => .None,
+            }
+            found = .Some(TmdbTvDetails {
+                tmdb_id,
+                name,
+                status: json_str(root, "status"),
+                in_production: json_bool(root, "in_production"),
+                backdrop_path: json_str(root, "backdrop_path"),
+                poster_path: json_str(root, "poster_path"),
+                last_air_date: catalog_iso_date_prefix(json_str(root, "last_air_date")),
+                last_episode: last_ep,
+                next_episode: next_ep,
+                seasons,
+            })
+        }
+    }
+    let entry = match found {
+        .Some(tv) => TvCacheEntry { tmdb_id, found: true, value: tv.clone() },
+        .None => TvCacheEntry { tmdb_id, found: false, value: TmdbTvDetails { tmdb_id, name: "" } },
+    }
+    cache.tvs.push(entry)
+    found
+}
+
+priv fn tmdb_tv_season(mut cache: CatalogCache, token: str, tmdb_id: i64, season_number: i64) -> Vec<TmdbEpisode> needs { http.Client } {
+    if tmdb_id <= 0i64 || season_number < 0i64 { return [] }
+    for i in 0u64..cache.seasons.len() {
+        if cache.seasons[i].tmdb_id == tmdb_id && cache.seasons[i].season_number == season_number {
+            return cache.seasons[i].episodes.clone()
+        }
+    }
+    let url = "$TMDB_API_BASE/tv/$tmdb_id/season/$season_number"
+    let episodes: Vec<TmdbEpisode> = []
+    if tmdb_get_json(mut cache, url, token) is .Some(root) {
+        if (try root.get("episodes")) is .Ok(.List { items }) {
+            for i in 0u64..items.len() {
+                if parse_tmdb_episode(items[i]) is .Some(ep) {
+                    episodes.push(ep)
+                }
+            }
+        }
+    }
+    cache.seasons.push(SeasonCacheEntry {
+        tmdb_id,
+        season_number,
+        found: !episodes.is_empty(),
+        episodes: episodes.clone(),
+    })
+    episodes
+}
+
+priv fn pick_earliest_release_date(results: buf<std.json.Value>, target_type: i64, only_region: str) -> str {
+    let best = ""
+    for i in 0u64..results.len() {
+        let iso = json_str(results[i], "iso_3166_1")
+        if !only_region.is_empty() && iso != only_region { continue }
+        let .Ok(.List { items: rds }) = try results[i].get("release_dates") else { continue }
+        for j in 0u64..rds.len() {
+            if json_i64(rds[j], "type") != target_type { continue }
+            let d = catalog_iso_date_prefix(json_str(rds[j], "release_date"))
+            if d.is_empty() { continue }
+            if best.is_empty() || d < best {
+                best = d
+            }
+        }
+    }
+    best
+}
+
+/// Selects the best home-watchable movie release date:
+/// Digital (4) -> Physical (5) -> TV (6) -> Theatrical (3) -> Limited (2) -> Premiere (1) -> top-level.
+/// Within each type, prefers US dates before falling back to any region.
+priv fn pick_movie_release_date(root: std.json.Value) -> (str, str) {
+    if (try root.get("release_dates")) is .Ok(rd_obj) {
+        if (try rd_obj.get("results")) is .Ok(.List { items }) {
+            if items.len() > 0u64 {
+                let priorities: [(i64, str); 6] = [
+                    (4i64, "digital"),
+                    (5i64, "physical"),
+                    (6i64, "tv"),
+                    (3i64, "theatrical"),
+                    (2i64, "theatrical"),
+                    (1i64, "theatrical"),
+                ]
+                for (rtype, kind) in priorities {
+                    let us = pick_earliest_release_date(items, rtype, "US")
+                    if !us.is_empty() { return (us, kind.clone()) }
+                    let any = pick_earliest_release_date(items, rtype, "")
+                    if !any.is_empty() { return (any, kind.clone()) }
+                }
+            }
+        }
+    }
+    let fallback = catalog_iso_date_prefix(json_str(root, "release_date"))
+    if !fallback.is_empty() { (fallback, "primary") } else { ("", "") }
+}
+
+priv fn tmdb_movie_details(mut cache: CatalogCache, token: str, tmdb_id: i64) -> Option<TmdbMovieDetails> needs { http.Client } {
+    if tmdb_id <= 0i64 { return .None }
+    for i in 0u64..cache.movies.len() {
+        if cache.movies[i].tmdb_id == tmdb_id {
+            return if cache.movies[i].found { .Some(cache.movies[i].value.clone()) } else { .None }
+        }
+    }
+    let url = "$TMDB_API_BASE/movie/$tmdb_id?append_to_response=release_dates"
+    let found: Option<TmdbMovieDetails> = .None
+    if tmdb_get_json(mut cache, url, token) is .Some(root) {
+        let title = json_str(root, "title")
+        if !title.is_empty() {
+            let (release_date, release_kind) = pick_movie_release_date(root)
+            found = .Some(TmdbMovieDetails {
+                tmdb_id,
+                title,
+                runtime_min: std.num.clamp(json_i64(root, "runtime"), 0i64, 100_000i64),
+                release_date,
+                release_kind,
+                backdrop_path: json_str(root, "backdrop_path"),
+                poster_path: json_str(root, "poster_path"),
+            })
+        }
+    }
+    let entry = match found {
+        .Some(m) => MovieCacheEntry { tmdb_id, found: true, value: m.clone() },
+        .None => MovieCacheEntry { tmdb_id, found: false, value: TmdbMovieDetails { tmdb_id, title: "" } },
+    }
+    cache.movies.push(entry)
+    found
+}
+
+priv fn is_after_ep(s: i64, e: i64, ref_s: i64, ref_e: i64) -> bool {
+    s > ref_s || (s == ref_s && e > ref_e)
+}
+
+/// Finds the next aired episode and/or next unreleased episode strictly after `(after_s, after_e)`.
+/// Traverses season boundaries using `seasons[]` (skipping season 0 specials unless already in 0).
+priv fn find_next_tv_episodes(
+    mut cache: CatalogCache,
+    token: str,
+    tv: TmdbTvDetails,
+    after_s: i64,
+    after_e: i64,
+    today_str: str,
+) -> (Option<TmdbEpisode>, Option<TmdbEpisode>) needs { http.Client } {
+    // Collect candidate seasons >= after_s, sorted ascending.
+    let candidate_seasons: Vec<i64> = []
+    for i in 0u64..tv.seasons.len() {
+        let sn = tv.seasons[i].season_number
+        if sn == 0i64 && after_s != 0i64 { continue }
+        if sn < after_s { continue }
+        if tv.seasons[i].episode_count <= 0i64 && sn != after_s { continue }
+        candidate_seasons.push(sn)
+    }
+    std.Vec.sort_unstable(mut candidate_seasons)
+    std.Vec.dedup(mut candidate_seasons)
+
+    let next_aired: Option<TmdbEpisode> = .None
+    let next_unreleased: Option<TmdbEpisode> = .None
+
+    for i in 0u64..candidate_seasons.len() {
+        let sn = candidate_seasons[i]
+        let eps = tmdb_tv_season(mut cache, token, tv.tmdb_id, sn)
+        for j in 0u64..eps.len() {
+            let ep = eps[j].clone()
+            if !is_after_ep(ep.season_number, ep.episode_number, after_s, after_e) { continue }
+            if !ep.air_date.is_empty() && ep.air_date <= today_str {
+                if next_aired is .None {
+                    next_aired = .Some(ep)
+                    return (next_aired, next_unreleased)
+                }
+            } else if !ep.air_date.is_empty() && ep.air_date > today_str {
+                if next_unreleased is .None {
+                    next_unreleased = .Some(ep)
+                }
+                return (next_aired, next_unreleased)
+            }
+        }
+        // Only inspect the current season and the immediately following season to bound API calls.
+        if i >= 1u64 { break }
+    }
+
+    // Fallback to TMDB top-level `last_episode_to_air` / `next_episode_to_air` when season details are absent.
+    if next_aired is .None {
+        if tv.last_episode is .Some(last_ep) {
+            if is_after_ep(last_ep.season_number, last_ep.episode_number, after_s, after_e)
+                && !last_ep.air_date.is_empty()
+                && last_ep.air_date <= today_str
+            {
+                next_aired = .Some(last_ep.clone())
+            }
+        }
+    }
+    if next_unreleased is .None {
+        if tv.next_episode is .Some(next_ep) {
+            if is_after_ep(next_ep.season_number, next_ep.episode_number, after_s, after_e)
+                && !next_ep.air_date.is_empty()
+                && next_ep.air_date > today_str
+            {
+                next_unreleased = .Some(next_ep.clone())
+            }
+        }
+    }
+    (next_aired, next_unreleased)
+}
+
+priv fn tv_is_ongoing(tv: TmdbTvDetails) -> bool {
+    let st = std.text.ascii_lower_str(tv.status)
+    tv.in_production || st == "returning series" || st == "in production" || st == "planned"
+}
+
+// ============================================================================
+// Artwork Fetch, 16:9 Crop, Resize & JPEG Encoding
+// ============================================================================
+
+priv fn catalog_is_jpeg_bytes(b: [u8]) -> bool {
+    b.len() > 4u64 && b[0u64] == 0xFFu8 && b[1u64] == 0xD8u8 && b[2u64] == 0xFFu8
+}
+
+priv fn catalog_crop_16_9(src: image.Image) -> image.Image {
+    let sw = src.w.to_u64()
+    let sh = src.h.to_u64()
+    let expected_len = sw * sh * 4u64
+    if sw == 0u64 || sh == 0u64 || src.pixels.len() != expected_len {
+        return src.clone()
+    }
+    let lhs = sw * 9u64
+    let rhs = sh * 16u64
+    // Already close to 16:9 (within ~2%).
+    let diff = if lhs > rhs { lhs - rhs } else { rhs - lhs }
+    if diff * 50u64 <= rhs {
+        return src.clone()
+    }
+    let crop_w = sw
+    let crop_h = sh
+    let x0 = 0u64
+    let y0 = 0u64
+    if lhs > rhs {
+        // Wider than 16:9: center crop horizontally.
+        crop_w = (sh * 16u64) / 9u64
+        if crop_w == 0u64 { crop_w = 1u64 }
+        x0 = (sw - crop_w) / 2u64
+    } else {
+        // Taller than 16:9 (e.g. poster): crop upper-center vertically to preserve faces/titles.
+        crop_h = (sw * 9u64) / 16u64
+        if crop_h == 0u64 { crop_h = 1u64 }
+        y0 = (sh - crop_h) / 3u64
+    }
+    let out: Vec<u8> = []
+    let row_bytes = crop_w * 4u64
+    for y in 0u64..crop_h {
+        let src_off = ((y0 + y) * sw + x0) * 4u64
+        for k in 0u64..row_bytes {
+            out.push(src.pixels[src_off + k])
+        }
+    }
+    image.Image { w: crop_w.to_u32(), h: crop_h.to_u32(), pixels: move out }
+}
+
+priv fn catalog_encode_thumbnail_jpeg(raw_bytes: [u8]) -> Option<Vec<u8>> {
+    let decoded = (try image.decode(raw_bytes, image.Caps { max_pixels: CATALOG_MAX_IMAGE_PIXELS })).ok() ?? return .None
+    let cropped = catalog_crop_16_9(decoded)
+    let resized = (try image.resize(cropped, CATALOG_THUMB_W, CATALOG_THUMB_H)).ok() ?? return .None
+    let qualities: [u32; 3] = [80u32, 60u32, 40u32]
+    for q in qualities {
+        if (try image.jpeg_encode_420(resized, q)) is .Ok(jpg) {
+            if jpg.len() <= CATALOG_MAX_ART_BYTES && catalog_is_jpeg_bytes(jpg.view_of()) {
+                return .Some(move jpg)
+            }
+        }
+    }
+    .None
+}
+
+priv fn catalog_fetch_art_b64(mut cache: CatalogCache, art_id: str, path: str, is_poster: bool) -> Option<str> needs { http.Client } {
+    if !catalog_is_valid_id(art_id) || !catalog_is_safe_image_path(path) { return .None }
+    for i in 0u64..cache.artwork.len() {
+        if cache.artwork[i].path == path {
+            return if cache.artwork[i].ok { .Some(cache.artwork[i].b64.clone()) } else { .None }
+        }
+    }
+    let base = if is_poster { TMDB_IMAGE_POSTER_BASE } else { TMDB_IMAGE_WIDE_BASE }
+    let url = "$base$path"
+    let b64_opt: Option<str> = .None
+    if tmdb_get_bytes(url) is .Some(raw_bytes) {
+        if catalog_encode_thumbnail_jpeg(raw_bytes.view_of()) is .Some(jpg) {
+            b64_opt = .Some(std.enc.base64_str(jpg.view_of(), .Standard))
+        }
+    }
+    match b64_opt {
+        .Some(b64) => {
+            cache.artwork.push(ArtCacheEntry { art_id: art_id.clone(), path: path.clone(), ok: true, b64: b64.clone() })
+            .Some(b64)
+        }
+        .None => {
+            cache.artwork.push(ArtCacheEntry { art_id: art_id.clone(), path: path.clone(), ok: false, b64: "" })
+            .None
+        }
+    }
+}
+
+// ============================================================================
+// Canonical Merge & Feed Assembly
+// ============================================================================
+
+priv fn find_merged_index(titles: Vec<MergedTitle>, media_type: str, tmdb_id: i64) -> Option<u64> {
+    for i in 0u64..titles.len() {
+        if titles[i].media_type == media_type && titles[i].tmdb_id == tmdb_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_catalog_item(items: Vec<CatalogItem>, media_type: str, tmdb_id: i64) -> Option<CatalogItem> {
+    for i in 0u64..items.len() {
+        if items[i].media_type == media_type && items[i].tmdb_id == tmdb_id {
+            return .Some(items[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_play_event_ms(play: HistoryEntry) -> i64 needs { std.sys.Clock } {
+    let e = parse_when(play.ended_at, false) ?? 0i64
+    let s = parse_when(play.started_at, false) ?? 0i64
+    std.num.max(e, s)
+}
+
+priv fn is_newer_play(event_ms: i64, order_idx: u64, prev_ms: i64, prev_idx: u64) -> bool {
+    if event_ms > prev_ms { return true }
+    if event_ms < prev_ms { return false }
+    order_idx < prev_idx
+}
+
+priv fn find_merged_ep_index(eps: Vec<MergedEpisode>, season: i64, episode: i64) -> Option<u64> {
+    for i in 0u64..eps.len() {
+        if eps[i].season == season && eps[i].episode == episode {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pick_art_path(still: str, backdrop: str, poster: str) -> (str, bool) {
+    if catalog_is_safe_image_path(still) { return (still.clone(), false) }
+    if catalog_is_safe_image_path(backdrop) { return (backdrop.clone(), false) }
+    if catalog_is_safe_image_path(poster) { return (poster.clone(), true) }
+    ("", false)
+}
+
+priv fn merge_history_and_items(
+    mut cache: CatalogCache,
+    token: str,
+    plays: Vec<HistoryEntry>,
+    items: Vec<CatalogItem>,
+) -> Vec<MergedTitle> needs { http.Client, std.sys.Clock } {
+    let merged: Vec<MergedTitle> = []
+
+    for idx in 0u64..plays.len() {
+        let play = plays[idx].clone()
+        let parsed = parse_media_title(play.title)
+        if parsed.clean_title.is_empty() { continue }
+        let matched = tmdb_search(mut cache, token, parsed) ?? continue
+        let event_ms = parse_play_event_ms(play)
+        let pkg = if catalog_is_valid_package(play.package) { play.package.trim().clone() } else { "" }
+
+        let ti = match find_merged_index(merged, matched.media_type, matched.tmdb_id) {
+            .Some(k) => k,
+            .None => {
+                merged.push(MergedTitle { media_type: matched.media_type.clone(), tmdb_id: matched.tmdb_id })
+                merged.len() - 1u64
+            }
+        }
+
+        let m = merged[ti].clone()
+        let is_first_play = !m.has_play
+        let is_newer = is_first_play || is_newer_play(event_ms, idx, m.last_event_ms, m.last_order_idx)
+        if is_newer {
+            m.last_event_ms = event_ms
+            m.last_order_idx = idx
+            if !pkg.is_empty() { m.package_name = pkg.clone() }
+        }
+        m.has_play = true
+
+        if matched.media_type == "movie" {
+            let dur_ms = play.duration_ms
+            if dur_ms <= 0i64 {
+                if tmdb_movie_details(mut cache, token, matched.tmdb_id) is .Some(md) {
+                    if md.runtime_min > 0i64 { dur_ms = md.runtime_min * 60_000i64 }
+                }
+            }
+            let (pct, has_pct, _rem, _has_rem) = catalog_calc_progress(play.position_ms, dur_ms, play.watched_ms)
+            let is_watched = has_pct && pct >= CATALOG_WATCHED_PERCENT
+            if is_watched { m.movie_watched = true }
+            if is_newer {
+                m.movie_pos_ms = play.position_ms
+                m.movie_dur_ms = dur_ms
+                m.movie_watched_ms = play.watched_ms
+                m.movie_progress = pct
+                m.movie_has_progress = has_pct
+            }
+        } else {
+            // TV play
+            if parsed.has_episode && parsed.episode > 0i64 {
+                let (pct, has_pct, _rem, _has_rem) = catalog_calc_progress(play.position_ms, play.duration_ms, play.watched_ms)
+                let ep_watched = has_pct && pct >= CATALOG_WATCHED_PERCENT
+                match find_merged_ep_index(m.episodes, parsed.season, parsed.episode) {
+                    .Some(ei) => {
+                        let ep = m.episodes[ei].clone()
+                        if ep_watched { ep.watched = true }
+                        if is_newer_play(event_ms, idx, ep.event_ms, ep.order_idx) {
+                            ep.event_ms = event_ms
+                            ep.order_idx = idx
+                            if !pkg.is_empty() { ep.package_name = pkg.clone() }
+                            ep.position_ms = play.position_ms
+                            ep.duration_ms = play.duration_ms
+                            ep.watched_ms = play.watched_ms
+                            ep.progress = pct
+                            ep.has_progress = has_pct
+                        }
+                        m.episodes[ei] = ep
+                    }
+                    .None => {
+                        m.episodes.push(MergedEpisode {
+                            season: parsed.season,
+                            episode: parsed.episode,
+                            package_name: pkg.clone(),
+                            position_ms: play.position_ms,
+                            duration_ms: play.duration_ms,
+                            watched_ms: play.watched_ms,
+                            event_ms,
+                            order_idx: idx,
+                            watched: ep_watched,
+                            progress: pct,
+                            has_progress: has_pct,
+                        })
+                    }
+                }
+            } else {
+                let (pct, has_pct, _rem, _has_rem) = catalog_calc_progress(play.position_ms, play.duration_ms, play.watched_ms)
+                if has_pct && pct >= CATALOG_WATCHED_PERCENT { m.unnumbered_watched = true }
+                if !m.unnumbered_present || is_newer {
+                    m.unnumbered_present = true
+                    m.unnumbered_pos_ms = play.position_ms
+                    m.unnumbered_dur_ms = play.duration_ms
+                    m.unnumbered_watched_ms = play.watched_ms
+                    m.unnumbered_progress = pct
+                    m.unnumbered_has_progress = has_pct
+                }
+            }
+        }
+        merged[ti] = m
+    }
+
+    // Ensure every explicit CatalogItem has a MergedTitle record.
+    for i in 0u64..items.len() {
+        let item = items[i].clone()
+        if item.tmdb_id <= 0i64 || (item.media_type != "tv" && item.media_type != "movie") { continue }
+        if find_merged_index(merged, item.media_type, item.tmdb_id) is .None {
+            let pkg = if catalog_is_valid_package(item.package) { item.package.trim().clone() } else { "" }
+            merged.push(MergedTitle {
+                media_type: item.media_type.clone(),
+                tmdb_id: item.tmdb_id,
+                package_name: pkg,
+            })
+        }
+    }
+
+    merged
+}
+
+priv fn card_bucket_rank(bucket: str) -> i64 {
+    if bucket == "available_now" { 0i64 }
+    else if bucket == "this_week" { 1i64 }
+    else { 2i64 }
+}
+
+priv fn cmp_continue_card(a: CatalogCard, b: CatalogCard) -> std.Ordering {
+    if a.sort_ms > b.sort_ms { return .Less }
+    if a.sort_ms < b.sort_ms { return .Greater }
+    std.text.cmp(a.id, b.id)
+}
+
+priv fn cmp_calendar_card(a: CatalogCard, b: CatalogCard) -> std.Ordering {
+    let ra = card_bucket_rank(a.bucket)
+    let rb = card_bucket_rank(b.bucket)
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    if !a.date.is_empty() && b.date.is_empty() { return .Less }
+    if a.date.is_empty() && !b.date.is_empty() { return .Greater }
+    if a.date != b.date { return std.text.cmp(a.date, b.date) }
+    std.text.cmp(a.id, b.id)
+}
+
+priv fn push_unique_card(mut list: Vec<CatalogCard>, card: CatalogCard) {
+    if !catalog_is_valid_id(card.id) { return }
+    for i in 0u64..list.len() {
+        if list[i].id == card.id { return }
+    }
+    list.push(card.clone())
+}
+
+priv fn make_tv_up_next_card(
+    tv: TmdbTvDetails,
+    ep: TmdbEpisode,
+    package_name: str,
+    routes: Vec<CatalogRoute>,
+    sort_ms: i64,
+) -> CatalogCard {
+    let card_id = "tv_${tv.tmdb_id}_${ep.season_number}_${ep.episode_number}"
+    let (uri, macro_name) = catalog_resolve_route(routes, package_name, "tv", tv.tmdb_id, ep.season_number, ep.episode_number)
+    let (art_path, art_is_poster) = pick_art_path(ep.still_path, tv.backdrop_path, tv.poster_path)
+    let art_id = if art_path.is_empty() {
+        ""
+    } else if !ep.still_path.is_empty() && art_path == ep.still_path {
+        "ep_${tv.tmdb_id}_${ep.season_number}_${ep.episode_number}"
+    } else {
+        "tv_${tv.tmdb_id}"
+    }
+    let has_rem = ep.runtime_min > 0i64
+    let rem_ms = if has_rem { ep.runtime_min * 60_000i64 } else { 0i64 }
+    CatalogCard {
+        id: card_id,
+        title: catalog_clamp_text(tv.name, CATALOG_MAX_TITLE_LEN),
+        media_type: "tv",
+        tmdb_id: tv.tmdb_id,
+        season: ep.season_number,
+        episode: ep.episode_number,
+        has_episode: true,
+        package_name: package_name.clone(),
+        uri,
+        macro_name,
+        art_id,
+        art_path,
+        art_is_poster,
+        progress: 0i64,
+        has_progress: false,
+        remaining_ms: rem_ms,
+        has_remaining: has_rem,
+        label: catalog_up_next_label(ep.season_number, ep.episode_number),
+        available: true,
+        is_continue: true,
+        sort_ms,
+    }
+}
+
+priv fn make_tv_calendar_card(
+    tv: TmdbTvDetails,
+    ep: TmdbEpisode,
+    package_name: str,
+    routes: Vec<CatalogRoute>,
+    today_days: i64,
+) -> CatalogCard {
+    let card_id = "tv_${tv.tmdb_id}_${ep.season_number}_${ep.episode_number}"
+    let (uri, macro_name) = catalog_resolve_route(routes, package_name, "tv", tv.tmdb_id, ep.season_number, ep.episode_number)
+    let (art_path, art_is_poster) = pick_art_path(ep.still_path, tv.backdrop_path, tv.poster_path)
+    let art_id = if art_path.is_empty() {
+        ""
+    } else if !ep.still_path.is_empty() && art_path == ep.still_path {
+        "ep_${tv.tmdb_id}_${ep.season_number}_${ep.episode_number}"
+    } else {
+        "tv_${tv.tmdb_id}"
+    }
+    let bucket = if ep.air_date.is_empty() { "coming_soon" } else { catalog_date_bucket(ep.air_date, today_days) }
+    let available = bucket == "available_now"
+    let label = catalog_calendar_label(ep.air_date, today_days, bucket, false)
+    let title = if ep.season_number > 0i64 && ep.episode_number > 0i64 {
+        "${tv.name} S${ep.season_number}E${ep.episode_number}"
+    } else {
+        tv.name.clone()
+    }
+    CatalogCard {
+        id: card_id,
+        title: catalog_clamp_text(title, CATALOG_MAX_TITLE_LEN),
+        media_type: "tv",
+        tmdb_id: tv.tmdb_id,
+        season: ep.season_number,
+        episode: ep.episode_number,
+        has_episode: ep.episode_number > 0i64,
+        package_name: package_name.clone(),
+        uri,
+        macro_name,
+        art_id,
+        art_path,
+        art_is_poster,
+        label,
+        date: ep.air_date.clone(),
+        bucket,
+        available,
+        is_continue: false,
+    }
+}
+
+priv fn make_movie_calendar_card(
+    movie: TmdbMovieDetails,
+    package_name: str,
+    routes: Vec<CatalogRoute>,
+    today_days: i64,
+) -> CatalogCard {
+    let card_id = "movie_${movie.tmdb_id}"
+    let (uri, macro_name) = catalog_resolve_route(routes, package_name, "movie", movie.tmdb_id, 0i64, 0i64)
+    let (art_path, art_is_poster) = pick_art_path("", movie.backdrop_path, movie.poster_path)
+    let art_id = if art_path.is_empty() { "" } else { "movie_${movie.tmdb_id}" }
+    let home_release = movie.release_kind == "digital" || movie.release_kind == "physical" || movie.release_kind == "tv"
+    let date_bucket = catalog_date_bucket(movie.release_date, today_days)
+    let waiting_for_home = !home_release && date_bucket == "available_now"
+    let date = if waiting_for_home { "" } else { movie.release_date.clone() }
+    let bucket = if waiting_for_home { "coming_soon" } else { date_bucket }
+    let available = bucket == "available_now"
+    let label = if waiting_for_home { "Home release TBA" } else {
+        catalog_calendar_label(date, today_days, bucket, !home_release)
+    }
+    CatalogCard {
+        id: card_id,
+        title: catalog_clamp_text(movie.title, CATALOG_MAX_TITLE_LEN),
+        media_type: "movie",
+        tmdb_id: movie.tmdb_id,
+        package_name: package_name.clone(),
+        uri,
+        macro_name,
+        art_id,
+        art_path,
+        art_is_poster,
+        label,
+        date,
+        bucket,
+        available,
+        is_continue: false,
+    }
+}
+
+priv fn build_catalog_cards(
+    plays: Vec<HistoryEntry>,
+    items: Vec<CatalogItem>,
+    routes: Vec<CatalogRoute>,
+    token: str,
+    now_ms: i64,
+    mut cache: CatalogCache,
+) -> (Vec<CatalogCard>, Vec<CatalogCard>) needs { http.Client, std.sys.Clock } {
+    let (_today_date, today_days, today_str) = catalog_local_today(now_ms)
+    let merged = merge_history_and_items(mut cache, token, plays, items)
+
+    let cw: Vec<CatalogCard> = []
+    let up: Vec<CatalogCard> = []
+
+    for i in 0u64..merged.len() {
+        let m = merged[i].clone()
+        let item_opt = find_catalog_item(items, m.media_type, m.tmdb_id)
+        let is_hidden = false
+        let is_watchlisted = false
+        let manual_watched = false
+        let manual_s = 0i64
+        let manual_e = 0i64
+        let item_pkg = ""
+        if item_opt is .Some(it) {
+            is_hidden = it.hidden
+            is_watchlisted = it.watchlisted
+            manual_watched = it.watched
+            manual_s = it.season
+            manual_e = it.episode
+            if catalog_is_valid_package(it.package) { item_pkg = it.package.trim().clone() }
+        }
+        if !m.has_play && !is_watchlisted && !manual_watched { continue }
+        let pkg = if !m.package_name.is_empty() { m.package_name.clone() } else { item_pkg.clone() }
+
+        if m.media_type == "movie" {
+            if m.movie_watched || manual_watched { continue }
+            let .Some(movie) = tmdb_movie_details(mut cache, token, m.tmdb_id) else { continue }
+            if m.has_play && !is_hidden {
+                let dur_ms = if m.movie_dur_ms > 0i64 { m.movie_dur_ms } else { movie.runtime_min * 60_000i64 }
+                let (pct, has_pct, rem_ms, has_rem) = catalog_calc_progress(m.movie_pos_ms, dur_ms, m.movie_watched_ms)
+                if has_pct && pct >= CATALOG_WATCHED_PERCENT { continue }
+                if !has_pct || pct >= CATALOG_PROGRESS_MIN {
+                    let (uri, macro_name) = catalog_resolve_route(routes, pkg, "movie", movie.tmdb_id, 0i64, 0i64)
+                    let (art_path, art_is_poster) = pick_art_path("", movie.backdrop_path, movie.poster_path)
+                    let art_id = if art_path.is_empty() { "" } else { "movie_${movie.tmdb_id}" }
+                    push_unique_card(mut cw, CatalogCard {
+                        id: "movie_${movie.tmdb_id}",
+                        title: catalog_clamp_text(movie.title, CATALOG_MAX_TITLE_LEN),
+                        media_type: "movie",
+                        tmdb_id: movie.tmdb_id,
+                        package_name: pkg.clone(),
+                        uri,
+                        macro_name,
+                        art_id,
+                        art_path,
+                        art_is_poster,
+                        progress: pct,
+                        has_progress: has_pct,
+                        remaining_ms: rem_ms,
+                        has_remaining: has_rem,
+                        label: catalog_progress_label(false, 0i64, 0i64, rem_ms, has_rem),
+                        available: true,
+                        is_continue: true,
+                        sort_ms: m.last_event_ms,
+                    })
+                    continue
+                }
+            }
+            if is_watchlisted {
+                push_unique_card(mut up, make_movie_calendar_card(movie, pkg, routes, today_days))
+            }
+        } else {
+            // TV show
+            let .Some(tv) = tmdb_tv_details(mut cache, token, m.tmdb_id) else { continue }
+            let ongoing = tv_is_ongoing(tv)
+
+            // Determine highest manually-or-auto watched episode point.
+            let has_watched_point = false
+            let watched_s = 0i64
+            let watched_e = 0i64
+            if manual_watched && manual_s > 0i64 && manual_e > 0i64 {
+                has_watched_point = true
+                watched_s = manual_s
+                watched_e = manual_e
+            }
+            for j in 0u64..m.episodes.len() {
+                let ep = m.episodes[j].clone()
+                if ep.watched {
+                    if !has_watched_point || is_after_ep(ep.season, ep.episode, watched_s, watched_e) {
+                        has_watched_point = true
+                        watched_s = ep.season
+                        watched_e = ep.episode
+                    }
+                }
+            }
+
+            // Find the latest in-progress episode strictly beyond any watched point.
+            let active_found = false
+            let active_ep = MergedEpisode { season: 0i64, episode: 0i64 }
+            for j in 0u64..m.episodes.len() {
+                let ep = m.episodes[j].clone()
+                if ep.watched { continue }
+                if has_watched_point && !is_after_ep(ep.season, ep.episode, watched_s, watched_e) { continue }
+                if manual_watched && manual_s == 0i64 && manual_e == 0i64 { continue }
+                if ep.has_progress && ep.progress < CATALOG_PROGRESS_MIN { continue }
+                if !active_found || is_newer_play(ep.event_ms, ep.order_idx, active_ep.event_ms, active_ep.order_idx) {
+                    active_found = true
+                    active_ep = ep
+                }
+            }
+
+            if active_found {
+                if !is_hidden {
+                    let ep_pkg = if !active_ep.package_name.is_empty() { active_ep.package_name.clone() } else { pkg.clone() }
+                    let (pct, has_pct, rem_ms, has_rem) = catalog_calc_progress(active_ep.position_ms, active_ep.duration_ms, active_ep.watched_ms)
+                    let (uri, macro_name) = catalog_resolve_route(routes, ep_pkg, "tv", tv.tmdb_id, active_ep.season, active_ep.episode)
+                    let (art_path, art_is_poster) = pick_art_path("", tv.backdrop_path, tv.poster_path)
+                    let art_id = if art_path.is_empty() { "" } else { "tv_${tv.tmdb_id}" }
+                    push_unique_card(mut cw, CatalogCard {
+                        id: "tv_${tv.tmdb_id}_${active_ep.season}_${active_ep.episode}",
+                        title: catalog_clamp_text(tv.name, CATALOG_MAX_TITLE_LEN),
+                        media_type: "tv",
+                        tmdb_id: tv.tmdb_id,
+                        season: active_ep.season,
+                        episode: active_ep.episode,
+                        has_episode: true,
+                        package_name: ep_pkg,
+                        uri,
+                        macro_name,
+                        art_id,
+                        art_path,
+                        art_is_poster,
+                        progress: pct,
+                        has_progress: has_pct,
+                        remaining_ms: rem_ms,
+                        has_remaining: has_rem,
+                        label: catalog_progress_label(true, active_ep.season, active_ep.episode, rem_ms, has_rem),
+                        available: true,
+                        is_continue: true,
+                        sort_ms: active_ep.event_ms,
+                    })
+                }
+                if ongoing || is_watchlisted {
+                    if tv.next_episode is .Some(next_ep) {
+                        if !next_ep.air_date.is_empty() && next_ep.air_date > today_str
+                            && is_after_ep(next_ep.season_number, next_ep.episode_number, active_ep.season, active_ep.episode)
+                        {
+                            push_unique_card(mut up, make_tv_calendar_card(tv, next_ep, pkg, routes, today_days))
+                        }
+                    }
+                }
+            } else if has_watched_point {
+                let (next_aired, next_unreleased) = find_next_tv_episodes(mut cache, token, tv, watched_s, watched_e, today_str)
+                if !is_hidden && next_aired is .Some(ep) {
+                    push_unique_card(mut cw, make_tv_up_next_card(tv, ep, pkg, routes, m.last_event_ms))
+                }
+                if ongoing || is_watchlisted {
+                    if next_unreleased is .Some(uep) {
+                        push_unique_card(mut up, make_tv_calendar_card(tv, uep, pkg, routes, today_days))
+                    } else if tv.next_episode is .Some(next_ep) {
+                        if !next_ep.air_date.is_empty() && next_ep.air_date > today_str
+                            && is_after_ep(next_ep.season_number, next_ep.episode_number, watched_s, watched_e)
+                        {
+                            push_unique_card(mut up, make_tv_calendar_card(tv, next_ep, pkg, routes, today_days))
+                        }
+                    }
+                }
+            } else if m.unnumbered_present && !m.unnumbered_watched && !(manual_watched && manual_s == 0i64 && manual_e == 0i64) {
+                let (pct, has_pct, rem_ms, has_rem) = catalog_calc_progress(m.unnumbered_pos_ms, m.unnumbered_dur_ms, m.unnumbered_watched_ms)
+                if !is_hidden && (!has_pct || pct >= CATALOG_PROGRESS_MIN) {
+                    let (uri, macro_name) = catalog_resolve_route(routes, pkg, "tv", tv.tmdb_id, 0i64, 0i64)
+                    let (art_path, art_is_poster) = pick_art_path("", tv.backdrop_path, tv.poster_path)
+                    let art_id = if art_path.is_empty() { "" } else { "tv_${tv.tmdb_id}" }
+                    push_unique_card(mut cw, CatalogCard {
+                        id: "tv_${tv.tmdb_id}",
+                        title: catalog_clamp_text(tv.name, CATALOG_MAX_TITLE_LEN),
+                        media_type: "tv",
+                        tmdb_id: tv.tmdb_id,
+                        package_name: pkg.clone(),
+                        uri,
+                        macro_name,
+                        art_id,
+                        art_path,
+                        art_is_poster,
+                        progress: pct,
+                        has_progress: has_pct,
+                        remaining_ms: rem_ms,
+                        has_remaining: has_rem,
+                        label: catalog_progress_label(false, 0i64, 0i64, rem_ms, has_rem),
+                        available: true,
+                        is_continue: true,
+                        sort_ms: m.last_event_ms,
+                    })
+                }
+                if ongoing || is_watchlisted {
+                    if tv.next_episode is .Some(next_ep) {
+                        if !next_ep.air_date.is_empty() && next_ep.air_date > today_str {
+                            push_unique_card(mut up, make_tv_calendar_card(tv, next_ep, pkg, routes, today_days))
+                        }
+                    }
+                }
+            } else if is_watchlisted && !manual_watched {
+                if tv.next_episode is .Some(next_ep) {
+                    if !next_ep.air_date.is_empty() {
+                        push_unique_card(mut up, make_tv_calendar_card(tv, next_ep, pkg, routes, today_days))
+                    }
+                } else if tv.last_episode is .Some(last_ep) {
+                    if !last_ep.air_date.is_empty() {
+                        push_unique_card(mut up, make_tv_calendar_card(tv, last_ep, pkg, routes, today_days))
+                    }
+                }
+            } else if m.has_play && ongoing {
+                // Implicit ongoing show from watch history (e.g., caught up / unnumbered watched).
+                if tv.next_episode is .Some(next_ep) {
+                    if !next_ep.air_date.is_empty() && next_ep.air_date >= today_str {
+                        push_unique_card(mut up, make_tv_calendar_card(tv, next_ep, pkg, routes, today_days))
+                    }
+                }
+            }
+        }
+    }
+
+    std.Vec.sort_by(mut cw, cmp_continue_card)
+    std.Vec.sort_by(mut up, cmp_calendar_card)
+    while cw.len() > CATALOG_MAX_CARDS_PER_LIST { let _ = (try cw.pop()).ok() }
+    while up.len() > CATALOG_MAX_CARDS_PER_LIST { let _ = (try up.pop()).ok() }
+    (cw, up)
+}
+
+// ============================================================================
+// Compact Feed JSON Encoding & Publication
+// ============================================================================
+
+priv fn encode_catalog_card_json(c: CatalogCard) -> str {
+    let out = "{\"id\":${std.json.encode(c.id)},\"title\":${std.json.encode(c.title)}"
+    if !c.media_type.is_empty() {
+        out.push(",\"media_type\":${std.json.encode(c.media_type)}")
+    }
+    if c.tmdb_id > 0i64 {
+        out.push(",\"tmdb_id\":${c.tmdb_id}")
+    }
+    if c.has_episode {
+        out.push(",\"season\":${c.season},\"episode\":${c.episode}")
+    }
+    if !c.package_name.is_empty() {
+        out.push(",\"packageName\":${std.json.encode(c.package_name)}")
+    }
+    if !c.uri.is_empty() {
+        out.push(",\"uri\":${std.json.encode(c.uri)}")
+    }
+    if !c.macro_name.is_empty() {
+        out.push(",\"macro\":${std.json.encode(c.macro_name)}")
+    }
+    if !c.art_id.is_empty() {
+        out.push(",\"art_id\":${std.json.encode(c.art_id)}")
+    }
+    if c.has_progress {
+        out.push(",\"progress\":${c.progress}")
+    }
+    if c.has_remaining {
+        out.push(",\"remaining_ms\":${c.remaining_ms}")
+    }
+    if !c.label.is_empty() {
+        out.push(",\"label\":${std.json.encode(c.label)}")
+    }
+    if !c.date.is_empty() {
+        out.push(",\"date\":${std.json.encode(c.date)}")
+    }
+    if !c.bucket.is_empty() {
+        out.push(",\"bucket\":${std.json.encode(c.bucket)}")
+    }
+    if !c.is_continue {
+        out.push(",\"available\":${if c.available { "true" } else { "false" }}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn encode_card_list_json(cards: Vec<CatalogCard>) -> str {
+    let out = "["
+    for i in 0u64..cards.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(encode_catalog_card_json(cards[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn encode_compact_feed_json(updated_at_ms: i64, cw: Vec<CatalogCard>, up: Vec<CatalogCard>) -> str {
+    "{\"version\":1,\"updated_at_ms\":$updated_at_ms,\"continue_watching\":${encode_card_list_json(cw)},\"upcoming_calendar\":${encode_card_list_json(up)}}"
+}
+
+priv fn has_art_entry(art: Vec<(str, str)>, art_id: str) -> bool {
+    for i in 0u64..art.len() {
+        if art[i].0 == art_id { return true }
+    }
+    false
+}
+
+priv fn collect_feed_artwork(
+    mut cache: CatalogCache,
+    mut cw: Vec<CatalogCard>,
+    mut up: Vec<CatalogCard>,
+    base_bytes: u64,
+) -> Vec<(str, str)> needs { http.Client } {
+    let art: Vec<(str, str)> = []
+    // Reserve bytes for `,"artwork":{}` wrapper plus modest slack.
+    let used_bytes = base_bytes + 16u64
+
+    for i in 0u64..cw.len() {
+        let c = cw[i].clone()
+        if c.art_id.is_empty() || c.art_path.is_empty() { continue }
+        if has_art_entry(art, c.art_id) { continue }
+        if art.len() >= CATALOG_MAX_ARTWORK_ENTRIES {
+            c.art_id = ""
+            cw[i] = c
+            continue
+        }
+        match catalog_fetch_art_b64(mut cache, c.art_id, c.art_path, c.art_is_poster) {
+            .Some(b64) => {
+                let entry_bytes = c.art_id.len() + b64.len() + 8u64
+                if used_bytes + entry_bytes <= CATALOG_MAX_BODY_BYTES {
+                    used_bytes += entry_bytes
+                    art.push((c.art_id.clone(), b64))
+                } else {
+                    c.art_id = ""
+                    cw[i] = c
+                }
+            }
+            .None => {
+                c.art_id = ""
+                cw[i] = c
+            }
+        }
+    }
+
+    for i in 0u64..up.len() {
+        let c = up[i].clone()
+        if c.art_id.is_empty() || c.art_path.is_empty() { continue }
+        if has_art_entry(art, c.art_id) { continue }
+        if art.len() >= CATALOG_MAX_ARTWORK_ENTRIES {
+            c.art_id = ""
+            up[i] = c
+            continue
+        }
+        match catalog_fetch_art_b64(mut cache, c.art_id, c.art_path, c.art_is_poster) {
+            .Some(b64) => {
+                let entry_bytes = c.art_id.len() + b64.len() + 8u64
+                if used_bytes + entry_bytes <= CATALOG_MAX_BODY_BYTES {
+                    used_bytes += entry_bytes
+                    art.push((c.art_id.clone(), b64))
+                } else {
+                    c.art_id = ""
+                    up[i] = c
+                }
+            }
+            .None => {
+                c.art_id = ""
+                up[i] = c
+            }
+        }
+    }
+
+    art
+}
+
+priv fn encode_artwork_json(art: Vec<(str, str)>) -> str {
+    let out = "{"
+    for i in 0u64..art.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("${std.json.encode(art[i].0)}:${std.json.encode(art[i].1)}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn put_launcher_feed(config: DirectConfig, payload: str) -> str needs { http.Client } {
+    if config.url.is_empty() || config.token.is_empty() {
+        return failure("inspection_unavailable")
+    }
+    if payload.len() > CATALOG_MAX_BODY_BYTES {
+        return failure("payload_too_large")
+    }
+    let url = "${config.url}/launcher/feed"
+    let req = http.ClientRequest.put(url)
+        .with_json_body(payload)
+        .with_timeout(catalog_http_timeout(CATALOG_PUT_TIMEOUT_MS))
+        .with_bearer(config.token) ?? return failure("inspection_unavailable")
+    let accepted = req.with_header("Accept", "application/json") ?? return failure("inspection_unavailable")
+    let response = match try http.Client.execute(accepted) {
+        .Ok(r) => r,
+        .Err(.Request { kind: .Timeout { .. }, .. }) => return failure("timeout"),
+        .Err(_) => return failure("inspection_unavailable"),
+    }
+    if response.status >= 300u16 && response.status < 400u16 {
+        return failure("inspection_unavailable")
+    }
+    if !response.is_ok() {
+        if (try response.text()) is .Ok(text) {
+            if (try std.json.Doc.parse_with(text, gateway_strict_json_options())) is .Ok(doc) {
+                if doc.root().get("error") is .Some(err) {
+                    let msg = err.as_str() ?? ""
+                    if !msg.is_empty() { return failure(msg) }
+                }
+            }
+        }
+        return failure("launcher_feed_rejected")
+    }
+    ""
+}
+
+/// Compiles the cross-app Continue Watching and Release Calendar catalog from `plays` (newest first)
+/// and persisted manual `items`, resolves metadata and 320x180 JPEG thumbnails via TMDB HTTPS APIs,
+/// pushes the feed via authenticated `PUT /launcher/feed`, and returns the compact feed JSON
+/// (without artwork) on success or `failure(...)` on error.
+priv fn publish_catalog(
+    tv: TvDevice,
+    token: str,
+    plays: Vec<HistoryEntry>,
+    items: Vec<CatalogItem>,
+    routes: Vec<CatalogRoute>,
+) -> str needs { http.Client, std.sys.Clock } {
+    let config = direct_normalize_config(tv.direct)
+    if config.url.is_empty() || config.token.is_empty() {
+        return failure("inspection_unavailable")
+    }
+    if !is_valid_bearer_token(token) {
+        return failure("tmdb_unconfigured")
+    }
+    let now_ms = wall_ms()
+    let cache = CatalogCache {}
+    let (cw, up) = build_catalog_cards(plays, items, routes, token, now_ms, mut cache)
+    if cache.metadata_failed { return failure("tmdb_unavailable") }
+    let preliminary = encode_compact_feed_json(now_ms, cw, up)
+    let art = collect_feed_artwork(mut cache, mut cw, mut up, preliminary.len())
+    let compact = encode_compact_feed_json(now_ms, cw, up)
+    let payload = if art.is_empty() {
+        compact.clone()
+    } else {
+        "${compact[0u64..compact.len() - 1u64]},\"artwork\":${encode_artwork_json(art)}}"
+    }
+    let err = put_launcher_feed(config, payload)
+    if !err.is_empty() { return err }
+    compact
+}

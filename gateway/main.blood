@@ -179,13 +179,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             defer std.sync.Shared.release_mutex(move book)
             let nav_graph = std.sync.Shared.new_mutex(load_navgraph_store(resolve_navgraph_path()))
             defer std.sync.Shared.release_mutex(move nav_graph)
-            scope {
-                let bg = fork { run_devices(devices, store) }
-                let status = serve(gateway, signals, devices, fleet_device_names(fleet), store, book, nav_graph)
-                stop_devices(devices)
-                bg.join_ok()
-                status
-            }
+            serve(gateway, signals, devices, fleet_device_names(fleet), store, book, nav_graph)
         }
     }
 }

@@ -15,6 +15,45 @@ priv struct BridgeEvents {
     any_seq: u64 = 0u64
     focus_seq: u64 = 0u64
     playback_seq: u64 = 0u64
+    // Opt-in Goodnight key presses and physical remote activity from the Bridge. Neither wakes
+    // navigation waiters, and neither carries key contents.
+    goodnight_seq: u64 = 0u64
+    activity_seq: u64 = 0u64
+    activity_at_goodnight: u64 = 0u64
+}
+
+priv const EVENT_TYPE_GOODNIGHT: str = "remote.goodnight"
+priv const EVENT_TYPE_ACTIVITY: str = "user.activity"
+
+/// The Bridge event's own `type`, compared whole. Screen text can contain any words, so never
+/// look for a type inside the message.
+priv fn bridge_event_type(msg: str) -> str {
+    field(msg, "type").as_str() ?? ""
+}
+
+/// Counts a Goodnight or user-activity event. Returns `true` when `msg` was one of them.
+priv fn record_special_event(events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>, msg: str) -> bool {
+    let kind = bridge_event_type(msg)
+    if kind == EVENT_TYPE_GOODNIGHT {
+        std.sync.Shared.with_mutex(events) { mut state =>
+            state.goodnight_seq += 1u64
+            state.activity_at_goodnight = state.activity_seq
+        }
+        return true
+    }
+    if kind == EVENT_TYPE_ACTIVITY {
+        std.sync.Shared.with_mutex(events) { mut state => state.activity_seq += 1u64 }
+        return true
+    }
+    false
+}
+
+priv fn goodnight_count(events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>) -> u64 {
+    std.sync.Shared.with_mutex(events) { state => state.goodnight_seq }
+}
+
+priv fn carto_interrupted(events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>, since: u64) -> bool {
+    std.sync.Shared.with_mutex(events) { state => state.stop || !state.online || state.activity_seq != since }
 }
 
 priv fn seq_for_kind(state: BridgeEvents, kind: u8) -> u64 {
@@ -43,6 +82,8 @@ priv fn event_stream(
     events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>,
     wake: std.sync.Channel<u8>,
     config: DirectConfig,
+    device: str,
+    resumes: std.sync.Channel<LauncherResume>,
 )
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let url = "ws://${config.url[7..config.url.len()]}/events"
@@ -61,6 +102,15 @@ priv fn event_stream(
     while !events_stopped(events) {
         match try conn.next_event(std.sys.Clock.now() + 250_000_000) {
             .Ok(.Some(.Message(.Text(msg)))) => {
+                if msg.contains("launcher.resume") && launcher_macro(msg) is .Some(name) {
+                    let media = field(msg, "media")
+                    let args = if media.is_object() { media.encode() } else { "{}" }
+                    let _ = resumes.try_send(LauncherResume {
+                        device: device.clone(), name, args, deadline: std.sys.Clock.now() + 2_000_000_000u64,
+                    })
+                    continue
+                }
+                if record_special_event(events, msg) { continue }
                 let is_focus = msg.contains("TYPE_VIEW_FOCUSED") || msg.contains("TYPE_WINDOW_STATE_CHANGED")
                 let is_playback = msg.contains("TYPE_PLAYBACK_CHANGED")
                 std.sync.Shared.with_mutex(events) { mut state =>
@@ -78,15 +128,12 @@ priv fn event_stream(
     }
 }
 
-priv fn watch_events(
-    events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>,
-    wake: std.sync.Channel<u8>,
-    config: DirectConfig,
-)
+priv fn watch_events(tv: TvDevice, resumes: std.sync.Channel<LauncherResume>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    if config.url.is_empty() { return }
+    let events = tv.events
+    if tv.direct.url.is_empty() { return }
     while !events_stopped(events) {
-        event_stream(events, wake, config)
+        event_stream(events, tv.event_wake, tv.direct, tv.name, resumes)
         for _ in 0..20 {
             if events_stopped(events) { return }
             std.sys.Clock.sleep(std.time.millis(100))

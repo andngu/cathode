@@ -280,6 +280,7 @@ priv fn run_task_job(job: TaskJob) needs { TaskStore, TvBackend, EvalGate, Subsc
         "tv_state" => handle_tv_state(job.args_raw),
         "tv_eval" => handle_tv_eval(job.args_raw),
         "tv_screenshot" => handle_tv_screenshot(job.args_raw),
+        "tv_watchlist" | "tv_upcoming" => handle_watchlist(job.tool_name, job.args_raw),
         _ => mcp.Tool.Result.error("unknown tool: ${job.tool_name}"),
     }
     let res_text = if !tool_res.content.is_empty() {

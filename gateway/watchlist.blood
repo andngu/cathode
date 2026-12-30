@@ -1,0 +1,213 @@
+namespace cathode
+
+@derive(std.Json, Eq)
+priv struct CatalogItem {
+    media_type: str
+    tmdb_id: i64
+    season: i64 = 0
+    episode: i64 = 0
+    watchlisted: bool = false
+    hidden: bool = false
+    watched: bool = false
+    package: str = ""
+}
+
+@derive(std.Json)
+priv struct CatalogRoute {
+    package: str
+    uri: str = ""
+    macro: str = ""
+}
+
+/// Per-TV edits and the last successfully published release calendar share history.db.
+/// Never hold the history mutex while resolving titles, downloading art or contacting the TV.
+priv const WATCHLIST_SCHEMA: str = "CREATE TABLE IF NOT EXISTS launcher(device TEXT PRIMARY KEY, items TEXT NOT NULL DEFAULT '[]', calendar TEXT NOT NULL DEFAULT '[]', updated_ms INTEGER NOT NULL DEFAULT 0)"
+priv const MAX_CATALOG_ITEMS: u64 = 100u64
+
+priv struct CatalogRevision {
+    device: str
+    value: u64 = 0u64
+}
+
+priv fn bump_catalog(mut store: Store, device: str) {
+    for i in 0u64..store.revisions.len() {
+        if store.revisions[i].device == device {
+            store.revisions[i].value += 1u64
+            return
+        }
+    }
+    store.revisions.push(CatalogRevision { device: device.clone(), value: 1u64 })
+}
+
+priv fn catalog_revision(store: Store, device: str) -> u64 {
+    for r in store.revisions {
+        if r.device == device { return r.value }
+    }
+    0u64
+}
+
+@derive(std.Json)
+priv struct WatchEdit {
+    device: str = ""
+    action: str = ""
+    media_type: str = ""
+    tmdb_id: i64 = 0
+    season: i64 = 0
+    episode: i64 = 0
+    package: str = ""
+}
+
+priv fn parse_watch_edit(raw: str, query: bool) -> Option<WatchEdit> {
+    let doc = std.json.Doc.parse_with(raw, gateway_strict_json_options()) ?? return .None
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if f.key_eq("device") {
+            if (f.value.as_str() ?? "").is_empty() { return .None }
+        } else if query || !(f.key_eq("action") || f.key_eq("media_type") || f.key_eq("tmdb_id") ||
+            f.key_eq("season") || f.key_eq("episode") || f.key_eq("package")) {
+            return .None
+        }
+    }
+    let edit = std.json.decode<WatchEdit>(raw) ?? return .None
+    if query { return .Some(edit) }
+    if (edit.media_type != "tv" && edit.media_type != "movie") || edit.tmdb_id < 1 || edit.tmdb_id > 2147483647 {
+        return .None
+    }
+    if !edit.package.is_empty() && (edit.package.len() > 256 || edit.package.contains(":") || !valid_target(edit.package)) {
+        return .None
+    }
+    if edit.action == "mark_watched" && edit.media_type == "tv" {
+        if edit.season < 1 || edit.season > 10000 || edit.episode < 1 || edit.episode > 100000 { return .None }
+    } else if edit.season != 0 || edit.episode != 0 { return .None }
+    match edit.action {
+        "add" | "remove" | "hide" | "unhide" | "mark_watched" => .Some(edit),
+        _ => .None,
+    }
+}
+
+priv fn edit_watchlist(items: Vec<CatalogItem>, edit: WatchEdit) -> Option<Vec<CatalogItem>> {
+    let next: Vec<CatalogItem> = []
+    let item = CatalogItem { media_type: edit.media_type.clone(), tmdb_id: edit.tmdb_id }
+    for old in items {
+        if old.media_type == edit.media_type && old.tmdb_id == edit.tmdb_id {
+            item = old.clone()
+        } else {
+            next.push(old.clone())
+        }
+    }
+    if !edit.package.is_empty() { item.package = edit.package.clone() }
+    match edit.action {
+        "add" => item.watchlisted = true,
+        "remove" => item.watchlisted = false,
+        "hide" => item.hidden = true,
+        "unhide" => item.hidden = false,
+        "mark_watched" => {
+            item.watched = true
+            if edit.season > item.season || (edit.season == item.season && edit.episode > item.episode) {
+                item.season = edit.season
+                item.episode = edit.episode
+            }
+        },
+        _ => return .None,
+    }
+    if item.hidden || item.watched || item.watchlisted { next.push(move item) }
+    if next.len() > MAX_CATALOG_ITEMS { return .None }
+    .Some(next)
+}
+
+priv fn read_watchlist(mut db: bsqlite.Database, device: str) -> Vec<CatalogItem>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(WATCHLIST_SCHEMA)?
+    let rows = db.query_params("SELECT items FROM launcher WHERE device=?", [.text(device)])?
+    if rows.is_empty() { return [] }
+    std.json.decode<Vec<CatalogItem>>(cell_text(rows, 0, 0)) ?? fail bsqlite.Error.NotFound
+}
+
+priv fn watchlist_request(mut store: Store, device: str, edit: WatchEdit)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_store(store)?
+    defer bsqlite.Database.close(move db)
+    let items = read_watchlist(mut db, device)?
+    if edit.action.is_empty() {
+        let rows = db.query_params("SELECT calendar,updated_ms FROM launcher WHERE device=?", [.text(device)])?
+        let calendar = if rows.is_empty() { "[]" } else { cell_text(rows, 0, 0) }
+        let updated = if rows.is_empty() { 0i64 } else { cell_int(rows, 0, 1) }
+        return "{\"upcoming_calendar\":$calendar,\"updated_ms\":$updated,\"items\":${std.json.encode(items)}}"
+    }
+    let next = edit_watchlist(items, edit) ?? return failure("watchlist_full")
+    let _ = db.exec_params(
+        "INSERT INTO launcher(device,items) VALUES(?,?) ON CONFLICT(device) DO UPDATE SET items=excluded.items",
+        [.text(device), .text(std.json.encode(next))],
+    )?
+    bump_catalog(mut store, device)
+    "{\"ok\":true,\"items\":${std.json.encode(next)}}"
+}
+
+priv fn handle_watchlist(name: str, raw: str) -> mcp.Tool.Result needs { TvBackend } {
+    let edit = parse_watch_edit(raw, name == "tv_upcoming") ?? return mcp.Tool.Result.error("invalid $name arguments")
+    reply_structured_tool_json(TvBackend.watchlist(edit), name)
+}
+
+priv struct LauncherCatalogConfig {
+    token: str
+    routes: Vec<CatalogRoute>
+}
+
+priv fn launcher_catalog_config(allowed: Vec<str>) -> LauncherCatalogConfig needs { std.sys.Env, std.sys.Stdio } {
+    let token = std.sys.Env.var("CATHODE_TMDB_TOKEN") ?? ""
+    let raw = std.sys.Env.var("CATHODE_LAUNCHER_ROUTES") ?? "[]"
+    let routes = std.json.decode<Vec<CatalogRoute>>(raw) ?? {
+        std.sys.Stdio.eprintln("cathode: invalid CATHODE_LAUNCHER_ROUTES, ignoring playback templates")
+        []
+    }
+    for i in 0u64..routes.len() {
+        if !allowed.contains(routes[i].macro) { routes[i].macro = "" }
+    }
+    LauncherCatalogConfig { token, routes }
+}
+
+priv struct CatalogSnapshot {
+    plays: Vec<HistoryEntry>
+    items: Vec<CatalogItem>
+}
+
+priv fn catalog_snapshot(store: Store, device: str) -> CatalogSnapshot
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = find_plays(store, device, HistoryQuery { limit: HISTORY_MAX_LIMIT })?
+    let db = open_store(store)?
+    defer bsqlite.Database.close(move db)
+    CatalogSnapshot { plays: history_entries(rows), items: read_watchlist(mut db, device)? }
+}
+
+/// Publication can overlap edits. Never write back a stale copy of the controls.
+priv fn save_calendar(store: Store, device: str, calendar: str, now: i64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_store(store)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO launcher(device,calendar,updated_ms) VALUES(?,?,?) ON CONFLICT(device) DO UPDATE SET calendar=excluded.calendar,updated_ms=excluded.updated_ms",
+        [.text(device), .text(calendar), .Int(now)],
+    )?
+}
+
+test "catalog: a late refresh preserves newer controls and isolates devices" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cathode-watchlist")?
+        defer std.r#test.TempDir.close(move dir)?
+        let store = Store { path: std.path.join(dir.path(), "history.db") }
+        let before = catalog_snapshot(store, "den")?
+        assert before.items.is_empty()
+        let edit = WatchEdit { action: "add", media_type: "movie", tmdb_id: 42 }
+        let _ = watchlist_request(mut store, "den", edit)?
+        save_calendar(store, "den", r#"[{"title":"Release"}]"#, 123)?
+        let result = watchlist_request(mut store, "den", WatchEdit {})?
+        assert field(result, "updated_ms").as_i64() == .Some(123)
+        assert field(result, "upcoming_calendar").encode().contains("Release")
+        assert catalog_snapshot(store, "den")?.items[0].tmdb_id == 42
+        assert catalog_revision(store, "den") == 1u64
+        assert catalog_revision(store, "bedroom") == 0u64
+        assert catalog_snapshot(store, "bedroom")?.items.is_empty()
+    }
+}

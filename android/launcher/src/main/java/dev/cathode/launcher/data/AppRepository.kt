@@ -57,10 +57,13 @@ class AppRepository(
     data class LoadedCatalog(
         val favorites: List<AppTileModel>,
         val otherApps: List<AppTileModel>,
+        val appBadges: Map<String, Bitmap>,
+        val appLabels: Map<String, String>,
         val fingerprint: Long,
     )
 
     private val artworkCache = ConcurrentHashMap<ArtworkKey, CachedArtwork>()
+    private val badgeCache = ConcurrentHashMap<String, Bitmap>()
 
     @Volatile
     private var lastFingerprint: Long = Long.MIN_VALUE
@@ -107,11 +110,25 @@ class AppRepository(
         val otherModels = snapshot.otherApps.map { item ->
             buildTileModel(item, resolveByPkg[item.packageName], versionCache, isHero = false)
         }
+        val appBadges = HashMap<String, Bitmap>(resolveByPkg.size)
+        val appLabels = HashMap<String, String>(resolveByPkg.size)
+        val badgePx = (BADGE_ICON_DP * density).roundToInt().coerceAtLeast(1)
+        for ((pkg, info) in resolveByPkg) {
+            appLabels[pkg] = loadSafeLabel(info)
+            val cachedBadge = badgeCache[pkg] ?: safeLoadIcon(info.activityInfo)?.let { icon ->
+                renderFitBitmap(icon, badgePx, badgePx).also { badgeCache[pkg] = it }
+            }
+            if (cachedBadge != null) {
+                appBadges[pkg] = cachedBadge
+            }
+        }
 
         lastFingerprint = fingerprint
         return LoadedCatalog(
             favorites = favoriteModels,
             otherApps = otherModels,
+            appBadges = appBadges,
+            appLabels = appLabels,
             fingerprint = fingerprint,
         )
     }
@@ -328,12 +345,13 @@ class AppRepository(
     }
 
     companion object {
-        const val HERO_WIDTH_DP = 276f
-        const val HERO_HEIGHT_DP = 156f
-        const val COMPACT_WIDTH_DP = 134f
-        const val COMPACT_HEIGHT_DP = 76f
+        const val HERO_WIDTH_DP = 272f
+        const val HERO_HEIGHT_DP = 153f
+        const val COMPACT_WIDTH_DP = 132f
+        const val COMPACT_HEIGHT_DP = 74f
         private const val HERO_ICON_DP = 64f
         private const val COMPACT_ICON_DP = 36f
+        private const val BADGE_ICON_DP = 22f
         private const val WIDE_ASPECT_THRESHOLD = 1.35f
         private const val SAMPLE_GRID = 16
         const val DEFAULT_ACCENT = 0xFF3B82F6.toInt()

@@ -1,6 +1,7 @@
 package dev.cathode.bridge.accessibility
 
 import android.view.accessibility.AccessibilityEvent
+import dev.cathode.bridge.launcher.LauncherCard
 import dev.cathode.bridge.model.AccessibilityBridgeEvent
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -13,6 +14,9 @@ import kotlinx.coroutines.flow.asSharedFlow
  * - TYPE_WINDOW_CONTENT_CHANGED
  * - TYPE_VIEW_FOCUSED
  * - TYPE_PLAYBACK_CHANGED
+ * - launcher.resume (saved macro fallback for a selected feed card)
+ * - remote.goodnight (opt-in physical Goodnight button trigger, no key content)
+ * - user.activity (physical remote keydown signal, no key content)
  *
  * Applies rate-limiting/coalescing to high-frequency TYPE_WINDOW_CONTENT_CHANGED bursts and
  * same-state TYPE_PLAYBACK_CHANGED ticks while delivering window state and focus changes immediately.
@@ -70,6 +74,7 @@ class EventHub(
         windowId: Int? = null,
         text: String? = null,
         contentDescription: String? = null,
+        media: LauncherCard? = null,
     ): Boolean {
         if (type !in ALLOWED_EVENT_TYPES) return false
 
@@ -104,14 +109,16 @@ class EventHub(
             }
         }
 
+        val isKeySignal = type == TYPE_REMOTE_GOODNIGHT || type == TYPE_USER_ACTIVITY
         val bridgeEvent = AccessibilityBridgeEvent(
             type = type,
             timestampMs = now,
-            packageName = packageName?.take(MAX_EVENT_TEXT_LENGTH),
-            className = className?.take(MAX_EVENT_TEXT_LENGTH),
-            windowId = windowId,
-            text = text?.take(MAX_EVENT_TEXT_LENGTH),
-            contentDescription = contentDescription?.take(MAX_EVENT_TEXT_LENGTH),
+            packageName = if (isKeySignal) null else packageName?.take(MAX_EVENT_TEXT_LENGTH),
+            className = if (isKeySignal) null else className?.take(MAX_EVENT_TEXT_LENGTH),
+            windowId = if (isKeySignal) null else windowId,
+            text = if (isKeySignal) null else text?.take(MAX_EVENT_TEXT_LENGTH),
+            contentDescription = if (isKeySignal) null else contentDescription?.take(MAX_EVENT_TEXT_LENGTH),
+            media = if (isKeySignal) null else media?.copy(uri = null, macro = null),
         )
         return _events.tryEmit(bridgeEvent)
     }
@@ -131,7 +138,14 @@ class EventHub(
         const val TYPE_VIEW_FOCUSED = "TYPE_VIEW_FOCUSED"
         const val TYPE_PLAYBACK_CHANGED = "TYPE_PLAYBACK_CHANGED"
 
+        const val TYPE_LAUNCHER_RESUME = "launcher.resume"
+        const val TYPE_REMOTE_GOODNIGHT = "remote.goodnight"
+        const val TYPE_USER_ACTIVITY = "user.activity"
+
         val ALLOWED_EVENT_TYPES = setOf(
+            TYPE_LAUNCHER_RESUME,
+            TYPE_REMOTE_GOODNIGHT,
+            TYPE_USER_ACTIVITY,
             TYPE_WINDOW_STATE_CHANGED,
             TYPE_WINDOW_CONTENT_CHANGED,
             TYPE_VIEW_FOCUSED,

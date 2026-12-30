@@ -1,6 +1,7 @@
 package dev.cathode.bridge.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -15,6 +16,7 @@ import android.net.NetworkRequest
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -27,6 +29,7 @@ import dev.cathode.bridge.config.BridgeConfig
 import dev.cathode.bridge.config.BridgeConfigStore
 import dev.cathode.bridge.config.NetworkInterfaceDiscoverer
 import dev.cathode.bridge.media.MediaPlaybackController
+import dev.cathode.bridge.launcher.LauncherCard
 import dev.cathode.bridge.model.AccessibilityBridgeEvent
 import dev.cathode.bridge.model.ActionResponseDto
 import dev.cathode.bridge.model.AppInfoDto
@@ -67,6 +70,9 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
 
     private val nodeRegistry = NodeRegistry()
     private val eventHub = EventHub()
+    private val goodnightKeyFilter = GoodnightKeyFilter(
+        publishEvent = { type -> eventHub.publish(type = type) },
+    )
 
     // During launcher animations new events can interrupt Android's default
     // descendant prefetch. Only pay for a synchronous batch around transitions.
@@ -136,6 +142,23 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         }
     }
 
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        if (event == null) return false
+        val device = event.device
+        return goodnightKeyFilter.onKeyEvent(
+            action = event.action,
+            keyCode = event.keyCode,
+            repeatCount = event.repeatCount,
+            deviceId = event.deviceId,
+            devicePresent = device != null,
+            deviceVirtual = device?.isVirtual ?: true,
+            deviceName = device?.name,
+            source = event.source,
+            flags = event.flags,
+            hasSubscribers = eventHub.subscriberCount.value > 0,
+        )
+    }
+
     override fun onInterrupt() {
         nodeRegistry.invalidate()
     }
@@ -190,6 +213,13 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
                 ActionResponseDto(ok = outcome.ok, focused = outcome.focused)
             }
         } ?: ActionResponseDto(ok = false)
+    }
+
+    override fun publishLauncherResume(card: LauncherCard): Boolean {
+        // A SharedFlow with no collectors silently drops events. Let the receiver open the app instead.
+        val macro = card.macro ?: return false
+        if (eventHub.subscriberCount.value == 0) return false
+        return eventHub.publish(type = EventHub.TYPE_LAUNCHER_RESUME, text = macro, media = card)
     }
 
     override suspend fun launchApp(target: String): Boolean {
@@ -314,6 +344,8 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
                 activeBoundPort == targetPort &&
                 digest.contentEquals(activeTokenDigest)
         if (alreadyBoundSame) {
+            goodnightKeyFilter.setGoodnightKeyCode(config.goodnightKeyCode)
+            updateKeyEventFiltering(config.goodnightKeyCode != null)
             updateForegroundNotification(config, running = true)
             BridgeRuntime.setServerState(ServerState.Running(targetHost, targetPort))
             return@withLock
@@ -336,9 +368,13 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
             activeBoundHost = targetHost
             activeBoundPort = targetPort
             activeTokenDigest = digest
+            goodnightKeyFilter.setGoodnightKeyCode(config.goodnightKeyCode)
+            updateKeyEventFiltering(config.goodnightKeyCode != null)
             BridgeRuntime.setServerState(ServerState.Running(targetHost, targetPort))
             Log.i(TAG, "Bridge server started on ${config.endpointDisplayUrl()}")
         } catch (e: Exception) {
+            goodnightKeyFilter.reset()
+            updateKeyEventFiltering(false)
             stopServerOnlyLocked()
             stopForegroundQuietly()
             val message = "Bind failed on ${config.endpointDisplayUrl()}: ${e.message ?: "unknown"}"
@@ -352,6 +388,8 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         waitingHost: String? = null,
         waitingPort: Int? = null,
     ) {
+        goodnightKeyFilter.reset()
+        updateKeyEventFiltering(false)
         stopServerOnlyLocked()
         stopForegroundQuietly()
         if (waitingHost != null && waitingPort != null) {
@@ -374,6 +412,8 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         if (::serviceScope.isInitialized) {
             serviceScope.cancel()
         }
+        goodnightKeyFilter.reset()
+        updateKeyEventFiltering(false)
         stopServerOnlyLocked()
         nodeRegistry.clear()
         eventHub.clearState()
@@ -500,6 +540,27 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
             nm.notify(NOTIFICATION_ID, buildNotification("Listening on ${config.endpointDisplayUrl()}"))
         } catch (_: Exception) {
             // Best-effort notification update.
+        }
+    }
+
+    private fun updateKeyEventFiltering(enabled: Boolean) {
+        val info = try {
+            serviceInfo
+        } catch (_: Exception) {
+            null
+        } ?: return
+        val currentFlags = info.flags
+        val nextFlags = if (enabled) {
+            currentFlags or AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+        } else {
+            currentFlags and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS.inv()
+        }
+        if (nextFlags == currentFlags) return
+        info.flags = nextFlags
+        try {
+            serviceInfo = info
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not update key event filter flag: ${e.message}")
         }
     }
 

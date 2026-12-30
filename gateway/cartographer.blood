@@ -1,0 +1,485 @@
+/// Goodnight cartographer: an opt-in, bounded maintenance pass over one TV's learned navigation
+/// graph and saved macros, run when the owner presses the Goodnight key on a physical remote.
+/// See `docs/cartographer.md`.
+namespace cathode
+
+priv const CARTO_MIN_BUDGET_S: u64 = 30u64
+priv const CARTO_MAX_BUDGET_S: u64 = 1_800u64
+priv const CARTO_MAX_ITEMS: u64 = 16u64
+priv const CARTO_MIN_STEP_MS: u64 = 500u64
+priv const CARTO_MAX_STEP_MS: u64 = 20_000u64
+priv const CARTO_MAX_BLANK_SETTLE_MS: u64 = 10_000u64
+priv const CARTO_POLL_MS: i64 = 250i64
+
+@derive(std.Json)
+priv struct CartographerRoute {
+    /// Screen name, tag or landmark, as for `tv.go_to`.
+    target: str
+    app: str = ""
+    max_hops: u64 = 5u64
+    timeout_ms: u64 = 8_000u64
+}
+
+@derive(std.Json)
+priv struct CartographerMacro {
+    name: str
+    /// JSON object text handed to the macro as `args`.
+    args: str = "{}"
+    timeout_ms: u64 = 10_000u64
+}
+
+@derive(std.Json)
+priv struct CartographerConfig {
+    enabled: bool = false
+    /// TVs this applies to. Empty means every TV.
+    devices: Vec<str> = []
+    budget_s: u64 = 300u64
+    /// Optional saved macro that blanks or dims the screen before the pass. Its failure is not fatal.
+    blank_macro: str = ""
+    blank_webhook: str = ""
+    blank_timeout_ms: u64 = 5_000u64
+    blank_settle_ms: u64 = 1_000u64
+    sleep_after: bool = true
+    /// Undo the pass when it leaves this many percent fewer usable graph edges.
+    max_graph_loss_pct: u64 = 25u64
+    routes: Vec<CartographerRoute> = []
+    macros: Vec<CartographerMacro> = []
+}
+
+@derive(std.Json)
+priv struct CartographerRouteArgs {
+    target: str
+    app: str
+    max_hops: u64
+    timeout_ms: u64
+}
+
+priv struct CartographerReport {
+    outcome: str = "completed"
+    routes_ok: u64 = 0u64
+    routes_failed: u64 = 0u64
+    macros_ok: u64 = 0u64
+    macros_failed: u64 = 0u64
+    macros_healed: u64 = 0u64
+    graph_rolled_back: bool = false
+    slept: bool = false
+}
+
+priv fn carto_clamp(v: u64, lo: u64, hi: u64) -> u64 {
+    std.num.min(std.num.max(v, lo), hi)
+}
+
+/// Checks and bounds a configuration. Every number is clamped and every name is validated, so
+/// a bad file can neither run unbounded nor reach outside the macro folder.
+priv fn cartographer_normalize(cfg: CartographerConfig) -> Result<CartographerConfig, str> {
+    if cfg.routes.len() > CARTO_MAX_ITEMS || cfg.macros.len() > CARTO_MAX_ITEMS {
+        return .Err("too_many_items")
+    }
+    let routes: Vec<CartographerRoute> = []
+    for r in cfg.routes {
+        if r.target.trim().is_empty() || r.target.len() > 128u64 { return .Err("invalid_route") }
+        routes.push(CartographerRoute {
+            target: r.target.clone(),
+            app: r.app.clone(),
+            max_hops: carto_clamp(r.max_hops, 1u64, 8u64),
+            timeout_ms: carto_clamp(r.timeout_ms, CARTO_MIN_STEP_MS, CARTO_MAX_STEP_MS - 1_000u64),
+        })
+    }
+    let macros: Vec<CartographerMacro> = []
+    for m in cfg.macros {
+        if !is_valid_macro_name(m.name) { return .Err("invalid_macro_name") }
+        let parsed = std.json.Value.parse(m.args) ?? return .Err("invalid_macro_args")
+        if !parsed.is_object() { return .Err("invalid_macro_args") }
+        macros.push(CartographerMacro {
+            name: m.name.clone(),
+            args: m.args.clone(),
+            timeout_ms: carto_clamp(m.timeout_ms, CARTO_MIN_STEP_MS, CARTO_MAX_STEP_MS),
+        })
+    }
+    if !cfg.blank_webhook.is_empty() {
+        let url = cfg.blank_webhook
+        if !cfg.blank_macro.is_empty() || !url.starts_with("http://") || !valid_input(url, 2048, false) {
+            return .Err("invalid_blank_webhook")
+        }
+        let slash = std.text.find_byte_in(url, 7u64, url.len(), '/')
+        if slash == url.len() || direct_parse_url(url[0u64..slash].clone()) is .None {
+            return .Err("invalid_blank_webhook")
+        }
+    }
+    if !cfg.blank_macro.is_empty() && !is_valid_macro_name(cfg.blank_macro) { return .Err("invalid_blank_macro") }
+    .Ok(CartographerConfig {
+        enabled: cfg.enabled,
+        devices: cfg.devices.clone(),
+        budget_s: carto_clamp(cfg.budget_s, CARTO_MIN_BUDGET_S, CARTO_MAX_BUDGET_S),
+        blank_macro: cfg.blank_macro.clone(),
+        blank_webhook: cfg.blank_webhook.clone(),
+        blank_timeout_ms: carto_clamp(cfg.blank_timeout_ms, CARTO_MIN_STEP_MS, CARTO_MAX_STEP_MS),
+        blank_settle_ms: std.num.min(cfg.blank_settle_ms, CARTO_MAX_BLANK_SETTLE_MS),
+        sleep_after: cfg.sleep_after,
+        max_graph_loss_pct: std.num.min(cfg.max_graph_loss_pct, 100u64),
+        routes,
+        macros,
+    })
+}
+
+priv fn cartographer_applies_to(cfg: CartographerConfig, device: str) -> bool {
+    if cfg.devices.is_empty() { return true }
+    for d in cfg.devices {
+        if d == device { return true }
+    }
+    false
+}
+
+priv fn resolve_cartographer_path() -> str needs { std.sys.Env } {
+    let explicit = std.sys.Env.var("CATHODE_CARTOGRAPHER_CONFIG") ?? ""
+    if !explicit.is_empty() { return explicit }
+    let base = resolve_config_base_dir()
+    if base.is_empty() { "" } else { "$base/cathode/cartographer.json" }
+}
+
+/// Reads the configuration fresh for each Goodnight, so edits need no restart. A missing file
+/// means the feature is off, which is the default.
+priv fn load_cartographer_config(device: str, path: str) -> Result<Option<CartographerConfig>, str>
+    needs { std.sys.Fs } {
+    if path.is_empty() { return .Ok(.None) }
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return .Ok(.None) }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Err("unreadable"),
+        std.Malformed { .. } => return .Err("unreadable"),
+    }
+    if text.len() > 65_536u64 { return .Err("too_large") }
+    let raw = std.json.decode<CartographerConfig>(text) ?? return .Err("invalid_json")
+    match cartographer_normalize(raw) {
+        .Ok(cfg) => if cfg.enabled && cartographer_applies_to(cfg, device) { .Ok(.Some(cfg)) } else { .Ok(.None) },
+        .Err(why) => .Err(why),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Graph rollback
+// ----------------------------------------------------------------------------
+
+priv fn graph_usable_edges(data: NavGraphData) -> u64 {
+    let n = 0u64
+    for e in data.edges {
+        if edge_is_usable(e, "") { n += 1u64 }
+    }
+    n
+}
+
+/// A pass that prunes many routes at once usually met a TV that was logged out, offline or in
+/// the wrong app, not many truly broken routes. Undo it when it loses more than `max_loss_pct`
+/// percent of the usable edges, and at least two.
+priv fn should_rollback_graph(before: u64, after: u64, max_loss_pct: u64) -> bool {
+    if after >= before { return false }
+    let lost = before - after
+    lost >= 2u64 && lost * 100u64 > before * max_loss_pct
+}
+
+priv fn carto_graph_backup_path(path: str) -> str { "$path.cartographer.bak" }
+
+/// Keeps the pre-pass graph on disk, so a crash mid-pass can be undone by hand.
+priv fn carto_write_graph_backup(path: str, data: NavGraphData) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let bytes = std.bytes.of_str(std.json.encode(data))
+    try {
+        if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.Fs.write_atomic(carto_graph_backup_path(path), bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Rig: what the job needs from the TV
+// ----------------------------------------------------------------------------
+
+priv shareable service CartographerRig {
+    /// Empty when the TV is awake and quiet, else why the pass must not start. Pauses playback.
+    fn prepare() -> str
+    fn blank(url: str, timeout_ms: u64) -> bool
+    /// Runs one script. A person's remote activity stops it with `aborted_by_user`.
+    fn eval(code: str, args_json: str, timeout_ms: u64) -> str
+    /// A person used a physical remote since the pass began.
+    fn user_active() -> bool
+    /// Sends KEYCODE_SLEEP. Never POWER, which toggles.
+    fn sleep_tv() -> bool
+}
+
+priv layer CartographerRigLive(
+    tv: TvDevice,
+    since_activity: u64,
+): CartographerRig needs { atv.Tls, http.Client, std.sys.Clock, TvBackend } {
+    fn prepare() -> str {
+        provide { NativeRemote(tv.session), DirectInspectionLive(tv.direct, tv.events, tv.event_wake) } {
+            let state = RemoteClient.get_state(1_000)
+            if field(state, "connected").as_bool() != .Some(true) { return "tv_unreachable" }
+            if field(state, "power").as_bool() != .Some(true) { return "tv_off" }
+            let playback = InspectionClient.playback(2_000)
+            if !field(playback, "error").is_null() { return "playback_unavailable" }
+            if field(playback, "playing").as_bool() == .Some(true) {
+                if carto_interrupted(tv.events, since_activity) { return "aborted_by_user" }
+                if !ok(RemoteClient.send_keys(["MEDIA_PAUSE"], 40, 1_000)) { return "pause_failed" }
+                let _ = pause_ms(500)
+                if field(InspectionClient.playback(2_000), "playing").as_bool() != .Some(false) {
+                    return "pause_unconfirmed"
+                }
+            }
+            ""
+        }
+    }
+
+    fn blank(url: str, timeout_ms: u64) -> bool {
+        // Only the operator-supplied endpoint receives this POST. No Bridge credentials.
+        let request = http.ClientRequest.post(url)
+            .with_json_body("{\"device\":${std.json.encode(tv.name)}}")
+            .with_timeout(http.ClientTimeout {
+                connect_ms: timeout_ms, headers_ms: timeout_ms, idle_ms: timeout_ms, total_ms: timeout_ms,
+            })
+        let response = http.Client.execute(request) ?? return false
+        response.is_ok()
+    }
+
+    fn eval(code: str, args_json: str, timeout_ms: u64) -> str {
+        TvBackend.eval(tv.name, code, args_json, timeout_ms, false, false)
+    }
+
+    fn user_active() -> bool { carto_interrupted(tv.events, since_activity) }
+
+    fn sleep_tv() -> bool {
+        provide { NativeRemote(tv.session) } { ok(RemoteClient.send_keys(["SLEEP"], 40, 1_000)) }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// The job
+// ----------------------------------------------------------------------------
+
+priv fn carto_error(reply: str) -> str {
+    field(reply, "error").as_str() ?? ""
+}
+
+priv fn carto_failed(reply: str) -> bool {
+    !field(reply, "error").is_null() || field(reply, "result").as_bool() == .Some(false)
+        || field(field(reply, "result").encode(), "ok").as_bool() == .Some(false)
+}
+
+priv fn carto_stop_outcome(reply: str) -> Option<str> {
+    match carto_error(reply) {
+        "aborted_by_user" => .Some("aborted"),
+        "cancelled" => .Some("aborted"),
+        "budget_exhausted" => .Some("timeout"),
+        _ => .None,
+    }
+}
+
+/// Runs the pass: optional blanking, then each configured route and macro, then the graph
+/// safety check, then KEYCODE_SLEEP unless a person interrupted.
+priv fn run_cartographer_job(
+    cfg: CartographerConfig,
+    macro_dir: str,
+    nav_graph: std.sync.Shared<std.sync.Mutex<NavGraphStore>>,
+) -> CartographerReport needs { CartographerRig, EvalGate, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let report = CartographerReport {}
+    let deadline = std.sys.Clock.now() + cfg.budget_s * 1_000_000_000
+    if CartographerRig.user_active() || !EvalGate.try_acquire() {
+        report.outcome = "aborted"
+        return report
+    }
+    // Keep the same gate across the snapshot, probes, rollback and sleep.
+    defer EvalGate.release()
+    let why = CartographerRig.prepare()
+    if !why.is_empty() {
+        report.outcome = "skipped:$why"
+        return report
+    }
+    if CartographerRig.user_active() {
+        report.outcome = "aborted"
+        return report
+    }
+
+    let snapshot = std.sync.Shared.with_mutex(nav_graph) { g => g.data.clone() }
+    let graph_path = std.sync.Shared.with_mutex(nav_graph) { g => g.path.clone() }
+    let usable_before = graph_usable_edges(snapshot)
+    if !graph_path.is_empty() && !carto_write_graph_backup(graph_path, snapshot) {
+        report.outcome = "skipped:backup_failed"
+        return report
+    }
+
+    // A failed blanking hook is optional and never changes the configured navigation plan.
+    let blanked = false
+    if !cfg.blank_webhook.is_empty() {
+        blanked = CartographerRig.blank(cfg.blank_webhook, std.num.min(remaining(deadline), cfg.blank_timeout_ms))
+    } else if !cfg.blank_macro.is_empty() {
+        if macro_load_in(macro_dir, cfg.blank_macro) is .Some(code) {
+            let r = carto_guarded_eval(code, "{}", cfg.blank_timeout_ms, deadline)
+            if carto_stop_outcome(r) is .Some(o) {
+                report.outcome = o
+                return finish_cartographer(cfg, move report)
+            }
+            blanked = !carto_failed(r)
+        }
+    }
+    if blanked {
+        let end = std.num.min(deadline, std.sys.Clock.now() + cfg.blank_settle_ms * 1_000_000u64)
+        while remaining(end) > 0u64 {
+            if CartographerRig.user_active() || !pause_ms(25) {
+                report.outcome = "aborted"
+                return report
+            }
+        }
+    }
+
+    for route in cfg.routes {
+        if report.outcome != "completed" { break }
+        if CartographerRig.user_active() {
+            report.outcome = "aborted"
+            break
+        }
+        let args = std.json.encode(CartographerRouteArgs {
+            target: route.target.clone(), app: route.app.clone(),
+            max_hops: route.max_hops, timeout_ms: route.timeout_ms,
+        })
+        let code = "return tv.go_to(args.target, {app = args.app, max_hops = args.max_hops, timeout_ms = args.timeout_ms})"
+        let r = carto_guarded_eval(code, args, route.timeout_ms + 1_000u64, deadline)
+        if carto_stop_outcome(r) is .Some(o) {
+            report.outcome = o
+        } else if carto_failed(r) {
+            report.routes_failed += 1u64
+        } else {
+            report.routes_ok += 1u64
+        }
+    }
+
+    for m in cfg.macros {
+        if report.outcome != "completed" { break }
+        if CartographerRig.user_active() {
+            report.outcome = "aborted"
+            break
+        }
+        let .Some(code) = macro_load_in(macro_dir, m.name) else {
+            report.macros_failed += 1u64
+            continue
+        }
+        let r = carto_guarded_eval(code, m.args, m.timeout_ms, deadline)
+        let now = std.num.max(wall_ms(), 0i64).to_u64()
+        if carto_stop_outcome(r) is .Some(o) {
+            report.outcome = o
+            break
+        }
+        if !carto_failed(r) {
+            let _ = macro_record_run_in(macro_dir, m.name, true, "", now)
+            report.macros_ok += 1u64
+            continue
+        }
+        let _ = macro_record_run_in(macro_dir, m.name, false, carto_error(r), now)
+        // Heal: fall back to the previous revision, and keep it only if it works where the
+        // current one failed. The failing revision stays as the backup either way.
+        let .Some(prev) = macro_load_backup_in(macro_dir, m.name) else {
+            report.macros_failed += 1u64
+            continue
+        }
+        let r2 = carto_guarded_eval(prev, m.args, m.timeout_ms, deadline)
+        if !carto_failed(r2) && !CartographerRig.user_active() && macro_rollback_in(macro_dir, m.name) {
+            let _ = macro_record_heal_in(macro_dir, m.name, now)
+            report.macros_healed += 1u64
+            report.macros_ok += 1u64
+            continue
+        }
+        if carto_stop_outcome(r2) is .Some(o) {
+            report.outcome = o
+            break
+        }
+        report.macros_failed += 1u64
+    }
+
+    let usable_after = std.sync.Shared.with_mutex(nav_graph) { g => graph_usable_edges(g.data) }
+    if should_rollback_graph(usable_before, usable_after, cfg.max_graph_loss_pct) {
+        report.graph_rolled_back = std.sync.Shared.with_mutex(nav_graph) { mut g =>
+            g.data = snapshot.clone()
+            g.dirty = true
+            flush_navgraph_store(mut g)
+        }
+    }
+    finish_cartographer(cfg, move report)
+}
+
+/// Sleeps the TV when the pass finished or ran out of time. A person's activity, even in the last
+/// moment, means no key at all.
+priv fn finish_cartographer(cfg: CartographerConfig, move report: CartographerReport) -> CartographerReport
+    needs { CartographerRig } {
+    if CartographerRig.user_active() {
+        report.outcome = "aborted"
+    } else if (report.outcome == "completed" || report.outcome == "timeout") && cfg.sleep_after {
+        report.slept = CartographerRig.sleep_tv()
+    }
+    report
+}
+
+priv fn format_cartographer_report(device: str, r: CartographerReport) -> str {
+    "cathode: cartographer $device: ${r.outcome}, routes ${r.routes_ok} ok/${r.routes_failed} failed, macros ${r.macros_ok} ok/${r.macros_failed} failed/${r.macros_healed} healed, graph rollback ${r.graph_rolled_back}, slept ${r.slept}"
+}
+
+/// Per-TV Goodnight cartographer. Run one per paired TV for the life of the gateway.
+priv fn run_cartographer(tv: TvDevice, nav_graph: std.sync.Shared<std.sync.Mutex<NavGraphStore>>, path: str, macro_dir: str)
+    needs {
+        std.tasks.Tasks, atv.Tls, http.Client, EvalGate, std.sys.Clock, std.sys.Fs,
+        TvBackend, std.sys.Stdio,
+    } {
+    if !tv.paired || tv.direct.url.is_empty() { return }
+    let seen = 0u64
+    while !events_stopped(tv.events) {
+        std.sys.Clock.sleep(std.time.millis(CARTO_POLL_MS))
+        let current = goodnight_count(tv.events)
+        if current == seen { continue }
+        seen = current
+        // Taken at the key press: any later physical input cancels the pass.
+        let since = std.sync.Shared.with_mutex(tv.events) { state => state.activity_at_goodnight }
+        let loaded = load_cartographer_config(tv.name, path)
+        match loaded {
+            .Ok(.Some(cfg)) => {
+                let report = provide { CartographerRigLive(tv, since) } {
+                    run_cartographer_job(cfg, macro_dir, nav_graph)
+                }
+                std.sys.Stdio.eprintln(format_cartographer_report(tv.name, report))
+                // Presses made during the pass belong to it.
+                seen = goodnight_count(tv.events)
+            },
+            .Ok(.None) => {},
+            .Err(why) => std.sys.Stdio.eprintln("cathode: cartographer ${tv.name}: bad config ($why)"),
+        }
+    }
+}
+
+test "cartographer: configs are opt-in, bounded and restricted to named devices" {
+    let empty = std.json.decode<CartographerConfig>("{}")?
+    assert !empty.enabled
+    let parsed = std.json.decode<CartographerConfig>(r#"{"enabled":true,"budget_s":99999,"devices":["den"],"routes":[{"target":"Search","max_hops":99}],"macros":[{"name":"probe","timeout_ms":1}]}"#)?
+    let .Ok(cfg) = cartographer_normalize(parsed) else { assert false; return }
+    assert cartographer_applies_to(cfg, "den")
+    assert !cartographer_applies_to(cfg, "other")
+    assert cfg.budget_s == CARTO_MAX_BUDGET_S
+    assert cfg.routes[0].max_hops == 8u64
+    assert cfg.macros[0].timeout_ms == CARTO_MIN_STEP_MS
+    assert cartographer_normalize(CartographerConfig { blank_webhook: "http://8.8.8.8/hook" }) is .Err("invalid_blank_webhook")
+    assert cartographer_normalize(CartographerConfig { blank_macro: "../escape" }) is .Err("invalid_blank_macro")
+    assert cartographer_normalize(CartographerConfig { macros: [CartographerMacro { name: "probe", args: "[]" }] }) is .Err("invalid_macro_args")
+}
+
+test "cartographer: activity just after Goodnight cancels before the next poll" {
+    let events = std.sync.Shared.new_mutex(BridgeEvents { online: true })
+    defer std.sync.Shared.release_mutex(move events)
+    assert !record_special_event(events, r#"{"type":"TYPE_VIEW_FOCUSED","text":"remote.goodnight"}"#)
+    assert goodnight_count(events) == 0u64
+    assert record_special_event(events, r#"{"type":"remote.goodnight"}"#)
+    assert record_special_event(events, r#"{"type":"user.activity"}"#)
+    let since = std.sync.Shared.with_mutex(events) { state => state.activity_at_goodnight }
+    assert carto_interrupted(events, since)
+    assert should_rollback_graph(5, 3, 25)
+    assert !should_rollback_graph(8, 6, 25)
+    assert !should_rollback_graph(2, 1, 25)
+}

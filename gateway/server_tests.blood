@@ -37,6 +37,7 @@ priv layer ServerTestUnreachableTv: TvBackend {
     fn screenshot(_device: str, _width: u64) -> str {
         r#"{"error":"unexpected screenshot call"}"#
     }
+    fn watchlist(_edit: WatchEdit) -> str { failure("history_unavailable") }
     fn macro_load(_name: str) -> Option<str> { .None }
     fn macro_save(_name: str, _code: str) -> bool { false }
     fn macro_list() -> Vec<str> { [] }
@@ -88,6 +89,7 @@ priv layer ServerTestBackend: TvBackend, ServerTestSpy needs { EvalGate } {
         r#","playback":{"available":true,"state":"idle","playing":false},"screen":"@e1* \"YouTube\" [click]""#
     }
 
+    fn watchlist(_edit: WatchEdit) -> str { failure("history_unavailable") }
     fn macro_load(_name: str) -> Option<str> { .None }
     fn macro_save(_name: str, _code: str) -> bool { true }
     fn timers(_device: str) -> str { "[]" }
@@ -434,7 +436,7 @@ test "mcp stateless protocol: initialize, notifications 202, tools/list, modern 
         assert client_resp.status == 202u16
         assert client_resp.body.is_empty()
 
-        // Stateless tools/list (no session header needed) exposes exactly 3 tools with tv.* docs.
+        // Stateless tools/list (no session header needed) exposes all five tools with tv.* docs.
         let list_res = srv.call(
             server_test_post("secret-token-123", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
                 .header("MCP-Protocol-Version", "2025-11-25"),
@@ -442,10 +444,12 @@ test "mcp stateless protocol: initialize, notifications 202, tools/list, modern 
         assert list_res.status == 200u16
         let list_doc = std.json.Doc.parse(list_res.body_text()?)?
         let tools = list_doc.root().get("result").get()?.get("tools").get()?
-        assert tools.len() == 3u64
+        assert tools.len() == 5u64
         assert tools.at(0u64).get()?.get("name").get()?.as_str() == .Some("tv_state")
         assert tools.at(1u64).get()?.get("name").get()?.as_str() == .Some("tv_eval")
         assert tools.at(2u64).get()?.get("name").get()?.as_str() == .Some("tv_screenshot")
+        assert tools.at(3u64).get()?.get("name").get()?.as_str() == .Some("tv_upcoming")
+        assert tools.at(4u64).get()?.get("name").get()?.as_str() == .Some("tv_watchlist")
         let eval_desc = tools.at(1u64).get()?.get("description").get()?.as_str() ?? ""
         assert eval_desc.contains("tv.state()")
         assert eval_desc.contains("tv.keys(")
@@ -471,7 +475,7 @@ test "mcp stateless protocol: initialize, notifications 202, tools/list, modern 
                 .header("MCP-Protocol-Version", "2025-06-18"),
         )
         assert v0618_res.status == 200u16
-        assert std.json.Doc.parse(v0618_res.body_text()?)?.root().get("result").get()?.get("tools").get()?.len() == 3u64
+        assert std.json.Doc.parse(v0618_res.body_text()?)?.root().get("result").get()?.get("tools").get()?.len() == 5u64
 
         // Parse error (-32700), batch (-32600), unknown tool (-32602), unknown method (-32601).
         let bad_json = srv.call(server_test_post("secret-token-123", "{not-json"))

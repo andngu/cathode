@@ -268,6 +268,23 @@ object IntentLauncher {
         }
     }
 
+    /** Launches an installed app's leanback (or regular) launcher activity. Never the Bridge itself. */
+    fun launchPackage(context: Context, packageName: String, bridgePackageName: String): Boolean {
+        if (packageName == bridgePackageName || !BridgeHttpServer.PACKAGE_NAME_REGEX.matches(packageName)) return false
+        val pm = context.packageManager
+        val intent = pm.getLeanbackLaunchIntentForPackage(packageName)
+            ?: pm.getLaunchIntentForPackage(packageName)
+            ?: return false
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        return try {
+            context.startActivity(intent, ActivityOptions.makeCustomAnimation(context, 0, 0).toBundle())
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to launch package $packageName: ${e.message}")
+            false
+        }
+    }
+
     private fun safeLabel(pm: PackageManager, info: ResolveInfo, fallback: String): String {
         val loaded = try {
             info.loadLabel(pm)?.toString()?.trim()

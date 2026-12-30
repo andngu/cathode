@@ -1,6 +1,7 @@
 package dev.cathode.bridge.config
 
 import android.content.Context
+import dev.cathode.bridge.accessibility.GoodnightKeyPolicy
 import dev.cathode.bridge.runtime.BridgeRuntime
 
 class BridgeConfigStore(
@@ -26,12 +27,17 @@ class BridgeConfigStore(
         val enabled = prefs.getBoolean(KEY_ENABLED, false)
         val token = tokenStore.getToken()
         val hasValidToken = token != null && TokenGenerator.validate(token) == null
+        val rawGoodnightKeyCode = prefs.getInt(KEY_GOODNIGHT_KEY_CODE, 0)
+        val goodnightKeyCode = rawGoodnightKeyCode.takeIf {
+            GoodnightKeyPolicy.validateKeyCode(it) == null
+        }
 
         return BridgeConfig(
             bindHost = validatedHost,
             port = port,
             enabled = enabled && hasValidToken,
             hasToken = hasValidToken,
+            goodnightKeyCode = goodnightKeyCode,
         )
     }
 
@@ -84,6 +90,20 @@ class BridgeConfigStore(
     }
 
     @Synchronized
+    fun setGoodnightKeyCode(keyCode: Int?): String? {
+        if (keyCode == null) {
+            prefs.edit().remove(KEY_GOODNIGHT_KEY_CODE).apply()
+            BridgeRuntime.notifyConfigChanged()
+            return null
+        }
+        val error = GoodnightKeyPolicy.validateKeyCode(keyCode)
+        if (error != null) return error
+        prefs.edit().putInt(KEY_GOODNIGHT_KEY_CODE, keyCode).apply()
+        BridgeRuntime.notifyConfigChanged()
+        return null
+    }
+
+    @Synchronized
     fun setEnabled(enabled: Boolean): String? {
         if (enabled) {
             val current = loadConfig().copy(enabled = true)
@@ -100,5 +120,6 @@ class BridgeConfigStore(
         private const val KEY_BIND_HOST = "bind_host"
         private const val KEY_PORT = "port"
         private const val KEY_ENABLED = "server_enabled"
+        private const val KEY_GOODNIGHT_KEY_CODE = "goodnight_key_code"
     }
 }

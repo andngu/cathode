@@ -69,7 +69,13 @@
         </intent>
     </queries>
 
+    <!-- Signature-only permission: only apps signed with the Bridge's key (dev.cathode.launcher) may resume cards. -->
+    <permission
+        android:name="dev.cathode.bridge.permission.LAUNCHER_RESUME"
+        android:protectionLevel="signature" />
+
     <application
+        android:name=".CathodeBridgeApp"
         android:allowBackup="false"
         android:banner="@drawable/tv_banner"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -132,6 +138,16 @@
             tools:ignore="ExportedReceiver">
             <intent-filter>
                 <action android:name="dev.cathode.bridge.ACTION_PROVISION" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".launcher.LauncherResumeReceiver"
+            android:exported="true"
+            android:permission="dev.cathode.bridge.permission.LAUNCHER_RESUME"
+            tools:ignore="ExportedReceiver">
+            <intent-filter>
+                <action android:name="dev.cathode.bridge.ACTION_LAUNCHER_RESUME" />
             </intent-filter>
         </receiver>
 

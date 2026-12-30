@@ -2008,7 +2008,7 @@ def test_native_state_ime_counters_app_volume_power(tmp_path: Path) -> None:
             init = gw.initialize()
             assert init["protocolVersion"] == "2025-11-25"
             tool_names = {t["name"] for t in gw.rpc("tools/list")["tools"]}
-            assert tool_names == {"tv_state", "tv_eval", "tv_screenshot"}
+            assert tool_names == {"tv_state", "tv_eval", "tv_screenshot", "tv_upcoming", "tv_watchlist"}
 
             sess = tv.wait_for_api_ready(min_session_index=1, timeout=5.0)
             state = gw.wait_state(
@@ -2985,3 +2985,194 @@ async def test_navigation_readiness(tmp_path: Path, events: str) -> None:
                 elapsed = (time.monotonic() - start) * 1000
                 assert elapsed < 250, (events, elapsed)
                 print(f"{events} app readiness {elapsed:.1f} ms")
+
+
+async def test_launcher_resume_runs_only_an_allowed_macro_on_the_sending_tv(tmp_path: Path) -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    token = secrets.token_hex(32)
+    stream = web.WebSocketResponse()
+    listening = asyncio.Event()
+
+    async def bridge(request):
+        assert request.headers.get("Authorization") == f"Bearer {token}"
+        await stream.prepare(request)
+        listening.set()
+        await stream.receive()
+        return stream
+
+    app = web.Application()
+    app.router.add_get("/events", bridge)
+    macros = tmp_path / "macros"
+    macros.mkdir()
+    (macros / "resume.lua").write_text('if args.episode == 7 then return tv.keys({"DPAD_UP"}) end')
+    (macros / "other.lua").write_text('return tv.keys({"HOME"})')
+    async with TestServer(app) as server, asyncio.timeout(15):
+        with MockAndroidTV() as tv, _pair_and_start(
+            tmp_path, tv, CATHODE_INSPECTION_URL=str(server.make_url("/")),
+            CATHODE_INSPECTION_TOKEN=token, CATHODE_HISTORY="off",
+            CATHODE_MACRO_DIR=str(macros), CATHODE_LAUNCHER_MACROS='["resume"]',
+        ) as gw:
+            session = tv.wait_for_api_ready()
+            gw.wait_state(lambda s: s["connected"])
+            await asyncio.wait_for(listening.wait(), 3)
+            await stream.send_json({"type": "launcher.resume", "text": "other"})
+            await stream.send_json({"type": "launcher.resume", "text": "resume", "device": "unknown", "media": {"episode": 7}})
+            await asyncio.to_thread(
+                session.wait_for_messages,
+                lambda ms: any(m.remote_key_inject.key_code == RemoteKeyCode.KEYCODE_DPAD_UP for m in ms),
+                timeout=3,
+            )
+            assert not _pressed(session, RemoteKeyCode.KEYCODE_HOME)
+        assert gw.proc.returncode == 0
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+async def test_goodnight_macro_recovery_and_user_interruption(tmp_path: Path, interrupt: bool) -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    stream = web.WebSocketResponse()
+    listening = asyncio.Event()
+
+    async def events(request):
+        await stream.prepare(request)
+        listening.set()
+        await stream.receive()
+        return stream
+
+    async def playback(request):
+        return web.json_response({"playing": False, "available": True})
+
+    hooks = []
+
+    async def blank(request):
+        assert "Authorization" not in request.headers
+        hooks.append(await request.json())
+        return web.Response(status=204)
+
+    app = web.Application()
+    app.router.add_get("/events", events)
+    app.router.add_get("/playback", playback)
+    app.router.add_post("/blank", blank)
+    config = tmp_path / "cartographer.json"
+    macros = tmp_path / "macros"
+    (macros / ".history").mkdir(parents=True)
+    current = macros / "probe.lua"
+    previous = macros / ".history" / "probe.prev.lua"
+    broken = 'return {ok=false}'
+    working = 'return tv.keys({"DPAD_UP", "DPAD_DOWN"}, 500)'
+    current.write_text(broken)
+    previous.write_text(working)
+    async with TestServer(app) as server, asyncio.timeout(15):
+        config.write_text(json.dumps({
+            "enabled": True, "macros": [{"name": "probe"}],
+            "blank_webhook": str(server.make_url("/blank")), "blank_settle_ms": 0,
+        }))
+        with MockAndroidTV() as tv, _pair_and_start(
+            tmp_path, tv, CATHODE_INSPECTION_URL=str(server.make_url("/")),
+            CATHODE_INSPECTION_TOKEN=secrets.token_hex(32), CATHODE_HISTORY="off",
+            CATHODE_MACRO_DIR=str(macros), CATHODE_CARTOGRAPHER_CONFIG=str(config),
+            CATHODE_NAVGRAPH_PATH=str(tmp_path / "navgraph.json"),
+        ) as gw:
+            session = tv.wait_for_api_ready()
+            gw.wait_state(lambda s: s.get("power") is True)
+            await asyncio.wait_for(listening.wait(), 3)
+            await stream.send_json({"type": "remote.goodnight"})
+            for _ in range(150):
+                if _pressed(session, RemoteKeyCode.KEYCODE_DPAD_UP):
+                    break
+                await asyncio.sleep(0.02)
+            assert _pressed(session, RemoteKeyCode.KEYCODE_DPAD_UP), gw.stderr_lines
+            assert hooks == [{"device": "default"}]
+            if interrupt:
+                await stream.send_json({"type": "user.activity"})
+            for _ in range(150):
+                if any("cartographer default:" in line for line in gw.stderr_lines):
+                    break
+                await asyncio.sleep(0.02)
+            outcome = "aborted" if interrupt else "completed"
+            assert any(f"cartographer default: {outcome}" in line for line in gw.stderr_lines), gw.stderr_lines
+            assert _pressed(session, RemoteKeyCode.KEYCODE_SLEEP) == (not interrupt)
+            assert _pressed(session, RemoteKeyCode.KEYCODE_DPAD_DOWN) == (not interrupt)
+            assert not _pressed(session, RemoteKeyCode.KEYCODE_POWER)
+            assert current.read_text() == (broken if interrupt else working)
+            assert previous.read_text() == (working if interrupt else broken)
+            assert (tmp_path / "navgraph.json.cartographer.bak").exists()
+
+
+def test_watchlist_mcp_controls_survive_restart_and_respect_history_off(tmp_path: Path) -> None:
+    show = {"media_type": "tv", "tmdb_id": 123}
+    film = {"media_type": "movie", "tmdb_id": 123}
+    with MockAndroidTV() as tv:
+        with _pair_and_start(tmp_path, tv) as gw:
+            assert gw.tool("tv_upcoming")["structuredContent"] == {
+                "items": [], "upcoming_calendar": [], "updated_ms": 0,
+            }
+            for bad in (
+                {"action": "mark_watched", **show},
+                {"action": "add", **show, "package": "file://bad"},
+                {"action": "add", **show, "device": "wrong"},
+                {"action": "remove", **show, "unknown": True},
+                {"action": "add", "media_type": "tv", "tmdb_id": -1},
+            ):
+                assert gw.tool("tv_watchlist", **bad)["isError"]
+            assert gw.tool("tv_upcoming", action="hide", **show)["isError"]
+            assert gw.tool("tv_watchlist", action="add", **film)["structuredContent"]["ok"]
+            assert gw.tool("tv_watchlist", action="add", package="com.example.tv", **show)["structuredContent"]["ok"]
+            gw.tool("tv_watchlist", action="mark_watched", **show, season=2, episode=3)
+            gw.tool("tv_watchlist", action="mark_watched", **show, season=1, episode=9)
+            gw.tool("tv_watchlist", action="hide", **show)
+            gw.tool("tv_watchlist", action="remove", **film)
+        with _CathodeGateway(cert_dir=tmp_path / "certs", mock_tv=tv, tmp_home=tmp_path) as gw:
+            assert gw.tool("tv_upcoming")["structuredContent"]["items"] == [{
+                **show, "season": 2, "episode": 3, "watchlisted": True, "watched": True, "hidden": True,
+                "package": "com.example.tv",
+            }]
+            saved = gw.tool("tv_watchlist", action="unhide", **show)["structuredContent"]["items"]
+            assert saved[0]["hidden"] is False and saved[0]["watched"]
+        with _CathodeGateway(
+            cert_dir=tmp_path / "certs", mock_tv=tv, tmp_home=tmp_path, CATHODE_HISTORY="off",
+        ) as gw:
+            assert gw.tool("tv_watchlist", action="add", **film)["isError"]
+            assert gw.tool("tv_upcoming")["isError"]
+
+
+async def test_catalog_worker_publishes_to_bridge_and_caches_calendar(tmp_path: Path) -> None:
+    """An empty library requires no external TMDB traffic. Only the Bridge sees its own token."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    pushes = []
+    bridge_token = secrets.token_hex(32)
+
+    async def put_feed(request):
+        assert request.headers["Authorization"] == f"Bearer {bridge_token}"
+        assert request.content_type == "application/json"
+        pushes.append(await request.json())
+        return web.json_response({"ok": True})
+
+    async def playback(request):
+        return web.json_response({"available": False})
+
+    app = web.Application()
+    app.router.add_put("/launcher/feed", put_feed)
+    app.router.add_get("/playback", playback)
+    async with TestServer(app) as server, asyncio.timeout(12):
+        with MockAndroidTV() as tv, _pair_and_start(
+            tmp_path, tv, CATHODE_INSPECTION_URL=str(server.make_url("/")),
+            CATHODE_INSPECTION_TOKEN=bridge_token, CATHODE_TMDB_TOKEN="fixture-only",
+        ) as gw:
+            for _ in range(100):
+                await asyncio.sleep(0.03)
+                if pushes:
+                    result = gw.tool("tv_upcoming")["structuredContent"]
+                    if result["updated_ms"] > 0:
+                        break
+            else:
+                pytest.fail(f"no publication: {gw.stderr_lines}")
+            assert len(pushes) == 1
+            assert pushes[0]["continue_watching"] == []
+            assert pushes[0]["upcoming_calendar"] == result["upcoming_calendar"] == []
+        assert gw.proc.returncode == 0

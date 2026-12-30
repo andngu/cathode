@@ -93,12 +93,12 @@ class AppTileView(
     }
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = COLOR_TITLE
-        textSize = (if (this@AppTileView.style == Style.HERO) 16f else 11.5f) * density
+        textSize = (if (this@AppTileView.style == Style.HERO) 16f else 11.5f) * this@AppTileView.density
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     private val badgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = COLOR_BADGE_TEXT
-        textSize = 11.5f * density
+        textSize = 11.5f * this@AppTileView.density
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
 

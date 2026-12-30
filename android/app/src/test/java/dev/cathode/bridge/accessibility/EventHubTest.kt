@@ -1,11 +1,15 @@
 package dev.cathode.bridge.accessibility
 
+import dev.cathode.bridge.launcher.LauncherCard
+import dev.cathode.bridge.model.AccessibilityBridgeEvent
+import dev.cathode.bridge.server.BridgeJson
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -13,6 +17,67 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class EventHubTest {
+
+    @Test
+    fun launcherResumeCarriesEpisodeMetadataWithoutPrivateTargets() = runTest {
+        val hub = EventHub(clockMs = { 42L })
+        val events = mutableListOf<AccessibilityBridgeEvent>()
+        val job = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            hub.events.take(1).toList(events)
+        }
+        val card = LauncherCard(
+            id = "tv_123_1_7", title = "Show", season = 1, episode = 7,
+            uri = "app://show/123", macro = "resume",
+        )
+        assertTrue(hub.publish(EventHub.TYPE_LAUNCHER_RESUME, text = card.macro, media = card))
+        job.join()
+        assertEquals("launcher.resume", events.single().type)
+        assertEquals("resume", events.single().text)
+        assertEquals(card.copy(uri = null, macro = null), events.single().media)
+    }
+
+    @Test
+    fun goodnightAndUserActivityEmitExactTypesWithoutKeyOrScreenContent() = runTest {
+        val hub = EventHub(clockMs = { 99L })
+        val events = mutableListOf<AccessibilityBridgeEvent>()
+        val job = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            hub.events.take(2).toList(events)
+        }
+        val leakedCard = LauncherCard(id = "secret", title = "Private", uri = "app://x", macro = "m")
+
+        assertTrue(
+            hub.publish(
+                type = EventHub.TYPE_REMOTE_GOODNIGHT,
+                packageName = "com.example",
+                className = "SecretActivity",
+                windowId = 7,
+                text = "KEYCODE_PROG_BLUE",
+                contentDescription = "desc",
+                media = leakedCard,
+            ),
+        )
+        assertTrue(
+            hub.publish(
+                type = EventHub.TYPE_USER_ACTIVITY,
+                packageName = "com.example",
+                className = "SecretActivity",
+                windowId = 7,
+                text = "KEYCODE_DPAD_DOWN",
+                contentDescription = "desc",
+                media = leakedCard,
+            ),
+        )
+        job.join()
+
+        assertEquals(
+            """{"type":"remote.goodnight","timestampMs":99}""",
+            BridgeJson.instance.encodeToString(events[0]),
+        )
+        assertEquals(
+            """{"type":"user.activity","timestampMs":99}""",
+            BridgeJson.instance.encodeToString(events[1]),
+        )
+    }
 
     @Test
     fun forwardsOnlyAllowedEventsAndCoalescesContentChangedBursts() = runTest {

@@ -24,4 +24,5 @@
     <string name="hide_token">Hide Token</string>
     <string name="token_visible">Token (%1$s)\n%2$s\n%3$s</string>
     <string name="token_masked">Token (%1$s)  %2$s</string>
+    <string name="launcher_resume_failed">Could not resume this title. Check the playback app and launcher settings.</string>
 </resources>

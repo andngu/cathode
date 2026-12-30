@@ -5,6 +5,7 @@ data class BridgeConfig(
     val port: Int = BindAddressValidator.DEFAULT_PORT,
     val enabled: Boolean = false,
     val hasToken: Boolean = false,
+    val goodnightKeyCode: Int? = null,
 ) {
     fun validationError(): String? {
         if (!hasToken) {

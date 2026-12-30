@@ -6,6 +6,13 @@ import dev.cathode.bridge.accessibility.ScreenshotOutcome
 import dev.cathode.bridge.config.BindAddressResult
 import dev.cathode.bridge.config.BindAddressValidator
 import dev.cathode.bridge.config.TokenGenerator
+import dev.cathode.bridge.launcher.FeedValidation
+import dev.cathode.bridge.launcher.LauncherBackendRegistry
+import dev.cathode.bridge.launcher.LauncherCard
+import dev.cathode.bridge.launcher.LauncherFeedPutResponse
+import dev.cathode.bridge.launcher.LauncherFeedServer
+import dev.cathode.bridge.launcher.LauncherFeedStore
+import dev.cathode.bridge.launcher.LauncherFeedValidator
 import dev.cathode.bridge.model.AccessibilityBridgeEvent
 import dev.cathode.bridge.model.ActionRequestDto
 import dev.cathode.bridge.model.ActionResponseDto
@@ -20,6 +27,7 @@ import dev.cathode.bridge.model.ScreenshotResponseDto
 import dev.cathode.bridge.model.SeekRequestDto
 import dev.cathode.bridge.model.TreeNodeDto
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
@@ -31,16 +39,22 @@ import io.ktor.server.engine.ApplicationEngine
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.request.contentType
+import io.ktor.server.request.header
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.pingPeriod
 import io.ktor.server.websocket.timeout
 import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.CloseReason
+import io.ktor.utils.io.core.readBytes
+import io.ktor.utils.io.readRemaining
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import kotlinx.coroutines.CancellationException
@@ -67,6 +81,12 @@ interface BridgeBackend {
     suspend fun getPlayback(): PlaybackStateDto
     suspend fun seekTo(positionMs: Long): Boolean
     val events: SharedFlow<AccessibilityBridgeEvent>
+
+    /**
+     * Publishes a `launcher.resume` event (text = macro name) on the event bus, e.g.
+     * `EventHub.publish(type = "launcher.resume", text = macro)`. Returns false when unsupported.
+     */
+    fun publishLauncherResume(card: LauncherCard): Boolean = false
 }
 
 object BridgeJson {
@@ -83,6 +103,7 @@ fun Application.configureBridgeModule(
     maxWsClients: Int = BridgeHttpServer.MAX_WS_CLIENTS,
     onWsClientCountChanged: (Int) -> Unit = {},
     bridgePackageName: String = BridgeHttpServer.DEFAULT_BRIDGE_PACKAGE,
+    feedStore: LauncherFeedStore? = LauncherFeedStore.instance,
 ) {
     val activeWsClients = AtomicInteger(0)
 
@@ -182,6 +203,57 @@ fun Application.configureBridgeModule(
 
             val ok = backend.launchApp(target)
             call.respond(HttpStatusCode.OK, ActionResponseDto(ok = ok))
+        }
+
+        put("/launcher/feed") {
+            val store = feedStore
+            if (store == null) {
+                call.respond(HttpStatusCode.ServiceUnavailable, ErrorResponseDto("launcher feed unavailable"))
+                return@put
+            }
+            val ct = call.request.contentType()
+            if (!ct.match(ContentType.Application.Json)) {
+                call.respond(HttpStatusCode.UnsupportedMediaType, ErrorResponseDto("expected application/json"))
+                return@put
+            }
+            val declared = call.request.header(HttpHeaders.ContentLength)?.toLongOrNull()
+            if (declared != null && declared > LauncherFeedValidator.MAX_BODY_BYTES) {
+                call.respond(HttpStatusCode.PayloadTooLarge, ErrorResponseDto("payload too large"))
+                return@put
+            }
+            val bytes = try {
+                call.receiveChannel().readRemaining(LauncherFeedValidator.MAX_BODY_BYTES.toLong() + 1).readBytes()
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponseDto("invalid_request"))
+                return@put
+            }
+            if (bytes.size > LauncherFeedValidator.MAX_BODY_BYTES) {
+                call.respond(HttpStatusCode.PayloadTooLarge, ErrorResponseDto("payload too large"))
+                return@put
+            }
+            when (val result = LauncherFeedValidator.validate(bytes.toString(Charsets.UTF_8), bridgePackageName)) {
+                is FeedValidation.Invalid ->
+                    call.respond(HttpStatusCode.BadRequest, ErrorResponseDto(result.error))
+                is FeedValidation.Ok -> {
+                    try {
+                        store.save(result.value)
+                    } catch (_: java.io.IOException) {
+                        call.respond(HttpStatusCode.InternalServerError, ErrorResponseDto("storage_error"))
+                        return@put
+                    }
+                    val f = result.value.feed
+                    call.respond(
+                        HttpStatusCode.OK,
+                        LauncherFeedPutResponse(
+                            ok = true,
+                            continueWatching = f.continueWatching.size,
+                            upcomingCalendar = f.upcomingCalendar.size,
+                            artwork = result.value.artwork.size,
+                            droppedFields = result.value.droppedFields,
+                        ),
+                    )
+                }
+            }
         }
 
         get("/apps") {
@@ -352,9 +424,14 @@ class BridgeHttpServer(
     private val tokenProvider: () -> String?,
     private val onWsClientCountChanged: (Int) -> Unit = {},
     private val bridgePackageName: String = DEFAULT_BRIDGE_PACKAGE,
+    private val feedStore: LauncherFeedStore? = LauncherFeedStore.instance,
+    private val feedPort: Int = LauncherFeedServer.DEFAULT_PORT,
 ) {
     @Volatile
     private var engine: ApplicationEngine? = null
+
+    @Volatile
+    private var feedServer: LauncherFeedServer? = null
 
     @Synchronized
     fun start() {
@@ -388,16 +465,24 @@ class BridgeHttpServer(
                 tokenProvider = tokenProvider,
                 onWsClientCountChanged = onWsClientCountChanged,
                 bridgePackageName = bridgePackageName,
+                feedStore = feedStore,
             )
         }
         server.start(wait = false)
         engine = server
+        LauncherBackendRegistry.backend = backend
+        if (feedStore != null && feedPort != port) {
+            feedServer = LauncherFeedServer(feedStore, feedPort).also { it.start() }
+        }
     }
 
     @Synchronized
     fun stop() {
         val current = engine ?: return
         engine = null
+        if (LauncherBackendRegistry.backend === backend) LauncherBackendRegistry.backend = null
+        feedServer?.stop()
+        feedServer = null
         try {
             current.stop(gracePeriodMillis = 500L, timeoutMillis = 1_500L)
         } catch (_: Exception) {

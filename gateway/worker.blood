@@ -206,3 +206,76 @@ priv fn run_eval(
     TvMemory.nav_flush()
     "{\"result\":${result.encode()},\"logs\":${logs.encode()},\"elapsed_ms\":${out.elapsed_ms}$diff_field}"
 }
+
+/// Cancel the worker scope when input arrives. This also interrupts a host call in progress,
+/// such as a long delay between two keys, using the same cancellation path as MCP tasks.
+priv fn wait_cartographer_interrupt() -> str needs { CartographerRig, std.tasks.Tasks } {
+    while !CartographerRig.user_active() {
+        std.tasks.sleep(std.time.millis(20)) ?? return failure("cancelled")
+    }
+    failure("aborted_by_user")
+}
+
+priv fn carto_guarded_eval(code: str, args_json: str, timeout_ms: u64, deadline: u64) -> str
+    needs { CartographerRig, std.sys.Clock, std.tasks.Tasks } {
+    if CartographerRig.user_active() { return failure("aborted_by_user") }
+    let left = remaining(deadline)
+    if left < CARTO_MIN_STEP_MS { return failure("budget_exhausted") }
+    race {
+        CartographerRig.eval(code, args_json, std.num.min(timeout_ms, left)),
+        wait_cartographer_interrupt(),
+    }
+}
+
+/// A successful push is our cache boundary. On transient errors the current TV feed and MCP
+/// calendar stay available. A new history sample during a push is picked up by the next pass.
+priv fn refresh_launcher(tv: TvDevice, store: std.sync.Shared<std.sync.Mutex<Store>>, config: LauncherCatalogConfig)
+    -> bool needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let found = std.sync.Shared.with_mutex(store) { s => try catalog_snapshot(s, tv.name) }
+    let .Ok(snapshot) = found else { return false }
+    let raw = publish_catalog(tv, config.token, snapshot.plays, snapshot.items, config.routes)
+    let doc = std.json.Doc.parse(raw) ?? return false
+    let upcoming = doc.root().get("upcoming_calendar") ?? return false
+    if !upcoming.is_array() { return false }
+    let calendar = std.bytes.to_str(upcoming.raw_bytes()) ?? return false
+    let result = std.sync.Shared.with_mutex(store) { s => try save_calendar(s, tv.name, calendar, wall_ms()) }
+    result is .Ok(_)
+}
+
+priv fn run_catalog(tv: TvDevice, store: std.sync.Shared<std.sync.Mutex<Store>>, config: LauncherCatalogConfig)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if tv.direct.url.is_empty() || !is_valid_bearer_token(config.token) { return }
+    if (std.sync.Shared.with_mutex(store) { s => s.path.is_empty() }) { return }
+    let seen = 0u64
+    let next = 0u64
+    let earliest = 0u64
+    while !events_stopped(tv.events) {
+        let revision = std.sync.Shared.with_mutex(store) { s => catalog_revision(s, tv.name) }
+        let now = std.sys.Clock.now()
+        if now >= next || (revision != seen && now >= earliest) {
+            seen = revision
+            let success = race {
+                refresh_launcher(tv, store, config),
+                catalog_stop_or_timeout(tv.events),
+            }
+            if events_stopped(tv.events) { return }
+            if !success { std.sys.Stdio.eprintln("cathode: launcher refresh failed on ${tv.name}, retrying") }
+            // Full calendar refresh every six hours. Coalesce playback writes and back off on errors.
+            next = std.sys.Clock.now() + (if success { 21_600_000_000_000u64 } else { 300_000_000_000u64 })
+            earliest = std.sys.Clock.now() + 10_000_000_000u64
+        }
+        for _ in 0..10 {
+            if events_stopped(tv.events) { return }
+            std.tasks.sleep(std.time.millis(100)) ?? return
+        }
+    }
+}
+
+priv fn catalog_stop_or_timeout(events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>) -> bool
+    needs { std.tasks.Tasks } {
+    for _ in 0..1200 {
+        if events_stopped(events) { return false }
+        std.tasks.sleep(std.time.millis(100)) ?? return false
+    }
+    false
+}

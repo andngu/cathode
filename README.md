@@ -15,6 +15,7 @@ Tagged releases (`v*`) publish prebuilt artifacts with `SHA256SUMS.txt` on the G
 
 - `cathode-linux-x86_64` — standalone Linux x86_64 gateway/CLI binary.
 - `cathode-bridge-release.apk` — ~3 MB R8-minified Android TV Bridge APK (`minSdk 30`).
+- `cathode-launcher-release.apk` — optional [Android TV home screen](android/launcher/README.md). Install both APKs from the same build for signed resume requests.
 
 Verify checksums with `sha256sum -c SHA256SUMS.txt`, copy `cathode-linux-x86_64` to `build/cathode` in a checkout of this repository and make it executable. Then pass `--apk cathode-bridge-release.apk` to `./scripts/cathode-setup.sh`. Without `build/cathode`, the script [builds the gateway from source](#build-and-verify-without-a-tv).
 
@@ -130,7 +131,7 @@ Configure your MCP client for Streamable HTTP at `http://<server-ip>:8787/mcp` w
 
 ## What the MCP server offers
 
-Besides the [three tools](#three-tools), the server supports these MCP extensions. Clients that don't support them can still use the tools.
+Besides the [MCP tools](#mcp-tools), the server supports these MCP extensions. Clients that don't support them can still use the tools.
 
 - **Skills** (`io.modelcontextprotocol/skills`): the `cathode` skill teaches an agent the Lua API and lists your saved macros. It needs no installation.
 - **Apps** (`io.modelcontextprotocol/ui`): `tv_state` links to a remote control panel that the client can show. Its buttons control the real TV.
@@ -212,7 +213,7 @@ Each entry has `title`, `package`, `started_at`, `ended_at`, `position_ms`, `dur
 
 Anything played for less than 30 seconds is left out. Some apps report the series title for every episode. Episodes of different lengths still get their own entries.
 
-The history stays on this computer, in `~/.local/share/cathode/history.db`. Set `CATHODE_HISTORY=off` to stop recording, and delete the file to forget everything.
+By default the history stays on this computer, in `~/.local/share/cathode/history.db`. Set `CATHODE_HISTORY=off` to stop recording, and delete the file to forget everything.
 
 ## Sleep timers and bedtimes (`tv.set_timer`)
 
@@ -231,9 +232,29 @@ A timer pauses what is playing and sends the SLEEP key. If the TV still reports 
 
 Timers are saved in `~/.config/cathode/timers.json` and survive a restart.
 
-## Three tools
+## Goodnight and launcher integration
 
-All three take an optional `device`.
+The [Nightly Cartographer](docs/cartographer.md) runs opt-in maintenance jobs on a Goodnight event. It can verify learned routes and recover working macro revisions.
+
+To enable the [Continue Watching and Release Calendar feed](docs/catalog.md), configure a TMDB API read access token in the gateway environment as `CATHODE_TMDB_TOKEN`. This opts in to sending recent playback titles to TMDB and publishing the results to each paired TV with a Bridge. Without the token the watchlist controls stay local. Setting `CATHODE_HISTORY=off` disables both storage and publication. The gateway refreshes on startup, on saved playback or watchlist changes and every six hours.
+
+Set `CATHODE_LAUNCHER_ROUTES` to a JSON array of playback routes. Use the actual deep-link format supported by each app. For example, a custom player might accept the following template.
+
+```sh
+export CATHODE_LAUNCHER_ROUTES='[{"package":"com.example.player","uri":"example://play/{media_type}/{tmdb_id}/{season}/{episode}","macro":"resume_show"}]'
+export CATHODE_LAUNCHER_MACROS='["resume_show"]'
+```
+
+The Bridge accepts an authenticated `PUT /launcher/feed` with `continue_watching`, `upcoming_calendar` and optional base64 JPEG `artwork`. The separate loopback listener at `127.0.0.1:8766` serves the feed and artwork to local TV apps. Other apps on the TV can read the titles and progress. The Bridge keeps deep links and macro names out of those responses. A signature-protected receiver looks up a selected card by ID.
+
+If a deep link fails, the Bridge can request a saved gateway macro via `launcher.resume`. Set `CATHODE_LAUNCHER_MACROS='["resume_show"]'` on the gateway to allow that macro. The default list is empty. The gateway fixes the target to the sending TV and passes the card fields to Lua through `args`, including `args.tmdb_id`, `args.season` and `args.episode` when available. With no event subscriber, the Bridge falls back to opening the installed app.
+
+## MCP tools
+
+All five tools take an optional `device`.
+
+- **tv_upcoming** returns the last published release calendar, its `updated_ms` timestamp (zero until first publication), and saved controls for this TV.
+- **tv_watchlist** accepts `action` (`add`, `remove`, `hide`, `unhide`, or `mark_watched`), `media_type` (`tv` or `movie`), a numeric `tmdb_id`, and optionally a playback app `package`. To mark a TV episode watched, include `season` and `episode`.
 
 - **tv_state** returns cached power, active app, volume, mute and connection state, the names of saved macros, and any off timers. Pass `include_screen=true` (or `cathode state --screen`) when awake to also return `playback`, `focus`, and compact `screen` in one call. Disconnected values can be stale or null.
 - **tv_eval** takes `code` (or `macro` to replay a saved local macro) and optional `args` (exposed as the global `args` table), `save_as` (save `code` to `~/.config/cathode/macros/<name>.lua` on success), `include_diff` (append a compact post-eval UI diff), and `timeout_ms` (default 10000, maximum 20000). It returns `result`, `logs` and `elapsed_ms`. Only one script can run at a time, across all TVs.

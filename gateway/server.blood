@@ -1,7 +1,7 @@
 /// Cathode Streamable HTTP MCP server (`POST /mcp`) over `pkg/http` and `pkg/mcp`.
 ///
-/// Serves a stateless JSON-RPC 2.0 MCP endpoint exposing exactly three tools (`tv_state`,
-/// `tv_eval`, `tv_screenshot`) backed by RemoteClient, the sandbox and InspectionClient in
+/// Serves a stateless JSON-RPC 2.0 MCP endpoint with TV control and watchlist tools
+/// backed by RemoteClient, the sandbox, history and InspectionClient in
 /// `namespace cathode`. Enforces loopback/private/Tailscale IPv4 binding, mandatory
 /// `Authorization: Bearer` via `CATHODE_TOKEN`, strict `Origin` validation, bounded request
 /// bodies, strict tool argument validation, and single-flight `tv_eval` execution.
@@ -48,6 +48,7 @@ priv shareable service TvBackend {
     // `device` is a validated name, or empty for the default TV.
     fn eval(device: str, code: str, args_json: str, timeout_ms: u64, include_diff: bool, is_macro: bool) -> str
     fn state(device: str) -> str
+    fn watchlist(edit: WatchEdit) -> str
     fn state_context(device: str) -> str
     fn screenshot(device: str, width: u64) -> str
     fn macro_load(name: str) -> Option<str>
@@ -82,6 +83,13 @@ priv layer LiveTvBackend(
             TvMemoryLive(store, book, nav_graph, tvs[i].name),
         } {
             run_eval(code, args_json, timeout_ms, include_diff, is_macro, tvs[i].last_nodes)
+        }
+    }
+    fn watchlist(edit: WatchEdit) -> str {
+        let i = device_index(tvs, edit.device) ?? return failure("unknown_device")
+        if !tvs[i].paired { return failure("device_not_paired") }
+        std.sync.Shared.with_mutex(store) { mut s =>
+            watchlist_request(mut s, tvs[i].name, edit) ?? failure("history_unavailable")
         }
     }
     fn state(device: str) -> str {
@@ -476,6 +484,19 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             open_world_hint: .Some(false),
         })
 
+    let upcoming_tool = mcp.Tool.new(
+        "tv_upcoming", "Read this TV's last published release calendar, refresh time (updated_ms, zero before the first publication) and saved watchlist controls.",
+        mcp.Schema.parse(r#"{"type":"object","properties":{"device":{"type":"string"}},"additionalProperties":false}"#)?,
+    ).with_annotations(mcp.Tool.Annotations {
+        read_only_hint: .Some(true), destructive_hint: .Some(false), idempotent_hint: .Some(true), open_world_hint: .Some(false),
+    })
+    let watchlist_tool = mcp.Tool.new(
+        "tv_watchlist", "Add or remove a TMDB watchlist item, hide or unhide it in Continue Watching, or mark it watched. For TV mark_watched, include season and episode. Optional package is the Android app for playback. Calendar refresh is asynchronous.",
+        mcp.Schema.parse(r#"{"type":"object","properties":{"device":{"type":"string"},"action":{"type":"string","enum":["add","remove","mark_watched","hide","unhide"]},"media_type":{"type":"string","enum":["tv","movie"]},"tmdb_id":{"type":"integer","minimum":1,"maximum":2147483647},"season":{"type":"integer","minimum":1,"maximum":10000},"episode":{"type":"integer","minimum":1,"maximum":100000},"package":{"type":"string"}},"required":["action","media_type","tmdb_id"],"additionalProperties":false}"#)?,
+    ).with_annotations(mcp.Tool.Annotations {
+        read_only_hint: .Some(false), destructive_hint: .Some(true), idempotent_hint: .Some(true), open_world_hint: .Some(true),
+    })
+
     let skill_main_res = mcp.Resource {
         uri: SKILL_URI_MAIN.clone(),
         name: "Cathode Agent Skill",
@@ -497,7 +518,7 @@ priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         mime_type: .Some(UI_REMOTE_MIME.clone()),
     }
     mcp.Catalog.new(
-        tools: [state_tool, eval_tool, shot_tool],
+        tools: [state_tool, eval_tool, shot_tool, upcoming_tool, watchlist_tool],
         resources: .Static([skill_main_res, skill_macros_res, skill_navgraph_res, ui_remote_res]),
     )?
 }
@@ -948,6 +969,7 @@ priv fn dispatch_mcp_tool(call: mcp.Tool.Call) -> mcp.Tool.Result needs { TvBack
         "tv_state" => handle_tv_state(call.arguments_raw),
         "tv_eval" => handle_tv_eval(call.arguments_raw),
         "tv_screenshot" => handle_tv_screenshot(call.arguments_raw),
+        "tv_watchlist" | "tv_upcoming" => handle_watchlist(call.name, call.arguments_raw),
         _ => mcp.Tool.Result.error("unknown tool: ${call.name}"),
     }
 }
@@ -1124,6 +1146,9 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, tvs: Vec<TvDev
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
     std.sys.Fs,
     std.sys.Env,
     http.Client,
@@ -1160,7 +1185,12 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, tvs: Vec<TvDev
     defer std.sync.Shared.release_mutex(move task_reg)
     let task_queue = std.sync.Channel.new<TaskJob>(MAX_QUEUED_TASKS)
     defer std.sync.Channel.release(move task_queue)
+    let carto_path = resolve_cartographer_path()
+    let resumes = std.sync.Channel.new<LauncherResume>(4u64)
+    defer std.sync.Channel.release(move resumes)
+    let allowed = std.json.decode<Vec<str>>(std.sys.Env.var("CATHODE_LAUNCHER_MACROS") ?? "[]") ?? []
 
+    let catalog = launcher_catalog_config(allowed)
     provide {
         SubscriptionBusLive(sub_bus),
         TaskStoreLive(task_reg, task_queue),
@@ -1172,6 +1202,8 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, tvs: Vec<TvDev
         http.PipeLane.None,
     } {
         scope {
+            let bg = fork { run_devices(tvs, store, resumes, catalog, carto_path, macro_dir, nav_graph) }
+            let launcher = fork { run_launcher_resumes(resumes, allowed) }
             let workers = fork { pool.run() }
             let task_runner = fork { run_task_jobs(task_queue) }
             let timer_runner = fork { run_timers(tvs, book) }
@@ -1196,6 +1228,10 @@ priv fn serve(cfg: GatewayConfig, signals: std.sys.SignalWatcher, tvs: Vec<TvDev
             std.sync.Channel.close(task_queue)
             task_runner.cancel()
             timer_runner.cancel()
+            std.sync.Channel.close(resumes)
+            launcher.cancel()
+            stop_devices(tvs)
+            bg.join_ok()
             status
         }
     }
