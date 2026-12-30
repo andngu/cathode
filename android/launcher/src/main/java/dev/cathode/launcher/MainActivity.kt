@@ -16,6 +16,9 @@ import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
@@ -87,9 +90,20 @@ class MainActivity : Activity() {
     private var renderedFeed: LauncherFeed? = null
     private var focusTarget: FocusTarget? = null
     private var hasRenderedAppsOnce: Boolean = false
+    private var appsDirty: Boolean = true
+    private var lastAppsCheckElapsedMs: Long = 0L
     private var packageReceiverRegistered: Boolean = false
     private var backCallback: OnBackInvokedCallback? = null
     private var detailsDialog: Dialog? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val deferredResumeRefresh = Runnable {
+        if (isDestroyed || isFinishing) return@Runnable
+        val now = SystemClock.elapsedRealtime()
+        if (appsDirty || now - lastAppsCheckElapsedMs >= APPS_STALE_CHECK_MS) {
+            requestAppsReload(force = appsDirty)
+        }
+        requestFeedRefresh()
+    }
 
     private val continueCardViews = ArrayList<MediaCardView>()
     private val favoriteTileViews = ArrayList<AppTileView>()
@@ -99,12 +113,18 @@ class MainActivity : Activity() {
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            appsDirty = true
             requestAppsReload(force = true)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        }
 
         pinStore = PinStore(this)
         pinnedPackages = pinStore.load()
@@ -121,19 +141,23 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        pinnedPackages = pinStore.load()
 
-        // Fast cached paint from memory with zero I/O on the main thread.
+        // Fast cached paint from memory with zero I/O, Binder IPC, or thread spawns on the first frame.
         val cachedFeed = feedRepository.memoryFeed()
         if (cachedFeed != null && cachedFeed != renderedFeed) {
             renderFeed(cachedFeed)
         }
 
-        requestAppsReload(force = false)
-        requestFeedRefresh()
+        mainHandler.removeCallbacks(deferredResumeRefresh)
+        if (hasRenderedAppsOnce) {
+            window.decorView.postOnAnimation {
+                mainHandler.postDelayed(deferredResumeRefresh, POST_FRAME_REFRESH_DELAY_MS)
+            }
+        }
     }
 
     override fun onPause() {
+        mainHandler.removeCallbacks(deferredResumeRefresh)
         dismissDetailsDialog()
         super.onPause()
     }
@@ -144,6 +168,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(deferredResumeRefresh)
         dismissDetailsDialog()
         unregisterBackSuppression()
         if (packageReceiverRegistered) {
@@ -211,7 +236,7 @@ class MainActivity : Activity() {
     private fun buildRootLayout(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(COLOR_BG)
+            // Rely on Theme.CathodeLauncher windowBackground to avoid full-screen double overdraw.
             setPadding(dp(48), dp(22), dp(48), dp(14))
             // Confine scrolling rows to the viewport between the fixed header and footer.
             clipChildren = true
@@ -429,6 +454,8 @@ class MainActivity : Activity() {
 
     private fun requestAppsReload(force: Boolean) {
         val snapshotPins = pinnedPackages
+        appsDirty = false
+        lastAppsCheckElapsedMs = SystemClock.elapsedRealtime()
         repository.loadAsync(snapshotPins, force) { loaded ->
             runOnUiThread {
                 if (isDestroyed || isFinishing) return@runOnUiThread
@@ -1103,8 +1130,9 @@ class MainActivity : Activity() {
 
     companion object {
         private const val MAX_APPS_PER_ROW = 6
+        private const val POST_FRAME_REFRESH_DELAY_MS = 60L
+        private const val APPS_STALE_CHECK_MS = 60_000L
         private const val PLAY_STORE_PACKAGE = "com.android.vending"
-        private const val COLOR_BG = 0xFF090B10.toInt()
         private const val COLOR_WORDMARK = 0xFF94A3B8.toInt()
         private const val COLOR_CLOCK = 0xFFE2E8F0.toInt()
         private const val COLOR_SECTION = 0xFF64748B.toInt()

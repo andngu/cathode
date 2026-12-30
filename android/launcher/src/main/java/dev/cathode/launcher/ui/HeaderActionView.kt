@@ -53,9 +53,10 @@ class HeaderActionView(
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = COLOR_TEXT
         textSize = 14f * density
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        typeface = MEDIUM_TYPEFACE
     }
 
+    private val gearToothLines = FloatArray(8 * 4)
     private var textBaseline = 0f
     private var iconCenterX = 0f
     private var iconCenterY = 0f
@@ -100,6 +101,18 @@ class HeaderActionView(
         textX = iconCenterX + iconSize * 0.5f + iconGap
         val fm = textPaint.fontMetrics
         textBaseline = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+        val innerTooth = gearRadius - 0.8f * density
+        val outerTooth = gearRadius + 2.1f * density
+        for (i in 0 until 8) {
+            val angle = i * (PI / 4.0)
+            val cosA = cos(angle).toFloat()
+            val sinA = sin(angle).toFloat()
+            val base = i * 4
+            gearToothLines[base] = iconCenterX + cosA * innerTooth
+            gearToothLines[base + 1] = iconCenterY + sinA * innerTooth
+            gearToothLines[base + 2] = iconCenterX + cosA * outerTooth
+            gearToothLines[base + 3] = iconCenterY + sinA * outerTooth
+        }
     }
 
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
@@ -113,20 +126,7 @@ class HeaderActionView(
         bgPaint.color = if (focused) COLOR_BG_FOCUSED else COLOR_BG_IDLE
         canvas.drawRoundRect(pillRect, radius, radius, bgPaint)
 
-        // Minimal 8-tooth geometric gear icon drawn with zero allocations.
-        val outerTooth = gearRadius + 2.1f * density
-        for (i in 0 until 8) {
-            val angle = i * (PI / 4.0)
-            val cosA = cos(angle).toFloat()
-            val sinA = sin(angle).toFloat()
-            canvas.drawLine(
-                iconCenterX + cosA * (gearRadius - 0.8f * density),
-                iconCenterY + sinA * (gearRadius - 0.8f * density),
-                iconCenterX + cosA * outerTooth,
-                iconCenterY + sinA * outerTooth,
-                iconStrokePaint,
-            )
-        }
+        canvas.drawLines(gearToothLines, iconStrokePaint)
         canvas.drawCircle(iconCenterX, iconCenterY, gearRadius - 1.2f * density, iconStrokePaint)
         canvas.drawCircle(iconCenterX, iconCenterY, gearInnerRadius, bgPaint)
 
@@ -140,6 +140,7 @@ class HeaderActionView(
     }
 
     companion object {
+        private val MEDIUM_TYPEFACE: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         private const val COLOR_BG_IDLE = 0xFF141821.toInt()
         private const val COLOR_BG_FOCUSED = 0xFF1C2333.toInt()
         private const val COLOR_BORDER_IDLE = 0x26FFFFFF

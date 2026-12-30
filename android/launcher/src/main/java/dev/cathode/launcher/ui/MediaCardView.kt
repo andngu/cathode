@@ -2,8 +2,10 @@ package dev.cathode.launcher.ui
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
@@ -48,16 +50,12 @@ class MediaCardView(
     private val pillRect = RectF()
     private val badgeBgRect = RectF()
     private val badgeIconRect = RectF()
-    private val cardClipPath = Path()
-    private val badgeClipPath = Path()
     private val playPath = Path()
-    private val artSrcRect = Rect()
-    private val artDstRect = Rect()
-    private val badgeSrcRect = Rect()
-    private val badgeDstRect = Rect()
+    private val shaderMatrix = Matrix()
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.style = Paint.Style.FILL }
     private val artPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val badgeIconPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.style = Paint.Style.FILL }
     private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.style = Paint.Style.FILL }
     private val unreleasedVeilPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -113,17 +111,17 @@ class MediaCardView(
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = COLOR_TITLE
         textSize = (if (this@MediaCardView.style == Style.CONTINUE_WATCHING) 14f else 12.5f) * this@MediaCardView.density
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        typeface = MEDIUM_TYPEFACE
     }
     private val subtitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = COLOR_SUBTITLE
         textSize = (if (this@MediaCardView.style == Style.CONTINUE_WATCHING) 11f else 10.5f) * this@MediaCardView.density
-        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        typeface = REGULAR_TYPEFACE
     }
     private val pillTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = 9.5f * this@MediaCardView.density
         letterSpacing = 0.06f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        typeface = MEDIUM_TYPEFACE
     }
 
     private val resumeSuffix = context.getString(R.string.cd_resume_suffix)
@@ -196,7 +194,7 @@ class MediaCardView(
     fun setArtwork(bitmap: Bitmap) {
         artwork = bitmap
         if (width > 0 && height > 0) {
-            updateArtSrcRect()
+            updateArtShader()
         }
         invalidate()
     }
@@ -204,7 +202,7 @@ class MediaCardView(
     fun setAppBadge(bitmap: Bitmap?) {
         appBadge = bitmap
         if (width > 0 && height > 0) {
-            updateBadgeSrcRect()
+            updateBadgeShader()
         }
         invalidate()
     }
@@ -253,9 +251,6 @@ class MediaCardView(
         val innerInset = inset + innerStrokeWidth * 0.5f
         innerFocusRect.set(innerInset, innerInset, w - innerInset, h - innerInset)
 
-        cardClipPath.reset()
-        cardClipPath.addRoundRect(cardRect, cornerRadius, cornerRadius, Path.Direction.CW)
-
         val scrimTop = cardRect.bottom - cardRect.height() * 0.72f
         scrimPaint.shader = LinearGradient(
             0f,
@@ -279,13 +274,7 @@ class MediaCardView(
             Shader.TileMode.CLAMP,
         )
 
-        artDstRect.set(
-            cardRect.left.toInt(),
-            cardRect.top.toInt(),
-            cardRect.right.toInt(),
-            cardRect.bottom.toInt(),
-        )
-        updateArtSrcRect()
+        updateArtShader()
 
         // Centered subtle play glyph for artwork fallback.
         val cx = cardRect.centerX()
@@ -351,16 +340,7 @@ class MediaCardView(
                 badgeBgRect.right - iconInset,
                 badgeBgRect.bottom - iconInset,
             )
-            val badgeRadius = 6f * density
-            badgeClipPath.reset()
-            badgeClipPath.addRoundRect(badgeIconRect, badgeRadius, badgeRadius, Path.Direction.CW)
-            badgeDstRect.set(
-                badgeIconRect.left.toInt(),
-                badgeIconRect.top.toInt(),
-                badgeIconRect.right.toInt(),
-                badgeIconRect.bottom.toInt(),
-            )
-            updateBadgeSrcRect()
+            updateBadgeShader()
         } else {
             subtitleBaseline = cardRect.bottom - 10f * density - subFm.descent
             val subTop = subtitleBaseline + subFm.ascent
@@ -378,30 +358,39 @@ class MediaCardView(
         }
     }
 
-    private fun updateArtSrcRect() {
-        val bmp = artwork ?: return
+    private fun updateArtShader() {
+        val bmp = artwork
         val dstW = cardRect.width()
         val dstH = cardRect.height()
-        if (dstW <= 0f || dstH <= 0f || bmp.width <= 0 || bmp.height <= 0) {
-            artSrcRect.set(0, 0, bmp.width, bmp.height)
+        if (bmp == null || bmp.isRecycled || dstW <= 0f || dstH <= 0f || bmp.width <= 0 || bmp.height <= 0) {
+            artPaint.shader = null
             return
         }
-        val srcAspect = bmp.width.toFloat() / bmp.height.toFloat()
-        val dstAspect = dstW / dstH
-        if (srcAspect > dstAspect) {
-            val cropW = (bmp.height * dstAspect).toInt().coerceIn(1, bmp.width)
-            val left = (bmp.width - cropW) / 2
-            artSrcRect.set(left, 0, left + cropW, bmp.height)
-        } else {
-            val cropH = (bmp.width / dstAspect).toInt().coerceIn(1, bmp.height)
-            val top = (bmp.height - cropH) / 2
-            artSrcRect.set(0, top, bmp.width, top + cropH)
-        }
+        val shader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        val scale = kotlin.math.max(dstW / bmp.width.toFloat(), dstH / bmp.height.toFloat())
+        val dx = cardRect.left + (dstW - bmp.width * scale) * 0.5f
+        val dy = cardRect.top + (dstH - bmp.height * scale) * 0.5f
+        shaderMatrix.reset()
+        shaderMatrix.setScale(scale, scale)
+        shaderMatrix.postTranslate(dx, dy)
+        shader.setLocalMatrix(shaderMatrix)
+        artPaint.shader = shader
     }
 
-    private fun updateBadgeSrcRect() {
-        val badge = appBadge ?: return
-        badgeSrcRect.set(0, 0, badge.width, badge.height)
+    private fun updateBadgeShader() {
+        val badge = appBadge
+        val dstW = badgeIconRect.width()
+        val dstH = badgeIconRect.height()
+        if (badge == null || badge.isRecycled || dstW <= 0f || dstH <= 0f || badge.width <= 0 || badge.height <= 0) {
+            badgeIconPaint.shader = null
+            return
+        }
+        val shader = BitmapShader(badge, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        shaderMatrix.reset()
+        shaderMatrix.setScale(dstW / badge.width.toFloat(), dstH / badge.height.toFloat())
+        shaderMatrix.postTranslate(badgeIconRect.left, badgeIconRect.top)
+        shader.setLocalMatrix(shaderMatrix)
+        badgeIconPaint.shader = shader
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -411,35 +400,30 @@ class MediaCardView(
         bgPaint.color = if (focused) COLOR_BG_FOCUSED else COLOR_BG_IDLE
         canvas.drawRoundRect(cardRect, cornerRadius, cornerRadius, bgPaint)
 
-        val saveCount = canvas.save()
-        canvas.clipPath(cardClipPath)
-
         val bmp = artwork
-        if (bmp != null && !bmp.isRecycled) {
-            canvas.drawBitmap(bmp, artSrcRect, artDstRect, artPaint)
+        if (bmp != null && !bmp.isRecycled && artPaint.shader != null) {
+            canvas.drawRoundRect(cardRect, cornerRadius, cornerRadius, artPaint)
         } else {
-            canvas.drawRect(cardRect, placeholderPaint)
+            canvas.drawRoundRect(cardRect, cornerRadius, cornerRadius, placeholderPaint)
             val glyphRadius = (if (style == Style.CONTINUE_WATCHING) 20f else 16f) * density
             canvas.drawCircle(cardRect.centerX(), cardRect.top + cardRect.height() * 0.40f, glyphRadius, glyphCirclePaint)
             canvas.drawPath(playPath, glyphPaint)
         }
 
         if (style == Style.CALENDAR && !current.available) {
-            canvas.drawRect(cardRect, unreleasedVeilPaint)
+            canvas.drawRoundRect(cardRect, cornerRadius, cornerRadius, unreleasedVeilPaint)
         }
 
-        canvas.drawRect(cardRect, scrimPaint)
+        canvas.drawRoundRect(cardRect, cornerRadius, cornerRadius, scrimPaint)
 
         if (style == Style.CONTINUE_WATCHING) {
             val badge = appBadge
-            if (badge != null && !badge.isRecycled) {
+            if (badge != null && !badge.isRecycled && badgeIconPaint.shader != null) {
                 val badgeRadius = 7.5f * density
                 canvas.drawRoundRect(badgeBgRect, badgeRadius, badgeRadius, badgeBgPaint)
                 canvas.drawRoundRect(badgeBgRect, badgeRadius, badgeRadius, badgeBorderPaint)
-                val badgeSave = canvas.save()
-                canvas.clipPath(badgeClipPath)
-                canvas.drawBitmap(badge, badgeSrcRect, badgeDstRect, artPaint)
-                canvas.restoreToCount(badgeSave)
+                val iconRadius = 6f * density
+                canvas.drawRoundRect(badgeIconRect, iconRadius, iconRadius, badgeIconPaint)
             }
 
             if (current.progress != null) {
@@ -465,8 +449,6 @@ class MediaCardView(
             canvas.drawText(ellipsizedSubtitle, titleX, subtitleBaseline, subtitlePaint)
         }
 
-        canvas.restoreToCount(saveCount)
-
         if (focused) {
             canvas.drawRoundRect(innerFocusRect, cornerRadius, cornerRadius, innerRingPaint)
             canvas.drawRoundRect(
@@ -481,6 +463,8 @@ class MediaCardView(
     }
 
     companion object {
+        private val MEDIUM_TYPEFACE: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        private val REGULAR_TYPEFACE: Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         const val CONTINUE_WIDTH_DP = 252
         const val CONTINUE_HEIGHT_DP = 142
         const val CALENDAR_WIDTH_DP = 210

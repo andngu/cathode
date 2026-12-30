@@ -1,9 +1,11 @@
 package dev.cathode.launcher.ui
 
 import android.content.Context
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
@@ -44,11 +46,8 @@ class AppTileView(
     private val innerFocusRect = RectF()
     private val iconRect = RectF()
     private val badgeRect = RectF()
-    private val cardClipPath = Path()
-    private val iconClipPath = Path()
     private val playPath = Path()
-    private val bitmapSrcRect = Rect()
-    private val bitmapDstRect = Rect()
+    private val shaderMatrix = Matrix()
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         this.style = Paint.Style.FILL
@@ -94,12 +93,12 @@ class AppTileView(
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = COLOR_TITLE
         textSize = (if (this@AppTileView.style == Style.HERO) 16f else 11.5f) * this@AppTileView.density
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        typeface = MEDIUM_TYPEFACE
     }
     private val badgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = COLOR_BADGE_TEXT
         textSize = 11.5f * this@AppTileView.density
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        typeface = MEDIUM_TYPEFACE
     }
 
     private var model: AppTileModel? = null
@@ -197,9 +196,6 @@ class AppTileView(
         val innerInset = inset + innerStrokeWidth * 0.5f
         innerFocusRect.set(innerInset, innerInset, w - innerInset, h - innerInset)
 
-        cardClipPath.reset()
-        cardClipPath.addRoundRect(cardRect, cornerRadius, cornerRadius, Path.Direction.CW)
-
         val scrimTop = cardRect.bottom - cardRect.height() * 0.56f
         scrimPaint.shader = LinearGradient(
             0f,
@@ -223,15 +219,17 @@ class AppTileView(
         ).toString()
         measuredTitleWidth = titlePaint.measureText(ellipsizedTitle)
 
-        if (current?.isWideBanner == true && current.artwork != null) {
+        if (current?.isWideBanner == true && current.artwork != null && !current.artwork.isRecycled) {
             val bmp = current.artwork
-            bitmapSrcRect.set(0, 0, bmp.width, bmp.height)
-            bitmapDstRect.set(
-                cardRect.left.toInt(),
-                cardRect.top.toInt(),
-                cardRect.right.toInt(),
-                cardRect.bottom.toInt(),
+            val shader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            shaderMatrix.reset()
+            shaderMatrix.setScale(
+                cardRect.width() / bmp.width.coerceAtLeast(1).toFloat(),
+                cardRect.height() / bmp.height.coerceAtLeast(1).toFloat(),
             )
+            shaderMatrix.postTranslate(cardRect.left, cardRect.top)
+            shader.setLocalMatrix(shaderMatrix)
+            bitmapPaint.shader = shader
         } else {
             val iconSize = if (style == Style.HERO) {
                 if (current?.item?.isInstalled == false) 52f * density else 60f * density
@@ -249,8 +247,6 @@ class AppTileView(
                 cardRect.top + 10f * density
             }
             iconRect.set(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize)
-            iconClipPath.reset()
-            iconClipPath.addRoundRect(iconRect, iconCornerRadius, iconCornerRadius, Path.Direction.CW)
 
             val cx = iconRect.centerX()
             val cy = iconRect.centerY()
@@ -261,14 +257,19 @@ class AppTileView(
             playPath.lineTo(cx - tri * 0.65f, cy + tri)
             playPath.close()
 
-            if (current?.artwork != null) {
-                bitmapSrcRect.set(0, 0, current.artwork.width, current.artwork.height)
-                bitmapDstRect.set(
-                    iconRect.left.toInt(),
-                    iconRect.top.toInt(),
-                    iconRect.right.toInt(),
-                    iconRect.bottom.toInt(),
+            val bmp = current?.artwork
+            if (bmp != null && !bmp.isRecycled) {
+                val shader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                shaderMatrix.reset()
+                shaderMatrix.setScale(
+                    iconRect.width() / bmp.width.coerceAtLeast(1).toFloat(),
+                    iconRect.height() / bmp.height.coerceAtLeast(1).toFloat(),
                 )
+                shaderMatrix.postTranslate(iconRect.left, iconRect.top)
+                shader.setLocalMatrix(shaderMatrix)
+                bitmapPaint.shader = shader
+            } else {
+                bitmapPaint.shader = null
             }
         }
 
@@ -290,28 +291,19 @@ class AppTileView(
         bgPaint.color = if (focused) COLOR_BG_FOCUSED else COLOR_BG_IDLE
         canvas.drawRoundRect(cardRect, cornerRadius, cornerRadius, bgPaint)
 
-        if (current.isWideBanner && current.artwork != null) {
-            val saveCount = canvas.save()
-            canvas.clipPath(cardClipPath)
-            canvas.drawBitmap(current.artwork, bitmapSrcRect, bitmapDstRect, bitmapPaint)
-            canvas.drawRect(cardRect, scrimPaint)
+        if (current.isWideBanner && current.artwork != null && bitmapPaint.shader != null) {
+            canvas.drawRoundRect(cardRect, cornerRadius, cornerRadius, bitmapPaint)
+            canvas.drawRoundRect(cardRect, cornerRadius, cornerRadius, scrimPaint)
             val tx = cardRect.left + (if (style == Style.HERO) 14f else 8f) * density
             val fm = titlePaint.fontMetrics
             val ty = cardRect.bottom - (if (style == Style.HERO) 12f else 6f) * density - fm.descent
             canvas.drawText(ellipsizedTitle, tx, ty, titlePaint)
-            canvas.restoreToCount(saveCount)
         } else {
-            val saveCount = canvas.save()
-            canvas.clipPath(cardClipPath)
             tintPaint.color = accentWashColor
-            canvas.drawRect(cardRect, tintPaint)
-            canvas.restoreToCount(saveCount)
+            canvas.drawRoundRect(cardRect, cornerRadius, cornerRadius, tintPaint)
 
-            if (current.item.isInstalled && current.artwork != null) {
-                val iconSave = canvas.save()
-                canvas.clipPath(iconClipPath)
-                canvas.drawBitmap(current.artwork, bitmapSrcRect, bitmapDstRect, bitmapPaint)
-                canvas.restoreToCount(iconSave)
+            if (current.item.isInstalled && current.artwork != null && bitmapPaint.shader != null) {
+                canvas.drawRoundRect(iconRect, iconCornerRadius, iconCornerRadius, bitmapPaint)
             } else {
                 placeholderCirclePaint.color = current.accentColor
                 canvas.drawCircle(
@@ -351,6 +343,7 @@ class AppTileView(
     }
 
     companion object {
+        private val MEDIUM_TYPEFACE: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         private const val COLOR_BG_BASE = 0xFF090B10.toInt()
         private const val COLOR_BG_IDLE = 0xFF141821.toInt()
         private const val COLOR_BG_FOCUSED = 0xFF1C2333.toInt()
