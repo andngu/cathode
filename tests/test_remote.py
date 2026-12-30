@@ -3046,16 +3046,22 @@ async def test_goodnight_macro_recovery_and_user_interruption(tmp_path: Path, in
         return web.json_response({"playing": False, "available": True})
 
     hooks = []
+    overlays = []
 
     async def blank(request):
         assert "Authorization" not in request.headers
         hooks.append(await request.json())
         return web.Response(status=204)
 
+    async def overlay(request):
+        overlays.append(await request.json())
+        return web.json_response({"ok": True})
+
     app = web.Application()
     app.router.add_get("/events", events)
     app.router.add_get("/playback", playback)
     app.router.add_post("/blank", blank)
+    app.router.add_post("/overlay", overlay)
     config = tmp_path / "cartographer.json"
     macros = tmp_path / "macros"
     (macros / ".history").mkdir(parents=True)
@@ -3106,6 +3112,8 @@ async def test_goodnight_macro_recovery_and_user_interruption(tmp_path: Path, in
             assert current.read_text() == (broken if interrupt else working)
             assert previous.read_text() == (working if interrupt else broken)
             assert (tmp_path / "navgraph.json.cartographer.bak").exists()
+            assert any(o.get("visible") is True for o in overlays), overlays
+            assert overlays[-1].get("visible") is False, overlays
 
 
 def test_watchlist_mcp_controls_survive_restart_and_respect_history_off(tmp_path: Path) -> None:

@@ -41,6 +41,8 @@ priv struct CartographerConfig {
     blank_webhook: str = ""
     blank_timeout_ms: u64 = 5_000u64
     blank_settle_ms: u64 = 1_000u64
+    /// Show the OLED-friendly Goodnight loader overlay while Cartographer runs.
+    overlay: bool = true
     sleep_after: bool = true
     /// Undo the pass when it leaves this many percent fewer usable graph edges.
     max_graph_loss_pct: u64 = 25u64
@@ -117,6 +119,7 @@ priv fn cartographer_normalize(cfg: CartographerConfig) -> Result<CartographerCo
         blank_webhook: cfg.blank_webhook.clone(),
         blank_timeout_ms: carto_clamp(cfg.blank_timeout_ms, CARTO_MIN_STEP_MS, CARTO_MAX_STEP_MS),
         blank_settle_ms: std.num.min(cfg.blank_settle_ms, CARTO_MAX_BLANK_SETTLE_MS),
+        overlay: cfg.overlay,
         sleep_after: cfg.sleep_after,
         max_graph_loss_pct: std.num.min(cfg.max_graph_loss_pct, 100u64),
         routes,
@@ -204,6 +207,8 @@ priv shareable service CartographerRig {
     /// Empty when the TV is awake and quiet, else why the pass must not start. Pauses playback.
     fn prepare() -> str
     fn blank(url: str, timeout_ms: u64) -> bool
+    /// Best-effort full-screen Goodnight progress overlay on Bridge.
+    fn overlay(visible: bool, status: str, step: u64, total: u64)
     /// Runs one script. A person's remote activity stops it with `aborted_by_user`.
     fn eval(code: str, args_json: str, timeout_ms: u64) -> str
     /// A person used a physical remote since the pass began.
@@ -244,6 +249,16 @@ priv layer CartographerRigLive(
             })
         let response = http.Client.execute(request) ?? return false
         response.is_ok()
+    }
+
+    fn overlay(visible: bool, status: str, step: u64, total: u64) {
+        if tv.direct.url.is_empty() || tv.direct.token.is_empty() { return }
+        let body = if visible {
+            "{\"visible\":true,\"title\":\"Goodnight\",\"status\":${std.json.encode(status)},\"step\":$step,\"total\":$total}"
+        } else {
+            r#"{"visible":false}"#
+        }
+        let _ = direct_exchange(tv.direct, "/overlay", body, 1_500u64)
     }
 
     fn eval(code: str, args_json: str, timeout_ms: u64) -> str {
@@ -307,8 +322,35 @@ priv fn carto_stop_outcome(reply: str) -> Option<str> {
     }
 }
 
-/// Runs the pass: optional blanking, then each configured route and macro, then the graph
-/// safety check, then KEYCODE_SLEEP unless a person interrupted.
+priv fn carto_human_label(raw: str) -> str {
+    let words: Vec<str> = []
+    let n = raw.len()
+    let start = 0u64
+    let i = 0u64
+    while i <= n {
+        let sep = i == n || raw.byte(i) == '_' || raw.byte(i) == '-' || raw.byte(i) == ' '
+        if sep {
+            if i > start {
+                let first = std.text.upper(raw[start..start + 1u64].clone())
+                let rest = if i > start + 1u64 { raw[start + 1u64..i].clone() } else { "" }
+                words.push("$first$rest")
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if words.is_empty() { raw } else { std.text.join(words, " ") }
+}
+
+priv fn carto_macro_status(m: CartographerMacro) -> str {
+    if m.name == "open_app" && m.args.contains("dev.cathode.launcher") {
+        return "Returning to Cathode..."
+    }
+    "Verifying ${carto_human_label(m.name)}..."
+}
+
+/// Runs the pass: optional overlay and blanking, then each configured route and macro, then the
+/// graph safety check, then sleep unless a person interrupted.
 priv fn run_cartographer_job(
     cfg: CartographerConfig,
     macro_dir: str,
@@ -340,6 +382,17 @@ priv fn run_cartographer_job(
         return report
     }
 
+    let total_steps = cfg.routes.len() + cfg.macros.len()
+    let step_num = 0u64
+    if cfg.overlay {
+        CartographerRig.overlay(true, "Preparing nightly check...", 0u64, total_steps)
+    }
+    defer {
+        if cfg.overlay {
+            CartographerRig.overlay(false, "", 0u64, 0u64)
+        }
+    }
+
     // A failed blanking hook is optional and never changes the configured navigation plan.
     let blanked = false
     if !cfg.blank_webhook.is_empty() {
@@ -349,7 +402,7 @@ priv fn run_cartographer_job(
             let r = carto_guarded_eval(code, "{}", cfg.blank_timeout_ms, deadline)
             if carto_stop_outcome(r) is .Some(o) {
                 report.outcome = o
-                return finish_cartographer(cfg, move report)
+                return finish_cartographer(cfg, total_steps, move report)
             }
             blanked = !carto_failed(r)
         }
@@ -369,6 +422,10 @@ priv fn run_cartographer_job(
         if CartographerRig.user_active() {
             report.outcome = "aborted"
             break
+        }
+        step_num += 1u64
+        if cfg.overlay {
+            CartographerRig.overlay(true, "Charting ${carto_human_label(route.target)}...", step_num, total_steps)
         }
         let args = std.json.encode(CartographerRouteArgs {
             target: route.target.clone(), app: route.app.clone(),
@@ -390,6 +447,10 @@ priv fn run_cartographer_job(
         if CartographerRig.user_active() {
             report.outcome = "aborted"
             break
+        }
+        step_num += 1u64
+        if cfg.overlay {
+            CartographerRig.overlay(true, carto_macro_status(m), step_num, total_steps)
         }
         let .Some(code) = macro_load_in(macro_dir, m.name) else {
             report.macros_failed += 1u64
@@ -435,16 +496,23 @@ priv fn run_cartographer_job(
             flush_navgraph_store(mut g)
         }
     }
-    finish_cartographer(cfg, move report)
+    finish_cartographer(cfg, total_steps, move report)
 }
 
 /// Sleeps the TV when the pass finished or ran out of time. A person's activity, even in the last
 /// moment, means no key at all.
-priv fn finish_cartographer(cfg: CartographerConfig, move report: CartographerReport) -> CartographerReport
+priv fn finish_cartographer(
+    cfg: CartographerConfig,
+    total_steps: u64,
+    move report: CartographerReport,
+) -> CartographerReport
     needs { CartographerRig } {
     if CartographerRig.user_active() {
         report.outcome = "aborted"
     } else if (report.outcome == "completed" || report.outcome == "timeout") && cfg.sleep_after {
+        if cfg.overlay {
+            CartographerRig.overlay(true, "Putting TV to sleep...", total_steps, total_steps)
+        }
         report.slept = CartographerRig.sleep_tv()
     }
     report
@@ -512,4 +580,7 @@ test "cartographer: activity just after Goodnight cancels before the next poll" 
     assert should_rollback_graph(5, 3, 25)
     assert !should_rollback_graph(8, 6, 25)
     assert !should_rollback_graph(2, 1, 25)
+    assert carto_human_label("nuvio_search") == "Nuvio Search"
+    assert carto_human_label("open-app") == "Open App"
+    assert carto_macro_status(CartographerMacro { name: "open_app", args: r#"{"pkg":"dev.cathode.launcher"}"# }) == "Returning to Cathode..."
 }

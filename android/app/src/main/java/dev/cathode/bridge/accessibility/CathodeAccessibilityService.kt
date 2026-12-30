@@ -66,12 +66,18 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
     private lateinit var screenshotExecutor: ExecutorService
     private lateinit var screenshotCapturer: ScreenshotCapturer
     private lateinit var mediaPlaybackController: MediaPlaybackController
+    private lateinit var overlayController: GoodnightOverlayController
     private lateinit var serviceScope: CoroutineScope
 
     private val nodeRegistry = NodeRegistry()
     private val eventHub = EventHub()
     private val goodnightKeyFilter = GoodnightKeyFilter(
-        publishEvent = { type -> eventHub.publish(type = type) },
+        publishEvent = { type ->
+            if (type == EventHub.TYPE_USER_ACTIVITY && ::overlayController.isInitialized) {
+                overlayController.hide(animate = false)
+            }
+            eventHub.publish(type = type)
+        },
     )
 
     // During launcher animations new events can interrupt Android's default
@@ -100,6 +106,7 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
             Thread(runnable, "cathode-shot-worker").apply { isDaemon = true }
         }
         screenshotCapturer = ScreenshotCapturer(this, screenshotExecutor)
+        overlayController = GoodnightOverlayController(this)
         mediaPlaybackController = MediaPlaybackController(applicationContext)
         mediaPlaybackController.startListening { state, pkg ->
             eventHub.publish(
@@ -269,6 +276,13 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         }
     }
 
+    override suspend fun updateOverlay(state: ValidatedOverlayState): Boolean {
+        if (!::overlayController.isInitialized) return false
+        return withContext(Dispatchers.Main) {
+            overlayController.update(state)
+        }
+    }
+
     private fun obtainBestActiveRoot(afterKey: Boolean): AccessibilityNodeInfo? {
         val activeRoot = try {
             if (Build.VERSION.SDK_INT >= 33 && (afterKey || SystemClock.uptimeMillis() < prefetchUntilMs)) {
@@ -360,7 +374,12 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
                 port = targetPort,
                 backend = this,
                 tokenProvider = { configStore.loadToken() },
-                onWsClientCountChanged = { count -> BridgeRuntime.setActiveWsClients(count) },
+                onWsClientCountChanged = { count ->
+                    BridgeRuntime.setActiveWsClients(count)
+                    if (count == 0 && ::overlayController.isInitialized) {
+                        overlayController.hide(animate = false)
+                    }
+                },
                 bridgePackageName = packageName,
             )
             newServer.start()
@@ -388,6 +407,9 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         waitingHost: String? = null,
         waitingPort: Int? = null,
     ) {
+        if (::overlayController.isInitialized) {
+            overlayController.hide(animate = false)
+        }
         goodnightKeyFilter.reset()
         updateKeyEventFiltering(false)
         stopServerOnlyLocked()
@@ -409,6 +431,9 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
 
     private fun teardown() {
         unregisterNetworkObserver()
+        if (::overlayController.isInitialized) {
+            overlayController.hide(animate = false)
+        }
         if (::serviceScope.isInitialized) {
             serviceScope.cancel()
         }

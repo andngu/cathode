@@ -1,8 +1,10 @@
 package dev.cathode.bridge.server
 
 import dev.cathode.bridge.accessibility.IntentLauncher
+import dev.cathode.bridge.accessibility.OverlayRequestValidator
 import dev.cathode.bridge.accessibility.ScreenshotCapturer
 import dev.cathode.bridge.accessibility.ScreenshotOutcome
+import dev.cathode.bridge.accessibility.ValidatedOverlayState
 import dev.cathode.bridge.config.BindAddressResult
 import dev.cathode.bridge.config.BindAddressValidator
 import dev.cathode.bridge.config.TokenGenerator
@@ -22,6 +24,7 @@ import dev.cathode.bridge.model.IntentRequestDto
 import dev.cathode.bridge.model.IntentResponseDto
 import dev.cathode.bridge.model.LaunchRequestDto
 import dev.cathode.bridge.model.NodeAction
+import dev.cathode.bridge.model.OverlayRequestDto
 import dev.cathode.bridge.model.PlaybackStateDto
 import dev.cathode.bridge.model.ScreenshotResponseDto
 import dev.cathode.bridge.model.SeekRequestDto
@@ -80,6 +83,7 @@ interface BridgeBackend {
     suspend fun captureScreenshot(maxWidth: Int?): ScreenshotOutcome
     suspend fun getPlayback(): PlaybackStateDto
     suspend fun seekTo(positionMs: Long): Boolean
+    suspend fun updateOverlay(state: ValidatedOverlayState): Boolean = false
     val events: SharedFlow<AccessibilityBridgeEvent>
 
     /**
@@ -322,6 +326,36 @@ fun Application.configureBridgeModule(
             }
 
             val ok = backend.seekTo(request.positionMs)
+            call.respond(HttpStatusCode.OK, ActionResponseDto(ok = ok))
+        }
+
+        post("/overlay") {
+            val rawBody = try {
+                call.receiveText()
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            if (rawBody.length > BridgeHttpServer.MAX_ACTION_BODY_BYTES) {
+                call.respond(HttpStatusCode.PayloadTooLarge, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            val request = try {
+                BridgeJson.instance.decodeFromString<OverlayRequestDto>(rawBody)
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            val validated = OverlayRequestValidator.validate(request)
+            if (validated == null) {
+                call.respond(HttpStatusCode.BadRequest, ActionResponseDto(ok = false))
+                return@post
+            }
+
+            val ok = backend.updateOverlay(validated)
             call.respond(HttpStatusCode.OK, ActionResponseDto(ok = ok))
         }
 

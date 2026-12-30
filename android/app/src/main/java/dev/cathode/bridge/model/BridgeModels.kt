@@ -34,6 +34,18 @@ data class SeekRequestDto(
 )
 
 @Serializable
+data class OverlayRequestDto(
+    val visible: Boolean,
+    val title: String? = null,
+    val status: String? = null,
+    val step: Int? = null,
+    val total: Int? = null,
+    val progress: Float? = null,
+    val hint: String? = null,
+    val ttlMs: Long? = null,
+)
+
+@Serializable
 data class AppInfoDto(
     val packageName: String,
     val label: String,
