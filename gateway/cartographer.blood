@@ -10,6 +10,8 @@ priv const CARTO_MIN_STEP_MS: u64 = 500u64
 priv const CARTO_MAX_STEP_MS: u64 = 20_000u64
 priv const CARTO_MAX_BLANK_SETTLE_MS: u64 = 10_000u64
 priv const CARTO_POLL_MS: i64 = 250i64
+priv const CARTO_SLEEP_WAIT_MS: u64 = 2_000u64
+priv const CARTO_POWER_WAIT_MS: u64 = 4_000u64
 
 @derive(std.Json)
 priv struct CartographerRoute {
@@ -206,7 +208,7 @@ priv shareable service CartographerRig {
     fn eval(code: str, args_json: str, timeout_ms: u64) -> str
     /// A person used a physical remote since the pass began.
     fn user_active() -> bool
-    /// Sends KEYCODE_SLEEP. Never POWER, which toggles.
+    /// Sends KEYCODE_SLEEP, falling back to KEYCODE_POWER only while the TV still confirms it is awake.
     fn sleep_tv() -> bool
 }
 
@@ -251,8 +253,36 @@ priv layer CartographerRigLive(
     fn user_active() -> bool { carto_interrupted(tv.events, since_activity) }
 
     fn sleep_tv() -> bool {
-        provide { NativeRemote(tv.session) } { ok(RemoteClient.send_keys(["SLEEP"], 40, 1_000)) }
+        provide { NativeRemote(tv.session) } { carto_sleep_remote(tv.events, since_activity) }
     }
+}
+
+priv fn wait_power_off_unless_interrupted(
+    events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>,
+    since_activity: u64,
+    ms: u64,
+) -> bool needs { RemoteClient, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1_000_000u64
+    while !reports_power(false) {
+        if carto_interrupted(events, since_activity) { return false }
+        if remaining(end) == 0u64 || !pause_ms(100) { return false }
+    }
+    true
+}
+
+/// Sends KEYCODE_SLEEP first; only falls back to KEYCODE_POWER when no physical user activity
+/// occurred and the TV still confirms it is connected and awake (for devices such as Onn 4K Pro
+/// whose `virtual-remote.kl` omits KEYCODE_SLEEP).
+priv fn carto_sleep_remote(
+    events: std.sync.Shared<std.sync.Mutex<BridgeEvents>>,
+    since_activity: u64,
+) -> bool needs { RemoteClient, std.sys.Clock } {
+    if carto_interrupted(events, since_activity) || !reports_power(true) { return false }
+    if !ok(RemoteClient.send_keys(["SLEEP"], 40, 1_000)) { return false }
+    if wait_power_off_unless_interrupted(events, since_activity, CARTO_SLEEP_WAIT_MS) { return true }
+    if carto_interrupted(events, since_activity) || !reports_power(true) { return false }
+    if !ok(RemoteClient.send_keys(["POWER"], 40, 1_000)) { return false }
+    wait_power_off_unless_interrupted(events, since_activity, CARTO_POWER_WAIT_MS)
 }
 
 // ----------------------------------------------------------------------------

@@ -152,3 +152,28 @@ test "timers: bedtime follows the local clock when it changes" {
         assert local_time_text(second) == "2026-03-08T23:00:00-07:00"
     }
 }
+
+priv fn try_carto_sleep(move start: TimerTv, interrupted: bool) -> (bool, str) {
+    let tv = std.sync.Shared.new_mutex(move start)
+    defer std.sync.Shared.release_mutex(move tv)
+    let events = std.sync.Shared.new_mutex(BridgeEvents { online: true })
+    defer std.sync.Shared.release_mutex(move events)
+    let _ = record_special_event(events, r#"{"type":"TYPE_VIEW_FOCUSED","text":"remote.goodnight"}"#)
+    let since = std.sync.Shared.with_mutex(events) { s => s.activity_at_goodnight }
+    if interrupted {
+        let _ = record_special_event(events, r#"{"type":"user.activity"}"#)
+    }
+    let slept = provide { std.sys.Clock.Test, TimerTvLive(tv) } {
+        carto_sleep_remote(events, since)
+    }
+    let keys = std.sync.Shared.with_mutex(tv) { t => std.text.join(t.keys, " ") }
+    (slept, keys)
+}
+
+test "cartographer: sleep falls back to POWER only when TV ignores SLEEP and user is inactive" {
+    assert try_carto_sleep(TimerTv {}, false) == (true, "SLEEP")
+    assert try_carto_sleep(TimerTv { obeys_sleep: false }, false) == (true, "SLEEP POWER")
+    assert try_carto_sleep(TimerTv { obeys_sleep: false }, true) == (false, "")
+    assert try_carto_sleep(TimerTv { power: false }, false) == (false, "")
+    assert try_carto_sleep(TimerTv { connected: false }, false) == (false, "")
+}

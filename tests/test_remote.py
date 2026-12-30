@@ -3088,6 +3088,12 @@ async def test_goodnight_macro_recovery_and_user_interruption(tmp_path: Path, in
             assert hooks == [{"device": "default"}]
             if interrupt:
                 await stream.send_json({"type": "user.activity"})
+            else:
+                for _ in range(150):
+                    if _pressed(session, RemoteKeyCode.KEYCODE_SLEEP):
+                        tv.send_power(session, False)
+                        break
+                    await asyncio.sleep(0.02)
             for _ in range(150):
                 if any("cartographer default:" in line for line in gw.stderr_lines):
                     break

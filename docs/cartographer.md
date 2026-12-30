@@ -21,7 +21,7 @@ As an alternative to the webhook, `blank_macro` names a local saved macro to run
 
 A busy gateway skips the pass. Otherwise the job holds the shared evaluation lock, checks power, pauses active playback and verifies the pause. It saves the graph beside the original as `navgraph.json.cartographer.bak`. The usual `tv.go_to` drift detection and replanning apply to route probes. Losing at least two usable edges and more than `max_graph_loss_pct` (default 25 percent) restores the pre-pass graph. If a macro fails, the job tests its previous revision and restores it only on success. The displaced revision remains in `.history/<name>.prev.lua`.
 
-By default the gateway sends SLEEP when done or out of time. A physical input event or loss of the event stream cancels the run and suppresses Sleep. Commands already sent cannot be recalled. The gateway logs the result and counts for each pass.
+By default the gateway sends `KEYCODE_SLEEP` when done or out of time; if the TV ignores `SLEEP` and still reports `connected: true` and `power: true` with no user activity, it falls back to `KEYCODE_POWER` (needed on devices like the Onn 4K Pro whose `virtual-remote.kl` omits `SLEEP`). A physical input event or loss of the event stream cancels the run and suppresses Sleep/Power. Commands already sent cannot be recalled. The gateway logs the result and counts for each pass.
 
 ## Android Bridge setup
 
