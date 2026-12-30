@@ -14,6 +14,8 @@ priv const MIRROR_MAX_WS_FRAME: u64 = 4_194_324u64
 priv const MIRROR_MAX_TV_TX: u64 = 4_194_304u64
 priv const MIRROR_MAX_WS_TX: u64 = 65_536u64
 priv const MIRROR_MAX_HTTP_HEAD: u64 = 8_192u64
+priv const MIRROR_MAX_CONTROL_BODY: u64 = 4_096u64
+priv const MIRROR_MAX_CONTROL_WS_TX: u64 = 262_144u64
 priv const MIRROR_IDR_COOLDOWN_NS: u64 = 400_000_000u64
 priv const MIRROR_POLL_TIMEOUT_NS: u64 = 250_000_000u64
 priv const MIRROR_TOKEN_LISTENER: u64 = 1u64
@@ -98,6 +100,186 @@ priv struct BridgeMirrorTvStartBody {
     height: u64,
     fps: u64,
     bitrate_bps: u64,
+}
+
+priv struct MirrorControlCommand {
+    r#type: str = "",
+    device: str = "",
+    key: str = "",
+    text: str = "",
+    submit: bool = false,
+    x: f64 = -1.0,
+    y: f64 = -1.0,
+    target: str = "",
+}
+
+@derive(std.Json)
+priv struct BridgeTapBody {
+    x: f64,
+    y: f64,
+}
+
+@derive(std.Json)
+priv struct BridgeLaunchBody {
+    target: str,
+}
+
+priv fn mirror_json_f64(obj: std.json.Value, key: str) -> f64 {
+    let v = obj.get(key) ?? return -1.0
+    match v.as_f64() {
+        .Some(f) => f,
+        .None => match v.as_i64() {
+            .Some(i) => i.to_f64(),
+            .None => -1.0,
+        },
+    }
+}
+
+priv fn mirror_parse_control_json(raw: str) -> Option<MirrorControlCommand> {
+    let doc = std.json.Value.parse(raw) ?? return .None
+    let t = (doc.get("type") ?? .Null).as_str() ?? return .None
+    let device = (doc.get("device") ?? .Null).as_str() ?? ""
+    let key = (doc.get("key") ?? .Null).as_str() ?? ""
+    let text = (doc.get("text") ?? .Null).as_str() ?? ""
+    let submit = (doc.get("submit") ?? .Null).as_bool() ?? false
+    let x = mirror_json_f64(doc, "x")
+    let y = mirror_json_f64(doc, "y")
+    let target = (doc.get("target") ?? .Null).as_str() ?? ""
+    .Some(MirrorControlCommand {
+        r#type: t,
+        device,
+        key,
+        text,
+        submit,
+        x,
+        y,
+        target,
+    })
+}
+
+priv fn mirror_check_bearer(head: [u8], expected_token: str) -> bool {
+    let auths = mirror_http_header_values(head, "Authorization")
+    if auths.len() != 1u64 { return false }
+    let a = auths[0u64]
+    if !a.starts_with("Bearer ") { return false }
+    let provided = a[7u64..a.len()]
+    std.crypto.ct_eq(provided, expected_token)
+}
+
+priv fn mirror_query_param(target: str, key: str) -> str {
+    let q = std.text.find_byte_in(target, 0u64, target.len(), '?')
+    if q >= target.len() || q + 1u64 >= target.len() { return "" }
+    let qs = target[(q + 1u64)..target.len()].clone()
+    let parts = qs.split("&")
+    let prefix = "${key}="
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.starts_with(prefix) {
+            return p[prefix.len()..p.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn mirror_parse_content_length(head: [u8]) -> Option<u64> {
+    if !mirror_http_header_values(head, "Transfer-Encoding").is_empty() { return .None }
+    let cls = mirror_http_header_values(head, "Content-Length")
+    if cls.len() != 1u64 { return .None }
+    let s = cls[0u64].trim()
+    if s.is_empty() || s.len() > 10u64 { return .None }
+    let val: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        val = val * 10u64 + (b - '0').to_u64()
+    }
+    .Some(val)
+}
+
+priv fn mirror_exec_control(tv: TvDevice, cmd: MirrorControlCommand) -> (bool, str)
+    needs { atv.Tls, std.sys.Clock, http.Client } {
+    if cmd.r#type == "key" {
+        let .Some(code) = atv.keycode(cmd.key) else {
+            return (false, failure("invalid_key"))
+        }
+        if !tv.paired { return (false, failure("device_unpaired")) }
+        let resp = issue(tv.session, [.Key(code)], 0u64, 1_500u64)
+        return (ok(resp), resp)
+    }
+    if cmd.r#type == "text" {
+        if !valid_input(cmd.text, 512u64, true) {
+            return (false, failure("invalid_arguments"))
+        }
+        if !tv.paired { return (false, failure("device_unpaired")) }
+        let cmds: Vec<atv.Command> = [.Text(cmd.text.clone())]
+        if cmd.submit { cmds.push(.Key(66i32)) }
+        let resp = issue(tv.session, cmds, 40u64, 2_000u64)
+        return (ok(resp), resp)
+    }
+    if cmd.r#type == "tap" {
+        if cmd.x < 0.0 || cmd.x > 1.0 || cmd.y < 0.0 || cmd.y > 1.0 {
+            return (false, failure("invalid_coordinates"))
+        }
+        let body = std.json.encode(BridgeTapBody { x: cmd.x, y: cmd.y })
+        let resp = direct_exchange(tv.direct, "/tap", body, 2_000u64)
+        return (ok(resp), resp)
+    }
+    if cmd.r#type == "launch" {
+        if !valid_target(cmd.target) {
+            return (false, failure("invalid_arguments"))
+        }
+        if !tv.direct.url.is_empty() && !cmd.target.contains(":") {
+            let body = std.json.encode(BridgeLaunchBody { target: cmd.target.clone() })
+            let resp = direct_exchange(tv.direct, "/launch", body, 2_500u64)
+            if ok(resp) { return (true, resp) }
+            if !tv.paired { return (false, resp) }
+        }
+        if !tv.paired { return (false, failure("device_unpaired")) }
+        let resp = issue(tv.session, [.Launch(cmd.target.clone())], 0u64, 2_000u64)
+        return (ok(resp), resp)
+    }
+    if cmd.r#type == "state" {
+        return (true, atv.state_json(tv.session))
+    }
+    if cmd.r#type == "apps" {
+        let raw = direct_exchange(tv.direct, "/apps", "", 3_000u64)
+        let trimmed = raw.trim()
+        if trimmed.starts_with("[") {
+            return (true, "{\"ok\":true,\"apps\":${trimmed}}")
+        }
+        return (false, raw)
+    }
+    (false, failure("invalid_action"))
+}
+
+priv fn mirror_handle_ws_control(
+    tv: TvDevice,
+    text_slice: [u8],
+    mut poll: std.sys.Poller,
+    ws_fd: i32,
+    mut ws_tx: std.bytes.Bytes,
+    mut ws_watch_write: bool,
+) -> bool needs { atv.Tls, std.sys.Clock, http.Client, std.sys.Poll, std.sys.Net } {
+    let .Ok(raw) = try std.bytes.to_str(text_slice) else { return true }
+    let .Some(cmd) = mirror_parse_control_json(raw) else { return true }
+    let action = cmd.r#type.clone()
+    let (res_ok, payload) = mirror_exec_control(tv, cmd)
+    let reply = if action == "apps" {
+        "{\"type\":\"apps\",\"payload\":$payload}"
+    } else if action == "state" {
+        "{\"type\":\"state\",\"payload\":$payload}"
+    } else if action == "key" {
+        if res_ok { return true }
+        "{\"type\":\"control_result\",\"action\":\"key\",\"ok\":false,\"payload\":$payload}"
+    } else {
+        let ok_str = if res_ok { "true" } else { "false" }
+        "{\"type\":\"control_result\",\"action\":${std.json.encode(action)},\"ok\":$ok_str,\"payload\":$payload}"
+    }
+    if ws_tx.len() + reply.len() + 16u64 <= MIRROR_MAX_CONTROL_WS_TX {
+        http.ws_encode_frame_into(mut ws_tx, true, http.WS_OPCODE_TEXT, reply, .None)
+        return mirror_flush_buf(mut poll, ws_fd, MIRROR_TOKEN_WS, mut ws_tx, mut ws_watch_write)
+    }
+    true
 }
 
 priv fn resolve_mirror_port(gateway_port: u16) -> Option<u16> needs { std.sys.Env } {
@@ -576,9 +758,10 @@ priv fn mirror_stopped(stop: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
 priv fn mirror_relay_loop(
     ws_fd: i32,
     tv_fd: i32,
+    tv: TvDevice,
     mut ws_rx: std.bytes.Bytes,
     stop: std.sync.Shared<std.sync.Mutex<bool>>,
-) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
+) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc, atv.Tls, http.Client } {
     let .Ok(poll) = try std.sys.Poll.open() else { return "poll_open_failed" }
     defer { let _ = try std.sys.Poll.close(mut poll) }
 
@@ -690,6 +873,24 @@ priv fn mirror_relay_loop(
                                         mut_stopped = true
                                     }
                                 }
+                            }
+                        }
+                        http.WS_OPCODE_TEXT => {
+                            if !fin {
+                                end_reason = "ws_bad_frag"
+                                alive = false
+                                mut_stopped = true
+                            } else if !mirror_handle_ws_control(
+                                tv,
+                                ws_rx.view_range(payload_off, payload_off + payload_len),
+                                mut poll,
+                                ws_fd,
+                                mut ws_tx,
+                                mut ws_watch_write,
+                            ) {
+                                end_reason = "ws_flush_error"
+                                alive = false
+                                mut_stopped = true
                             }
                         }
                         http.WS_OPCODE_PING => {
@@ -952,9 +1153,10 @@ priv fn mirror_forward_tv_cmir(
 priv fn mirror_relay_tv_to_pc_loop(
     ws_fd: i32,
     tv_fd: i32,
+    tv: TvDevice,
     mut ws_rx: std.bytes.Bytes,
     stop: std.sync.Shared<std.sync.Mutex<bool>>,
-) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
+) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc, atv.Tls, http.Client } {
     let .Ok(poll) = try std.sys.Poll.open() else { return "poll_open_failed" }
     defer { let _ = try std.sys.Poll.close(mut poll) }
 
@@ -1002,6 +1204,20 @@ priv fn mirror_relay_tv_to_pc_loop(
                                         }
                                     }
                                 }
+                            }
+                        }
+                        http.WS_OPCODE_TEXT => {
+                            if !mirror_handle_ws_control(
+                                tv,
+                                ws_rx.view_range(payload_off, payload_off + payload_len),
+                                mut poll,
+                                ws_fd,
+                                mut ws_tx,
+                                mut ws_watch_write,
+                            ) {
+                                end_reason = "ws_flush_error"
+                                alive = false
+                                ctrl_stop = true
                             }
                         }
                         http.WS_OPCODE_PING => {
@@ -1129,7 +1345,7 @@ priv fn mirror_handle_ws(
     tvs: Vec<TvDevice>,
     mut ws_rx: std.bytes.Bytes,
     stop: std.sync.Shared<std.sync.Mutex<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.sys.Stdio, std.os.Libc } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.sys.Stdio, std.os.Libc, atv.Tls } {
     let deadline = std.sys.Clock.now() + MIRROR_ROUTE_ACCEPT_TIMEOUT_MS * 1_000_000u64
     let .Some(cmd) = mirror_read_start_command(ws_fd, mut ws_rx, deadline) else {
         let _ = mirror_send_ws_text(ws_fd, r#"{"type":"error","error":"invalid_start"}"#, deadline)
@@ -1232,11 +1448,11 @@ priv fn mirror_handle_ws(
 
     if is_tv_to_pc {
         std.sys.Stdio.eprintln("cathode: mirror session started for ${tvs[idx].name} [tv_to_pc] (${cmd.codec} ${cmd.width}x${cmd.height}@${cmd.fps} ${cmd.bitrate_bps}bps)")
-        let reason = mirror_relay_tv_to_pc_loop(ws_fd, tv_fd, mut ws_rx, stop)
+        let reason = mirror_relay_tv_to_pc_loop(ws_fd, tv_fd, tvs[idx], mut ws_rx, stop)
         std.sys.Stdio.eprintln("cathode: mirror session ended for ${tvs[idx].name} [tv_to_pc] ($reason)")
     } else {
         std.sys.Stdio.eprintln("cathode: mirror session started for ${tvs[idx].name} (${cmd.codec} ${cmd.width}x${cmd.height}@${cmd.fps})")
-        let reason = mirror_relay_loop(ws_fd, tv_fd, mut ws_rx, stop)
+        let reason = mirror_relay_loop(ws_fd, tv_fd, tvs[idx], mut ws_rx, stop)
         std.sys.Stdio.eprintln("cathode: mirror session ended for ${tvs[idx].name} ($reason)")
     }
 }
@@ -1246,7 +1462,7 @@ priv fn mirror_handle_client(
     cfg: GatewayConfig,
     tvs: Vec<TvDevice>,
     stop: std.sync.Shared<std.sync.Mutex<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.sys.Stdio, std.os.Libc } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.sys.Stdio, std.os.Libc, atv.Tls } {
     defer mirror_close_raw(client_fd)
     let rx = std.bytes.Bytes.with_capacity(4096u64)
     let deadline = std.sys.Clock.now() + 5_000_000_000u64
@@ -1280,13 +1496,90 @@ priv fn mirror_handle_client(
         }
     }
     let parts = req_line.split(" ")
-    if parts.len() < 2u64 || parts[0u64] != "GET" {
-        mirror_send_http_text(client_fd, "405 Method Not Allowed", "text/plain", "GET required")
+    if parts.len() < 2u64 {
+        mirror_send_http_text(client_fd, "400 Bad Request", "text/plain", "invalid request line")
         return
     }
+    let method = parts[0u64].clone()
     let target = parts[1u64].clone()
     let q = std.text.find_byte_in(target, 0u64, target.len(), '?')
     let path = target[0u64..q].clone()
+
+    if path == "/api/state" || path == "/api/apps" {
+        if method != "GET" {
+            mirror_send_http_text(client_fd, "405 Method Not Allowed", "application/json", r#"{"ok":false,"error":"method_not_allowed"}"#)
+            return
+        }
+        if !mirror_check_bearer(head, cfg.token) {
+            mirror_send_http_text(client_fd, "401 Unauthorized", "application/json", r#"{"ok":false,"error":"unauthorized"}"#)
+            return
+        }
+        let dev = mirror_query_param(target, "device")
+        let .Some(idx) = device_index(tvs, dev) else {
+            mirror_send_http_text(client_fd, "404 Not Found", "application/json", r#"{"ok":false,"error":"unknown_device"}"#)
+            return
+        }
+        let action = if path == "/api/state" { "state" } else { "apps" }
+        let (_ok_res, body) = mirror_exec_control(tvs[idx], MirrorControlCommand { r#type: action })
+        mirror_send_http_text(client_fd, "200 OK", "application/json", body)
+        return
+    }
+
+    if path == "/api/control" {
+        if method != "POST" {
+            mirror_send_http_text(client_fd, "405 Method Not Allowed", "application/json", r#"{"ok":false,"error":"method_not_allowed"}"#)
+            return
+        }
+        if !mirror_check_bearer(head, cfg.token) {
+            mirror_send_http_text(client_fd, "401 Unauthorized", "application/json", r#"{"ok":false,"error":"unauthorized"}"#)
+            return
+        }
+        let .Some(content_len) = mirror_parse_content_length(head) else {
+            mirror_send_http_text(client_fd, "400 Bad Request", "application/json", r#"{"ok":false,"error":"invalid_content_length"}"#)
+            return
+        }
+        if content_len > MIRROR_MAX_CONTROL_BODY {
+            mirror_send_http_text(client_fd, "413 Payload Too Large", "application/json", r#"{"ok":false,"error":"payload_too_large"}"#)
+            return
+        }
+        if content_len == 0u64 {
+            mirror_send_http_text(client_fd, "400 Bad Request", "application/json", r#"{"ok":false,"error":"empty_body"}"#)
+            return
+        }
+        rx.consume(head_end)
+        let body_deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while rx.len() < content_len {
+            if std.sys.Clock.now() >= body_deadline {
+                mirror_send_http_text(client_fd, "408 Request Timeout", "application/json", r#"{"ok":false,"error":"timeout"}"#)
+                return
+            }
+            match mirror_read_raw(client_fd, mut rx, MIRROR_MAX_CONTROL_BODY) {
+                RelayIoStep.Moved { .. } => continue,
+                RelayIoStep.Blocked => { let _ = pause_ms(5u64); continue }
+                _ => return,
+            }
+        }
+        let .Ok(body_str) = try std.bytes.to_str(rx.view_range(0u64, content_len)) else {
+            mirror_send_http_text(client_fd, "400 Bad Request", "application/json", r#"{"ok":false,"error":"invalid_utf8"}"#)
+            return
+        }
+        let .Some(cmd) = mirror_parse_control_json(body_str) else {
+            mirror_send_http_text(client_fd, "400 Bad Request", "application/json", r#"{"ok":false,"error":"invalid_json"}"#)
+            return
+        }
+        let .Some(idx) = device_index(tvs, cmd.device) else {
+            mirror_send_http_text(client_fd, "404 Not Found", "application/json", r#"{"ok":false,"error":"unknown_device"}"#)
+            return
+        }
+        let (_ok_res, resp_body) = mirror_exec_control(tvs[idx], cmd)
+        mirror_send_http_text(client_fd, "200 OK", "application/json", resp_body)
+        return
+    }
+
+    if method != "GET" {
+        mirror_send_http_text(client_fd, "405 Method Not Allowed", "text/plain", "GET required")
+        return
+    }
 
     if path == "/" || path == "/mirror" {
         mirror_send_http_text(client_fd, "200 OK", "text/html; charset=utf-8", MIRROR_UI_HTML)
@@ -1332,7 +1625,7 @@ priv fn run_mirror_relay(
     port_opt: Option<u16>,
     tvs: Vec<TvDevice>,
     stop: std.sync.Shared<std.sync.Mutex<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.sys.Stdio, std.os.Libc } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.sys.Stdio, std.os.Libc, atv.Tls } {
     let .Some(port) = port_opt else { return }
     let listener = match try std.sys.Net.listen(
         std.sys.SocketAddr.v4(cfg.bind_addr, port),

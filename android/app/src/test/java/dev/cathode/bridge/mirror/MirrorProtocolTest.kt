@@ -7,6 +7,7 @@ import dev.cathode.bridge.model.MirrorStartResponseDto
 import dev.cathode.bridge.model.MirrorTvStartRequestDto
 import dev.cathode.bridge.model.NodeAction
 import dev.cathode.bridge.model.PlaybackStateDto
+import dev.cathode.bridge.model.TapResponseDto
 import dev.cathode.bridge.model.TreeNodeDto
 import dev.cathode.bridge.server.BridgeBackend
 import dev.cathode.bridge.server.configureBridgeModule
@@ -279,5 +280,65 @@ class MirrorProtocolTest {
         }
         assertEquals(HttpStatusCode.OK, stop.status)
         assertTrue(stopped)
+    }
+
+    @Test
+    fun tapRouteRequiresAuthAndValidatesCoordinates() = testApplication {
+        var lastTap: Pair<Float, Float>? = null
+
+        val backend = object : BridgeBackend {
+            override suspend fun getTree(focusOnly: Boolean, afterKey: Boolean): List<TreeNodeDto> = emptyList()
+            override suspend fun performAction(id: String, action: NodeAction, value: Float?): Boolean = false
+            override suspend fun launchApp(target: String): Boolean = false
+            override suspend fun captureScreenshot(maxWidth: Int?): ScreenshotOutcome =
+                ScreenshotOutcome.Unavailable("unused")
+            override suspend fun getPlayback(): PlaybackStateDto = PlaybackStateDto(available = false)
+            override suspend fun seekTo(positionMs: Long): Boolean = false
+            override suspend fun performTap(xNorm: Float, yNorm: Float): TapResponseDto {
+                lastTap = xNorm to yNorm
+                return TapResponseDto(ok = true)
+            }
+            override val events: SharedFlow<AccessibilityBridgeEvent> = MutableSharedFlow()
+        }
+
+        application {
+            configureBridgeModule(
+                backend = backend,
+                tokenProvider = { testToken },
+                feedStore = null,
+            )
+        }
+
+        val unauth = client.post("/tap") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"x":0.5,"y":0.5}""")
+        }
+        assertEquals(HttpStatusCode.Unauthorized, unauth.status)
+        assertNull(lastTap)
+
+        val outOfRangeX = client.post("/tap") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            contentType(ContentType.Application.Json)
+            setBody("""{"x":1.5,"y":0.5}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, outOfRangeX.status)
+        assertNull(lastTap)
+
+        val outOfRangeY = client.post("/tap") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            contentType(ContentType.Application.Json)
+            setBody("""{"x":0.5,"y":-0.1}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, outOfRangeY.status)
+        assertNull(lastTap)
+
+        val ok = client.post("/tap") {
+            header(HttpHeaders.Authorization, "Bearer $testToken")
+            contentType(ContentType.Application.Json)
+            setBody("""{"x":0.5,"y":0.5}""")
+        }
+        assertEquals(HttpStatusCode.OK, ok.status)
+        assertTrue(ok.bodyAsText().contains("\"ok\":true"))
+        assertEquals(0.5f to 0.5f, lastTap)
     }
 }

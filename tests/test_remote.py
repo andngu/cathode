@@ -3564,3 +3564,256 @@ async def test_mirror_tv_to_pc_end_to_end(tmp_path: Path) -> None:
             await raw_w.wait_closed()
             await asyncio.wait_for(stops.wait(), 3)
         assert gw.proc.returncode == 0
+
+
+async def test_mirror_browser_control_end_to_end(tmp_path: Path) -> None:
+    """Verifies standalone /api/* control endpoints and in-band WS control during TV -> PC streaming."""
+    import base64
+    import json as _json
+    import os as _os
+    import struct
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    def cmir_pack(kind: int, payload: bytes = b"", flags: int = 0, pts_us: int = 0) -> bytes:
+        return struct.pack(">4sBBHQI", b"CMIR", 1, kind, flags, pts_us, len(payload)) + payload
+
+    async def cmir_read(reader: asyncio.StreamReader) -> tuple[int, int, int, bytes]:
+        hdr = await reader.readexactly(20)
+        magic, ver, kind, flags, pts_us, length = struct.unpack(">4sBBHQI", hdr)
+        assert magic == b"CMIR" and ver == 1
+        data = await reader.readexactly(length) if length else b""
+        return kind, flags, pts_us, data
+
+    def ws_send_raw(fin: bool, opcode: int, payload: bytes) -> bytes:
+        hdr = bytearray([(0x80 if fin else 0x00) | opcode])
+        n = len(payload)
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack(">H", n))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(struct.pack(">Q", n))
+        mask = _os.urandom(4)
+        hdr.extend(mask)
+        return bytes(hdr) + bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+
+    async def ws_recv_raw(r: asyncio.StreamReader) -> tuple[int, bool, bytes]:
+        b0, b1 = await r.readexactly(2)
+        op = b0 & 0x0F
+        masked = (b1 & 0x80) != 0
+        length = b1 & 0x7F
+        if length == 126:
+            (length,) = struct.unpack(">H", await r.readexactly(2))
+        elif length == 127:
+            (length,) = struct.unpack(">Q", await r.readexactly(8))
+        return op, masked, await r.readexactly(length)
+
+    bridge_token = secrets.token_hex(32)
+    session_token = secrets.token_hex(16)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        mirror_port = s.getsockname()[1]
+
+    taps: list[dict[str, Any]] = []
+    launches: list[dict[str, Any]] = []
+    stops = asyncio.Event()
+    cfg = b"\x00\x00\x00\x01\x67\x42\x00\x2a"
+    idr = b"\x00\x00\x00\x01\x65\x88\x84"
+    sample_apps = [{"packageName": "com.nuvio.tv", "label": "Nuvio", "leanback": True, "schemes": ["nuvio"]}]
+
+    async def handle_tv_sender(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            kind, _flags, _pts, auth = await cmir_read(reader)
+            assert kind == 7 and auth == session_token.encode("ascii")
+            writer.write(cmir_pack(1, cfg, 0, 100))
+            writer.write(cmir_pack(2, idr, 0, 200))
+            await writer.drain()
+            while True:
+                try:
+                    await cmir_read(reader)
+                except asyncio.IncompleteReadError:
+                    break
+        finally:
+            writer.close()
+
+    tv_server = await asyncio.start_server(handle_tv_sender, "127.0.0.1", 0)
+    tv_tcp_port = tv_server.sockets[0].getsockname()[1]
+
+    async def mirror_tv_start(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == f"Bearer {bridge_token}"
+        return web.json_response({"ok": True, "port": tv_tcp_port, "token": session_token})
+
+    async def mirror_tv_stop(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == f"Bearer {bridge_token}"
+        stops.set()
+        return web.json_response({"ok": True})
+
+    async def bridge_apps(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == f"Bearer {bridge_token}"
+        return web.json_response(sample_apps)
+
+    async def bridge_tap(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == f"Bearer {bridge_token}"
+        taps.append(await request.json())
+        return web.json_response({"ok": True})
+
+    async def bridge_launch(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == f"Bearer {bridge_token}"
+        launches.append(await request.json())
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    app.router.add_post("/mirror/tv/start", mirror_tv_start)
+    app.router.add_post("/mirror/tv/stop", mirror_tv_stop)
+    app.router.add_get("/apps", bridge_apps)
+    app.router.add_post("/tap", bridge_tap)
+    app.router.add_post("/launch", bridge_launch)
+
+    async with tv_server, TestServer(app) as server, asyncio.timeout(15):
+        with MockAndroidTV() as tv, _pair_and_start(
+            tmp_path, tv,
+            CATHODE_INSPECTION_URL=str(server.make_url("/")),
+            CATHODE_INSPECTION_TOKEN=bridge_token,
+            CATHODE_MIRROR_PORT=str(mirror_port),
+            CATHODE_HISTORY="off",
+        ) as gw:
+            sess = tv.wait_for_api_ready(min_session_index=1, timeout=5.0)
+            for _ in range(100):
+                if any("mirror UI listening on" in line for line in gw.stderr_lines):
+                    break
+                await asyncio.sleep(0.03)
+            else:
+                pytest.fail(f"mirror relay did not start: {gw.stderr_lines}")
+
+            base = f"http://127.0.0.1:{mirror_port}"
+            auth = {"Authorization": f"Bearer {gw.token}"}
+
+            async with aiohttp.ClientSession() as http_sess:
+                # HTML exposes Remote tab & control panel
+                async with http_sess.get(f"{base}/") as r:
+                    html = await r.text()
+                    assert r.status == 200 and "remotePanel" in html and "tabRemote" in html
+
+                # Unauthenticated rejected with 401
+                async with http_sess.get(f"{base}/api/state") as r:
+                    assert r.status == 401
+                async with http_sess.get(f"{base}/api/apps") as r:
+                    assert r.status == 401
+                async with http_sess.post(f"{base}/api/control", json={"type": "key", "key": "HOME"}) as r:
+                    assert r.status == 401
+
+                # Untrusted Origin rejected with 403
+                async with http_sess.post(
+                    f"{base}/api/control",
+                    headers={**auth, "Origin": "https://evil.example"},
+                    json={"type": "key", "key": "HOME"},
+                ) as r:
+                    assert r.status == 403
+
+                # Authenticated standalone state & apps
+                async with http_sess.get(f"{base}/api/state?device=default", headers=auth) as r:
+                    assert r.status == 200
+                    st = await r.json()
+                    assert st["connected"] is True
+
+                async with http_sess.get(f"{base}/api/apps?device=default", headers=auth) as r:
+                    assert r.status == 200
+                    apps_body = await r.json()
+                    assert apps_body == {"ok": True, "apps": sample_apps}
+
+                # Prepare IME counter for text injection
+                tv.send_ime_batch_edit(sess, ime_counter=11, field_counter=7)
+                tv.send_ping(sess, val1=55)
+                await asyncio.to_thread(
+                    sess.wait_for_messages,
+                    lambda ms: any(m.HasField("remote_ping_response") and m.remote_ping_response.val1 == 55 for m in ms),
+                    3.0,
+                )
+
+                # Standalone key, text+submit, tap, launch
+                async with http_sess.post(f"{base}/api/control", headers=auth, json={"type": "key", "key": "DPAD_RIGHT"}) as r:
+                    assert r.status == 200 and (await r.json())["ok"] is True
+                async with http_sess.post(f"{base}/api/control", headers=auth, json={"type": "text", "text": "dune", "submit": True}) as r:
+                    assert r.status == 200 and (await r.json())["ok"] is True
+                async with http_sess.post(f"{base}/api/control", headers=auth, json={"type": "tap", "x": 0.25, "y": 0.75}) as r:
+                    assert r.status == 200 and (await r.json())["ok"] is True
+                async with http_sess.post(f"{base}/api/control", headers=auth, json={"type": "launch", "target": "com.nuvio.tv"}) as r:
+                    assert r.status == 200 and (await r.json())["ok"] is True
+
+                msgs = await asyncio.to_thread(
+                    sess.wait_for_messages,
+                    lambda ms: any(m.HasField("remote_ime_batch_edit") for m in ms)
+                    and any(m.HasField("remote_key_inject") and m.remote_key_inject.key_code == RemoteKeyCode.KEYCODE_DPAD_RIGHT for m in ms)
+                    and any(m.HasField("remote_key_inject") and m.remote_key_inject.key_code == RemoteKeyCode.KEYCODE_ENTER for m in ms),
+                    3.0,
+                )
+                batch = next(m.remote_ime_batch_edit for m in msgs if m.HasField("remote_ime_batch_edit"))
+                assert batch.edit_info[0].text_field_status.value == "dune"
+                assert taps == [{"x": 0.25, "y": 0.75}]
+                assert launches == [{"target": "com.nuvio.tv"}]
+
+            # In-band WS control mid-stream during tv_to_pc without interrupting binary frames
+            raw_r, raw_w = await asyncio.open_connection("127.0.0.1", mirror_port)
+            ws_key = base64.b64encode(_os.urandom(16)).decode()
+            raw_w.write((
+                f"GET /ws HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{mirror_port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode())
+            await raw_w.drain()
+            assert b"101 Switching Protocols" in await raw_r.readuntil(b"\r\n\r\n")
+
+            raw_w.write(ws_send_raw(True, 0x1, _json.dumps({
+                "type": "start",
+                "mode": "tv_to_pc",
+                "token": gw.token,
+                "device": "default",
+                "codec": "avc",
+                "width": 1280,
+                "height": 720,
+                "fps": 60,
+                "bitrate_bps": 8_000_000,
+            }).encode()))
+            await raw_w.drain()
+            op, masked, ready_raw = await ws_recv_raw(raw_r)
+            assert op == 0x1 and _json.loads(ready_raw) == {"type": "ready", "mode": "tv_to_pc"}
+
+            # Drain the 2 binary video frames first
+            for _ in range(2):
+                op, masked, _data = await ws_recv_raw(raw_r)
+                assert op == 0x2 and not masked
+
+            # Send key, tap, and apps over the active WS as text frames
+            raw_w.write(ws_send_raw(True, 0x1, _json.dumps({"type": "key", "key": "DPAD_DOWN"}).encode()))
+            raw_w.write(ws_send_raw(True, 0x1, _json.dumps({"type": "tap", "x": 0.5, "y": 0.5}).encode()))
+            raw_w.write(ws_send_raw(True, 0x1, _json.dumps({"type": "apps"}).encode()))
+            await raw_w.drain()
+
+            op1, masked1, raw1 = await ws_recv_raw(raw_r)
+            op2, masked2, raw2 = await ws_recv_raw(raw_r)
+            assert op1 == 0x1 and not masked1 and op2 == 0x1 and not masked2
+            j1, j2 = _json.loads(raw1), _json.loads(raw2)
+            assert j1 == {"type": "control_result", "action": "tap", "ok": True, "payload": {"ok": True}}
+            assert j2 == {"type": "apps", "payload": {"ok": True, "apps": sample_apps}}
+
+            await asyncio.to_thread(
+                sess.wait_for_messages,
+                lambda ms: any(m.HasField("remote_key_inject") and m.remote_key_inject.key_code == RemoteKeyCode.KEYCODE_DPAD_DOWN for m in ms),
+                3.0,
+            )
+            assert taps == [{"x": 0.25, "y": 0.75}, {"x": 0.5, "y": 0.5}]
+
+            raw_w.write(ws_send_raw(True, 0x2, cmir_pack(8, b"", 0, 0)))
+            raw_w.write(ws_send_raw(True, 0x8, b""))
+            await raw_w.drain()
+            raw_w.close()
+            await raw_w.wait_closed()
+            await asyncio.wait_for(stops.wait(), 3)
+        assert gw.proc.returncode == 0

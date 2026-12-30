@@ -79,6 +79,7 @@ priv fn cli_help_text() -> str {
     b.push_str("      clear [app]           Clear learned graph (all apps or one package)\n")
     b.push_str("  mirror [options]          Print the browser URL for PC ↔ TV mirroring\n")
     b.push_str("      --from-tv             Open directly in TV → PC viewer mode\n")
+    b.push_str("      --remote              Open directly in browser Remote control mode\n")
     b.push_str("      --device <name>       Target TV device name (reserved for UI hint)\n")
     b.push_str("      --no-token            Omit #token=... fragment from the printed URL\n")
     b.push_str("  help, --help, -h          Show this help message\n")
@@ -855,6 +856,7 @@ priv fn cli_run_mirror(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
     let device = ""
     let include_token = true
     let from_tv = false
+    let remote_mode = false
     let i: u64 = 1u64
     while i < args.len() {
         if args[i] == "--no-token" {
@@ -862,6 +864,11 @@ priv fn cli_run_mirror(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
             i += 1u64
         } else if args[i] == "--from-tv" {
             from_tv = true
+            remote_mode = false
+            i += 1u64
+        } else if args[i] == "--remote" {
+            remote_mode = true
+            from_tv = false
             i += 1u64
         } else if args[i] == "--device" {
             if i + 1u64 >= args.len() {
@@ -914,11 +921,16 @@ priv fn cli_run_mirror(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
         }
     }
     if include_token && !token.is_empty() {
-        if from_tv {
+        if remote_mode {
+            std.sys.Stdio.write_out("http://$bind_text:$mirror_port/#token=$token&mode=remote\n")?
+        } else if from_tv {
             std.sys.Stdio.write_out("http://$bind_text:$mirror_port/#token=$token&mode=tv_to_pc\n")?
         } else {
             std.sys.Stdio.write_out("http://$bind_text:$mirror_port/#token=$token\n")?
         }
+    } else if remote_mode {
+        let _ = device
+        std.sys.Stdio.write_out("http://$bind_text:$mirror_port/#mode=remote\n")?
     } else if from_tv {
         let _ = device
         std.sys.Stdio.write_out("http://$bind_text:$mirror_port/#mode=tv_to_pc\n")?

@@ -35,6 +35,8 @@ import dev.cathode.bridge.model.OverlayRequestDto
 import dev.cathode.bridge.model.PlaybackStateDto
 import dev.cathode.bridge.model.ScreenshotResponseDto
 import dev.cathode.bridge.model.SeekRequestDto
+import dev.cathode.bridge.model.TapRequestDto
+import dev.cathode.bridge.model.TapResponseDto
 import dev.cathode.bridge.model.TreeNodeDto
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -97,6 +99,8 @@ interface BridgeBackend {
     suspend fun startTvMirror(config: ValidatedMirrorTvStart): MirrorStartResponseDto =
         MirrorStartResponseDto(ok = false, error = "unsupported")
     suspend fun stopTvMirror(): Boolean = false
+    suspend fun performTap(xNorm: Float, yNorm: Float): TapResponseDto =
+        TapResponseDto(ok = false, error = "unsupported")
     val events: SharedFlow<AccessibilityBridgeEvent>
 
     /**
@@ -442,6 +446,37 @@ fun Application.configureBridgeModule(
         post("/mirror/tv/stop") {
             val ok = backend.stopTvMirror()
             call.respond(HttpStatusCode.OK, ActionResponseDto(ok = ok))
+        }
+
+        post("/tap") {
+            val rawBody = try {
+                call.receiveText()
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, TapResponseDto(ok = false, error = "invalid_request"))
+                return@post
+            }
+
+            if (rawBody.length > BridgeHttpServer.MAX_ACTION_BODY_BYTES) {
+                call.respond(HttpStatusCode.PayloadTooLarge, TapResponseDto(ok = false, error = "payload_too_large"))
+                return@post
+            }
+
+            val request = try {
+                BridgeJson.instance.decodeFromString<TapRequestDto>(rawBody)
+            } catch (_: Exception) {
+                call.respond(HttpStatusCode.BadRequest, TapResponseDto(ok = false, error = "invalid_coordinates"))
+                return@post
+            }
+
+            if (!request.x.isFinite() || !request.y.isFinite() ||
+                request.x < 0f || request.x > 1f || request.y < 0f || request.y > 1f
+            ) {
+                call.respond(HttpStatusCode.BadRequest, TapResponseDto(ok = false, error = "invalid_coordinates"))
+                return@post
+            }
+
+            val response = backend.performTap(request.x, request.y)
+            call.respond(HttpStatusCode.OK, response)
         }
 
         get("/screenshot") {

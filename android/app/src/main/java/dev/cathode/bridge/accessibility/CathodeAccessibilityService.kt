@@ -2,6 +2,7 @@ package dev.cathode.bridge.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.accessibilityservice.GestureDescription
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,6 +10,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Path
+import android.graphics.Rect
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -42,6 +45,7 @@ import dev.cathode.bridge.model.IntentResponseDto
 import dev.cathode.bridge.model.MirrorStartResponseDto
 import dev.cathode.bridge.model.NodeAction
 import dev.cathode.bridge.model.PlaybackStateDto
+import dev.cathode.bridge.model.TapResponseDto
 import dev.cathode.bridge.model.TreeNodeDto
 import dev.cathode.bridge.runtime.BridgeRuntime
 import dev.cathode.bridge.runtime.ServerState
@@ -56,12 +60,14 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.coroutines.resume
 
 class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
 
@@ -313,6 +319,139 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
     override suspend fun stopTvMirror(): Boolean {
         return withContext(Dispatchers.IO) {
             TvMirrorSessionManager.stopSession(notifyRemote = true)
+        }
+    }
+
+    override suspend fun performTap(xNorm: Float, yNorm: Float): TapResponseDto {
+        if (!::accessibilityDispatcher.isInitialized) {
+            return TapResponseDto(ok = false, error = "unavailable")
+        }
+        val dm = resources.displayMetrics
+        val nodeResult = withTimeoutOrNull(ACTION_TIMEOUT_MS) {
+            withContext(accessibilityDispatcher) {
+                val root = obtainBestActiveRoot(false)
+                val rootPkg = root?.packageName?.toString()
+                if (rootPkg == packageName || (rootPkg != null && rootPkg in PROTECTED_TAP_PACKAGES)) {
+                    AndroidAccessibilityNodeHandle.safeRecycle(root)
+                    return@withContext Triple(true, 0 to 0, 0f to 0f)
+                }
+                val rootRect = Rect()
+                if (root != null) {
+                    root.getBoundsInScreen(rootRect)
+                }
+                val screenW = rootRect.width().takeIf { it > 1 } ?: dm.widthPixels
+                val screenH = rootRect.height().takeIf { it > 1 } ?: dm.heightPixels
+                val maxX = (screenW - 1).coerceAtLeast(1).toFloat()
+                val maxY = (screenH - 1).coerceAtLeast(1).toFloat()
+                val px = (xNorm * screenW.toFloat()).coerceIn(1f, maxX)
+                val py = (yNorm * screenH.toFloat()).coerceIn(1f, maxY)
+                val clicked = if (root != null) tapNodeAt(root, px.toInt(), py.toInt()) else false
+                if (clicked) {
+                    Log.i(TAG, "performTap($xNorm,$yNorm)->(${px.toInt()},${py.toInt()}) in ${screenW}x${screenH}: node_action ok")
+                    Triple(false, screenW to screenH, -(px + 1f) to -(py + 1f))
+                } else {
+                    Triple(false, screenW to screenH, px to py)
+                }
+            }
+        } ?: return TapResponseDto(ok = false, error = "timeout")
+
+        val (isProtected, screenDims, coords) = nodeResult
+        if (isProtected) return TapResponseDto(ok = false, error = "protected_window")
+        if (coords.first < 0f) return TapResponseDto(ok = true)
+
+        val (screenW, screenH) = screenDims
+        val (px, py) = coords
+        var outcome = "timeout"
+        val gestureOk = withTimeoutOrNull(TAP_TIMEOUT_MS) {
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine { cont ->
+                    val path = Path().apply { moveTo(px, py) }
+                    val stroke = GestureDescription.StrokeDescription(path, 0L, TAP_DURATION_MS)
+                    val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                    val callback = object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            outcome = "completed"
+                            if (cont.isActive) cont.resume(true)
+                        }
+
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            outcome = "cancelled"
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    }
+                    val dispatched = try {
+                        dispatchGesture(gesture, callback, null)
+                    } catch (e: Exception) {
+                        outcome = "exception:${e.javaClass.simpleName}"
+                        false
+                    }
+                    if (!dispatched) {
+                        if (outcome == "timeout") outcome = "dispatched_false"
+                        if (cont.isActive) cont.resume(false)
+                    }
+                }
+            }
+        } ?: false
+        Log.i(TAG, "performTap($xNorm,$yNorm)->(${px.toInt()},${py.toInt()}) in ${screenW}x${screenH}: gesture=$outcome")
+        return if (gestureOk) {
+            TapResponseDto(ok = true)
+        } else {
+            TapResponseDto(ok = false, error = "no_target_at_point")
+        }
+    }
+
+    private fun tapNodeAt(root: AccessibilityNodeInfo, px: Int, py: Int): Boolean {
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.addLast(root)
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestArea = Long.MAX_VALUE
+        var bestClickable = false
+        val rect = Rect()
+        try {
+            while (stack.isNotEmpty()) {
+                val node = stack.removeLast()
+                var keepNode = false
+                try {
+                    if (node.isVisibleToUser) {
+                        node.getBoundsInScreen(rect)
+                        if (rect.contains(px, py)) {
+                            if (node.isClickable || node.isFocusable) {
+                                val area = rect.width().toLong().coerceAtLeast(1L) *
+                                    rect.height().toLong().coerceAtLeast(1L)
+                                if (area < bestArea || (area == bestArea && node.isClickable && !bestClickable)) {
+                                    bestArea = area
+                                    bestClickable = node.isClickable
+                                    AndroidAccessibilityNodeHandle.safeRecycle(bestNode)
+                                    bestNode = node
+                                    keepNode = true
+                                }
+                            }
+                            for (i in 0 until node.childCount) {
+                                val child = node.getChild(i) ?: continue
+                                stack.addLast(child)
+                            }
+                        }
+                    }
+                } finally {
+                    if (!keepNode) AndroidAccessibilityNodeHandle.safeRecycle(node)
+                }
+            }
+            val target = bestNode ?: return false
+            val focusedOk = if (target.isFocusable && !target.isFocused) {
+                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            } else {
+                target.isFocused
+            }
+            return if (target.isClickable) {
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } else {
+                focusedOk
+            }
+        } finally {
+            AndroidAccessibilityNodeHandle.safeRecycle(bestNode)
+            while (stack.isNotEmpty()) {
+                AndroidAccessibilityNodeHandle.safeRecycle(stack.removeLast())
+            }
         }
     }
 
@@ -641,5 +780,13 @@ class CathodeAccessibilityService : AccessibilityService(), BridgeBackend {
         private const val TRANSITION_PREFETCH_MS = 350L
         private const val TREE_TIMEOUT_MS = 3_000L
         private const val ACTION_TIMEOUT_MS = 3_000L
+        private const val TAP_TIMEOUT_MS = 600L
+        private const val TAP_DURATION_MS = 40L
+        private val PROTECTED_TAP_PACKAGES = setOf(
+            "com.android.systemui",
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller",
+            "android",
+        )
     }
 }

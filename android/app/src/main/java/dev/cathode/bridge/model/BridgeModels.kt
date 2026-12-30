@@ -73,6 +73,18 @@ data class MirrorStartResponseDto(
 )
 
 @Serializable
+data class TapRequestDto(
+    val x: Float,
+    val y: Float,
+)
+
+@Serializable
+data class TapResponseDto(
+    val ok: Boolean,
+    val error: String? = null,
+)
+
+@Serializable
 data class AppInfoDto(
     val packageName: String,
     val label: String,

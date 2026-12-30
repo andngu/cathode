@@ -230,3 +230,30 @@ test "mirror: extract_direct_ipv4 enforces private IPv4 allowlist" {
     assert extract_direct_ipv4("https://192.168.1.114:8765") is .None
     assert extract_direct_ipv4("http://example.com:8765") is .None
 }
+
+test "mirror: control auth, query params, content length, and json parsing" {
+    let head = b"POST /api/control HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nAuthorization: Bearer secret123\r\nContent-Length: 42\r\n\r\n"
+    assert mirror_check_bearer(head, "secret123")
+    assert !mirror_check_bearer(head, "wrong")
+    assert !mirror_check_bearer(b"GET /api/state HTTP/1.1\r\n\r\n", "secret123")
+    assert mirror_parse_content_length(head) == .Some(42u64)
+
+    let chunked = b"POST /api/control HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 10\r\n\r\n"
+    assert mirror_parse_content_length(chunked) is .None
+    let bad_len = b"POST /api/control HTTP/1.1\r\nContent-Length: 12x\r\n\r\n"
+    assert mirror_parse_content_length(bad_len) is .None
+
+    assert mirror_query_param("/api/apps?device=living_room&foo=bar", "device") == "living_room"
+    assert mirror_query_param("/api/apps?foo=bar", "device") == ""
+    assert mirror_query_param("/api/apps", "device") == ""
+
+    let .Some(tap_float) = mirror_parse_control_json(r#"{"type":"tap","x":0.42,"y":0.75}"#) else { assert false; return }
+    assert tap_float.r#type == "tap" && tap_float.x > 0.41 && tap_float.x < 0.43 && tap_float.y > 0.74 && tap_float.y < 0.76
+
+    let .Some(tap_int) = mirror_parse_control_json(r#"{"type":"tap","x":0,"y":1}"#) else { assert false; return }
+    assert tap_int.x == 0.0 && tap_int.y == 1.0
+
+    let .Some(txt) = mirror_parse_control_json(r#"{"type":"text","device":"default","text":"dune","submit":true}"#) else { assert false; return }
+    assert txt.r#type == "text" && txt.device == "default" && txt.text == "dune" && txt.submit
+    assert mirror_parse_control_json(r#"{"x":0.5}"#) is .None
+}

@@ -48,7 +48,7 @@ priv const MIRROR_UI_HTML: str = """
   }
   .mode-tabs {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(3, 1fr);
     gap: 8px;
     background: #0d121c;
     border: 1px solid #1e273a;
@@ -91,6 +91,159 @@ priv const MIRROR_UI_HTML: str = """
     height: 100%;
     object-fit: contain;
     display: block;
+    cursor: crosshair;
+  }
+  .canvas-wrap:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .tap-ripple {
+    position: absolute;
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    border: 2px solid var(--accent);
+    background: rgba(122, 162, 247, 0.25);
+    pointer-events: none;
+    transform: translate(-50%, -50%) scale(0.3);
+    opacity: 0;
+  }
+  .tap-ripple.show {
+    animation: tapPulse 360ms ease-out forwards;
+  }
+  @keyframes tapPulse {
+    0% { transform: translate(-50%, -50%) scale(0.35); opacity: 0.95; }
+    100% { transform: translate(-50%, -50%) scale(1.85); opacity: 0; }
+  }
+  .remote-panel {
+    margin-top: 16px;
+    padding: 14px;
+    background: #0d121c;
+    border: 1px solid #1e273a;
+    border-radius: 12px;
+  }
+  .remote-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .remote-head-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .kbd-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-size: 12px;
+    color: var(--text);
+    text-transform: none;
+    letter-spacing: 0;
+    cursor: pointer;
+    user-select: none;
+  }
+  .kbd-toggle input { width: auto; margin: 0; accent-color: var(--accent); }
+  .remote-hint {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin: 0 0 12px;
+  }
+  .remote-grid {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 14px;
+    align-items: start;
+  }
+  .dpad {
+    display: grid;
+    grid-template-columns: repeat(3, 52px);
+    grid-template-rows: repeat(3, 44px);
+    gap: 6px;
+  }
+  .dpad button, .remote-btn {
+    flex: none;
+    padding: 8px 10px;
+    font-size: 13px;
+    font-weight: 600;
+    border-radius: 9px;
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .dpad button:hover, .remote-btn:hover {
+    border-color: var(--accent);
+    background: #202c44;
+  }
+  .dpad button.ok-btn {
+    background: linear-gradient(135deg, #2b4b8c, #1f335c);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .key-flash {
+    border-color: var(--gold) !important;
+    background: rgba(245, 203, 134, 0.22) !important;
+  }
+  .remote-side {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .btn-row .remote-btn { flex: 1 1 70px; }
+  .remote-btn.warn {
+    background: rgba(127, 29, 29, 0.35);
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fecaca;
+  }
+  .text-row {
+    display: flex;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .text-row input { flex: 1; padding: 9px 12px; font-size: 13.5px; }
+  .text-row button { flex: none; padding: 9px 14px; font-size: 13px; }
+  .apps-row {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid #1e273a;
+  }
+  .apps-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .apps-head button { flex: none; padding: 7px 12px; font-size: 12.5px; }
+  .apps-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .app-chip {
+    flex: none;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 999px;
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    cursor: pointer;
+  }
+  .app-chip:hover { border-color: var(--accent); background: #202c44; }
+  @media (max-width: 560px) {
+    .remote-grid { grid-template-columns: 1fr; }
+    .dpad { justify-content: center; }
+    .text-row { flex-wrap: wrap; }
   }
   .canvas-hint {
     position: absolute;
@@ -210,6 +363,7 @@ priv const MIRROR_UI_HTML: str = """
   <div class="mode-tabs" role="tablist">
     <button id="tabPcToTv" class="mode-tab active" type="button">PC &rarr; TV</button>
     <button id="tabTvToPc" class="mode-tab" type="button">TV &rarr; PC</button>
+    <button id="tabRemote" class="mode-tab" type="button">Remote</button>
   </div>
 
   <div class="grid">
@@ -309,9 +463,74 @@ priv const MIRROR_UI_HTML: str = """
       <button id="tvStopBtn" class="stop" disabled>Stop</button>
       <button id="fsBtn" type="button">Fullscreen</button>
     </div>
-    <div id="canvasWrap" class="canvas-wrap">
+    <div id="canvasWrap" class="canvas-wrap" tabindex="0">
       <canvas id="tvCanvas" width="1280" height="720"></canvas>
+      <div id="tapRipple" class="tap-ripple"></div>
       <div id="canvasHint" class="canvas-hint">Click Watch TV, then approve on your TV remote</div>
+    </div>
+  </div>
+
+  <div id="remotePanel" class="remote-panel hidden">
+    <div id="remoteDeviceRow" class="grid hidden">
+      <div class="full">
+        <label for="remoteDevice">TV Device</label>
+        <input id="remoteDevice" type="text" value="default" autocomplete="off">
+      </div>
+    </div>
+    <div class="remote-head">
+      <div class="remote-head-left">
+        <span id="remoteStatePill" class="pill">TV Status: &mdash;</span>
+        <button id="refreshStateBtn" class="remote-btn" type="button">Refresh</button>
+      </div>
+      <label class="kbd-toggle" for="kbdToggle">
+        <input id="kbdToggle" type="checkbox" checked>
+        Keyboard Control
+      </label>
+    </div>
+    <p class="remote-hint">Arrows: D-pad &middot; Enter: OK &middot; Esc/Bksp: Back &middot; Home: Home &middot; Space: Play/Pause &middot; +/-/M: Vol &middot; Click video to tap TV</p>
+    <div class="remote-grid">
+      <div class="dpad" aria-label="D-pad">
+        <div></div>
+        <button class="dpad-btn" type="button" data-key="DPAD_UP" title="Up">&uarr;</button>
+        <div></div>
+        <button class="dpad-btn" type="button" data-key="DPAD_LEFT" title="Left">&larr;</button>
+        <button class="dpad-btn ok-btn" type="button" data-key="DPAD_CENTER" title="OK / Select">OK</button>
+        <button class="dpad-btn" type="button" data-key="DPAD_RIGHT" title="Right">&rarr;</button>
+        <div></div>
+        <button class="dpad-btn" type="button" data-key="DPAD_DOWN" title="Down">&darr;</button>
+        <div></div>
+      </div>
+      <div class="remote-side">
+        <div class="btn-row">
+          <button class="remote-btn" type="button" data-key="BACK">Back</button>
+          <button class="remote-btn" type="button" data-key="HOME">Home</button>
+          <button class="remote-btn" type="button" data-key="MENU">Menu</button>
+          <button class="remote-btn" type="button" data-key="WAKEUP">Wake</button>
+          <button class="remote-btn warn" type="button" data-key="SLEEP">Sleep</button>
+        </div>
+        <div class="btn-row">
+          <button class="remote-btn" type="button" data-key="MEDIA_REWIND">&laquo; Rew</button>
+          <button class="remote-btn" type="button" data-key="MEDIA_PLAY_PAUSE">Play / Pause</button>
+          <button class="remote-btn" type="button" data-key="MEDIA_FAST_FORWARD">Fwd &raquo;</button>
+        </div>
+        <div class="btn-row">
+          <button class="remote-btn" type="button" data-key="VOLUME_DOWN">Vol &minus;</button>
+          <button class="remote-btn" type="button" data-key="VOLUME_MUTE">Mute</button>
+          <button class="remote-btn" type="button" data-key="VOLUME_UP">Vol +</button>
+        </div>
+      </div>
+    </div>
+    <div class="text-row">
+      <input id="tvTextInput" type="text" placeholder="Type text straight into TV search or text field&hellip;" autocomplete="off">
+      <button id="tvTextSendBtn" type="button">Send</button>
+      <button id="tvTextSubmitBtn" type="button" class="primary">Send + Enter</button>
+    </div>
+    <div class="apps-row">
+      <div class="apps-head">
+        <button id="loadAppsBtn" type="button">Load TV Apps</button>
+        <span class="sub" style="margin:0;font-size:12px;">Quick launch installed apps on the TV</span>
+      </div>
+      <div id="appsList" class="apps-list"></div>
     </div>
   </div>
 
@@ -348,10 +567,22 @@ priv const MIRROR_UI_HTML: str = """
   const fsBtn = $("fsBtn");
   const tabPcToTv = $("tabPcToTv");
   const tabTvToPc = $("tabTvToPc");
+  const tabRemote = $("tabRemote");
   const pcToTvPanel = $("pcToTvPanel");
   const tvToPcPanel = $("tvToPcPanel");
+  const remotePanel = $("remotePanel");
+  const remoteDeviceRow = $("remoteDeviceRow");
+  const remoteStatePill = $("remoteStatePill");
+  const refreshStateBtn = $("refreshStateBtn");
+  const kbdToggle = $("kbdToggle");
+  const tvTextInput = $("tvTextInput");
+  const tvTextSendBtn = $("tvTextSendBtn");
+  const tvTextSubmitBtn = $("tvTextSubmitBtn");
+  const loadAppsBtn = $("loadAppsBtn");
+  const appsList = $("appsList");
   const canvasWrap = $("canvasWrap");
   const tvCanvas = $("tvCanvas");
+  const tapRipple = $("tapRipple");
   const canvasHint = $("canvasHint");
   const pill = $("statusPill");
   const logEl = $("log");
@@ -388,6 +619,8 @@ priv const MIRROR_UI_HTML: str = """
     }
     if (params.get("mode") === "tv_to_pc") {
       activeMode = "tv_to_pc";
+    } else if (params.get("mode") === "remote") {
+      activeMode = "remote";
     }
     history.replaceState(null, "", location.pathname);
   } else {
@@ -915,6 +1148,8 @@ priv const MIRROR_UI_HTML: str = """
             } else if (msg.type === "error") {
               clearTimeout(timer);
               reject(new Error(msg.error || "relay error"));
+            } else {
+              handleWsControlMessage(msg);
             }
           } else if (ev.data instanceof ArrayBuffer && ev.data.byteLength >= CMIR_HEADER) {
             const dv = new DataView(ev.data);
@@ -1278,6 +1513,8 @@ priv const MIRROR_UI_HTML: str = """
             } else if (msg.type === "error") {
               clearTimeout(timer);
               reject(new Error(msg.error || "relay error"));
+            } else {
+              handleWsControlMessage(msg);
             }
             return;
           }
@@ -1389,31 +1626,311 @@ priv const MIRROR_UI_HTML: str = """
     }
   }
 
+  function currentControlDevice() {
+    if (activeMode === "tv_to_pc") return ($("tvDevice").value.trim() || "default");
+    if (activeMode === "remote") return ($("remoteDevice").value.trim() || "default");
+    return ($("device").value.trim() || "default");
+  }
+
+  function renderRemoteState(st) {
+    if (!st || typeof st !== "object") {
+      remoteStatePill.textContent = "TV Status: —";
+      remoteStatePill.className = "pill";
+      return;
+    }
+    if (!st.connected) {
+      remoteStatePill.textContent = "TV: Offline";
+      remoteStatePill.className = "pill err";
+      return;
+    }
+    const power = st.power === false ? "Asleep" : "Awake";
+    const app = st.active_app ? " · " + st.active_app : "";
+    remoteStatePill.textContent = power + app;
+    remoteStatePill.className = st.power === false ? "pill" : "pill live";
+  }
+
+  function renderTvApps(apps) {
+    appsList.textContent = "";
+    if (!Array.isArray(apps) || apps.length === 0) {
+      const empty = document.createElement("span");
+      empty.className = "sub";
+      empty.style.margin = "0";
+      empty.style.fontSize = "12px";
+      empty.textContent = "No apps returned (check Bridge connection).";
+      appsList.appendChild(empty);
+      return;
+    }
+    for (const app of apps) {
+      if (!app || !app.packageName) continue;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "app-chip";
+      chip.textContent = app.label || app.packageName;
+      chip.title = app.packageName;
+      chip.addEventListener("click", () => {
+        sendTvControl({ type: "launch", target: app.packageName });
+        setLog("Launching " + (app.label || app.packageName) + "…", false);
+      });
+      appsList.appendChild(chip);
+    }
+  }
+
+  function handleWsControlMessage(msg) {
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "apps") {
+      const payload = msg.payload || {};
+      if (Array.isArray(payload.apps)) renderTvApps(payload.apps);
+      else setLog("Apps error: " + (payload.error || "unavailable"), true);
+      return;
+    }
+    if (msg.type === "state") {
+      renderRemoteState(msg.payload);
+      return;
+    }
+    if (msg.type === "control_result") {
+      const payload = msg.payload || {};
+      if (!msg.ok) {
+        if (payload.error === "no_target_at_point") {
+          setLog("No clickable item at that spot — click a tile or use arrow keys.", false);
+        } else {
+          setLog("Control failed (" + (msg.action || "?") + "): " + (payload.error || "error"), true);
+        }
+      } else if (msg.action === "text") {
+        tvTextInput.value = "";
+        setLog("Sent text to TV.", false);
+      }
+    }
+  }
+
+  async function sendTvControl(payload) {
+    const token = tokenEl.value.trim();
+    if (!token) {
+      setLog("Enter CATHODE_TOKEN first.", true);
+      return null;
+    }
+    sessionStorage.setItem("cathode_mirror_token", token);
+    const device = currentControlDevice();
+    if (tvRunning && tvWs && tvWs.readyState === WebSocket.OPEN) {
+      tvWs.send(JSON.stringify(payload));
+      return { ok: true, via: "ws" };
+    }
+    if (running && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return { ok: true, via: "ws" };
+    }
+    try {
+      const resp = await fetch("/api/control", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + token,
+        },
+        body: JSON.stringify(Object.assign({ device }, payload)),
+      });
+      const data = await resp.json().catch(() => ({ ok: false, error: "http_" + resp.status }));
+      if (!resp.ok || data.ok === false) {
+        if (data.error === "no_target_at_point") {
+          setLog("No clickable item at that spot — click a tile or use arrow keys.", false);
+        } else {
+          setLog("Control failed (" + payload.type + "): " + (data.error || ("http_" + resp.status)), true);
+        }
+        return data;
+      }
+      if (payload.type === "text") {
+        tvTextInput.value = "";
+        setLog("Sent text to TV.", false);
+      }
+      return data;
+    } catch (err) {
+      setLog("Control error: " + String(err.message || err), true);
+      return null;
+    }
+  }
+
+  async function refreshTvState() {
+    const token = tokenEl.value.trim();
+    if (!token) return;
+    if (tvRunning && tvWs && tvWs.readyState === WebSocket.OPEN) {
+      tvWs.send(JSON.stringify({ type: "state" }));
+      return;
+    }
+    try {
+      const resp = await fetch("/api/state?device=" + encodeURIComponent(currentControlDevice()), {
+        headers: { "Authorization": "Bearer " + token },
+      });
+      if (!resp.ok) {
+        setLog("State error: http_" + resp.status, true);
+        return;
+      }
+      renderRemoteState(await resp.json());
+    } catch (err) {
+      setLog("State error: " + String(err.message || err), true);
+    }
+  }
+
+  async function loadTvApps() {
+    const token = tokenEl.value.trim();
+    if (!token) {
+      setLog("Enter CATHODE_TOKEN first.", true);
+      return;
+    }
+    sessionStorage.setItem("cathode_mirror_token", token);
+    if (tvRunning && tvWs && tvWs.readyState === WebSocket.OPEN) {
+      tvWs.send(JSON.stringify({ type: "apps" }));
+      return;
+    }
+    try {
+      const resp = await fetch("/api/apps?device=" + encodeURIComponent(currentControlDevice()), {
+        headers: { "Authorization": "Bearer " + token },
+      });
+      const data = await resp.json().catch(() => ({ ok: false, error: "http_" + resp.status }));
+      if (!resp.ok || !Array.isArray(data.apps)) {
+        setLog("Apps error: " + (data.error || ("http_" + resp.status)), true);
+        return;
+      }
+      renderTvApps(data.apps);
+    } catch (err) {
+      setLog("Apps error: " + String(err.message || err), true);
+    }
+  }
+
+  function flashKeyButton(keyName) {
+    const btn = document.querySelector('[data-key="' + keyName + '"]');
+    if (!btn) return;
+    btn.classList.add("key-flash");
+    setTimeout(() => btn.classList.remove("key-flash"), 140);
+  }
+
+  function mapBrowserKeyToTv(e) {
+    if (e.key === "Escape" && document.fullscreenElement) return null;
+    if (e.metaKey || e.ctrlKey || e.altKey) return null;
+    switch (e.key) {
+      case "ArrowUp": return "DPAD_UP";
+      case "ArrowDown": return "DPAD_DOWN";
+      case "ArrowLeft": return "DPAD_LEFT";
+      case "ArrowRight": return "DPAD_RIGHT";
+      case "Enter": return "DPAD_CENTER";
+      case "Backspace":
+      case "Escape": return "BACK";
+      case "Home": return "HOME";
+      case " ": return "MEDIA_PLAY_PAUSE";
+      case "+":
+      case "=": return "VOLUME_UP";
+      case "-":
+      case "_": return "VOLUME_DOWN";
+      case "m":
+      case "M": return "VOLUME_MUTE";
+      default: return null;
+    }
+  }
+
+  function isTextFocused(el) {
+    if (!el || !el.tagName) return false;
+    const tag = el.tagName.toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  }
+
+  function sendTextFromInput(submit) {
+    const txt = tvTextInput.value;
+    if (!txt) return;
+    sendTvControl({ type: "text", text: txt, submit: !!submit });
+  }
+
   function setMode(mode) {
     if (activeMode !== mode) {
-      if (running) stop(true, false);
-      if (tvRunning) stopTvToPc(true, false);
+      if (running && mode !== "pc_to_tv") stop(true, false);
+      if (tvRunning && mode !== "tv_to_pc") stopTvToPc(true, false);
     }
     activeMode = mode;
     const isTv = mode === "tv_to_pc";
-    tabPcToTv.className = "mode-tab" + (isTv ? "" : " active");
+    const isRemote = mode === "remote";
+    tabPcToTv.className = "mode-tab" + (!isTv && !isRemote ? " active" : "");
     tabTvToPc.className = "mode-tab" + (isTv ? " active" : "");
-    pcToTvPanel.classList.toggle("hidden", isTv);
+    tabRemote.className = "mode-tab" + (isRemote ? " active" : "");
+    pcToTvPanel.classList.toggle("hidden", isTv || isRemote);
     tvToPcPanel.classList.toggle("hidden", !isTv);
-    $("pageTitle").textContent = isTv ? "TV → PC Low-Latency Mirror" : "PC → TV Low-Latency Mirror";
-    $("pageSub").textContent = isTv
-      ? "Hardware MediaCodec capture on Android TV streamed over the Blood zero-copy relay straight to WebCodecs VideoDecoder."
-      : "Hardware WebCodecs (HEVC / AV1 / VP9 / H.264) in a dedicated Worker over the Blood zero-copy relay to MediaCodec.";
+    remotePanel.classList.toggle("hidden", !isTv && !isRemote);
+    remoteDeviceRow.classList.toggle("hidden", !isRemote);
+    if (isRemote) {
+      $("pageTitle").textContent = "Browser TV Remote";
+      $("pageSub").textContent = "Control your TV with keyboard, on-screen D-pad, direct text input, and quick app launch over Cathode.";
+    } else if (isTv) {
+      $("pageTitle").textContent = "TV → PC Low-Latency Mirror";
+      $("pageSub").textContent = "Hardware MediaCodec capture on Android TV streamed over the Blood zero-copy relay straight to WebCodecs VideoDecoder.";
+    } else {
+      $("pageTitle").textContent = "PC → TV Low-Latency Mirror";
+      $("pageSub").textContent = "Hardware WebCodecs (HEVC / AV1 / VP9 / H.264) in a dedicated Worker over the Blood zero-copy relay to MediaCodec.";
+    }
     setStatus("Idle", "");
     setLog("", false);
+    if (isRemote && tokenEl.value.trim()) refreshTvState();
   }
 
   tabPcToTv.addEventListener("click", () => setMode("pc_to_tv"));
   tabTvToPc.addEventListener("click", () => setMode("tv_to_pc"));
+  tabRemote.addEventListener("click", () => setMode("remote"));
   startBtn.addEventListener("click", () => start());
   stopBtn.addEventListener("click", () => stop(true));
   watchBtn.addEventListener("click", () => startTvToPc());
   tvStopBtn.addEventListener("click", () => stopTvToPc(true));
+  refreshStateBtn.addEventListener("click", () => refreshTvState());
+  loadAppsBtn.addEventListener("click", () => loadTvApps());
+  tvTextSendBtn.addEventListener("click", () => sendTextFromInput(false));
+  tvTextSubmitBtn.addEventListener("click", () => sendTextFromInput(true));
+  tvTextInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      sendTextFromInput(true);
+    }
+  });
+  for (const btn of document.querySelectorAll("[data-key]")) {
+    btn.addEventListener("click", () => {
+      const k = btn.getAttribute("data-key");
+      if (!k) return;
+      flashKeyButton(k);
+      sendTvControl({ type: "key", key: k });
+    });
+  }
+  tvCanvas.addEventListener("click", (ev) => {
+    if (canvasWrap.focus) canvasWrap.focus();
+    if (!tvRunning) return;
+    const rect = tvCanvas.getBoundingClientRect();
+    if (!rect.width || !rect.height || !tvCanvas.width || !tvCanvas.height) return;
+    const srcRatio = tvCanvas.width / tvCanvas.height;
+    const boxRatio = rect.width / rect.height;
+    let drawW = rect.width;
+    let drawH = rect.height;
+    let offX = 0;
+    let offY = 0;
+    if (srcRatio > boxRatio) {
+      drawH = rect.width / srcRatio;
+      offY = (rect.height - drawH) / 2;
+    } else {
+      drawW = rect.height * srcRatio;
+      offX = (rect.width - drawW) / 2;
+    }
+    const nx = (ev.clientX - rect.left - offX) / drawW;
+    const ny = (ev.clientY - rect.top - offY) / drawH;
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
+    const wrapRect = canvasWrap.getBoundingClientRect();
+    tapRipple.style.left = (ev.clientX - wrapRect.left) + "px";
+    tapRipple.style.top = (ev.clientY - wrapRect.top) + "px";
+    tapRipple.classList.remove("show");
+    void tapRipple.offsetWidth;
+    tapRipple.classList.add("show");
+    sendTvControl({ type: "tap", x: Number(nx.toFixed(4)), y: Number(ny.toFixed(4)) });
+  });
+  window.addEventListener("keydown", (e) => {
+    if (!kbdToggle.checked || isTextFocused(document.activeElement)) return;
+    const inRemote = activeMode === "remote";
+    const inTvFocused = activeMode === "tv_to_pc" && (document.activeElement === canvasWrap || document.fullscreenElement === canvasWrap);
+    if (!inRemote && !inTvFocused) return;
+    const key = mapBrowserKeyToTv(e);
+    if (!key) return;
+    e.preventDefault();
+    flashKeyButton(key);
+    sendTvControl({ type: "key", key });
+  });
   fsBtn.addEventListener("click", () => {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
@@ -1426,6 +1943,7 @@ priv const MIRROR_UI_HTML: str = """
     stopTvToPc(true);
   });
   if (activeMode === "tv_to_pc") setMode("tv_to_pc");
+  else if (activeMode === "remote") setMode("remote");
 })();
 </script>
 </body>
