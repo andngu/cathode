@@ -93,6 +93,38 @@ priv const MIRROR_UI_HTML: str = """
     display: block;
     cursor: crosshair;
   }
+  .canvas-wrap video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+  .preview-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 14px;
+  }
+  .preview-bar span {
+    font-size: 11.5px;
+    color: var(--muted);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .preview-badge {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(9, 11, 16, 0.78);
+    border: 1px solid rgba(52, 211, 153, 0.45);
+    color: var(--ok);
+    pointer-events: none;
+  }
   .canvas-wrap:focus {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -419,6 +451,18 @@ priv const MIRROR_UI_HTML: str = """
       <button id="startBtn" class="primary">Start Mirroring</button>
       <button id="stopBtn" class="stop" disabled>Stop</button>
     </div>
+    <div class="preview-bar">
+      <span>Preview of stream sent to TV</span>
+      <label class="kbd-toggle" for="pcPreviewToggle">
+        <input id="pcPreviewToggle" type="checkbox" checked>
+        Show Preview
+      </label>
+    </div>
+    <div id="pcPreviewWrap" class="canvas-wrap" style="margin-top:8px;">
+      <video id="pcPreviewVideo" autoplay muted playsinline></video>
+      <div id="pcPreviewBadge" class="preview-badge hidden"></div>
+      <div id="pcPreviewHint" class="canvas-hint">Click Start Mirroring to share a screen, window, or tab</div>
+    </div>
   </div>
 
   <div id="tvToPcPanel" class="hidden">
@@ -569,6 +613,11 @@ priv const MIRROR_UI_HTML: str = """
   const tabTvToPc = $("tabTvToPc");
   const tabRemote = $("tabRemote");
   const pcToTvPanel = $("pcToTvPanel");
+  const pcPreviewWrap = $("pcPreviewWrap");
+  const pcPreviewVideo = $("pcPreviewVideo");
+  const pcPreviewBadge = $("pcPreviewBadge");
+  const pcPreviewHint = $("pcPreviewHint");
+  const pcPreviewToggle = $("pcPreviewToggle");
   const tvToPcPanel = $("tvToPcPanel");
   const remotePanel = $("remotePanel");
   const remoteDeviceRow = $("remoteDeviceRow");
@@ -647,7 +696,41 @@ priv const MIRROR_UI_HTML: str = """
   let relayDropped = 0;
   let lastRttMs = null;
   let activeCodec = "";
+  let pcPreviewLabel = "";
   let txSlab = new Uint8Array(512 * 1024);
+
+  function syncPcPreview(liveLabel) {
+    if (typeof liveLabel === "string") pcPreviewLabel = liveLabel;
+    if (pcPreviewToggle.checked) {
+      pcPreviewWrap.classList.remove("hidden");
+      if (stream) {
+        if (pcPreviewVideo.srcObject !== stream) {
+          pcPreviewVideo.srcObject = stream;
+        }
+        try {
+          const p = pcPreviewVideo.play();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        } catch (_) {}
+        pcPreviewHint.classList.add("hidden");
+        if (pcPreviewLabel) {
+          pcPreviewBadge.textContent = pcPreviewLabel;
+          pcPreviewBadge.classList.remove("hidden");
+        } else {
+          pcPreviewBadge.textContent = "";
+          pcPreviewBadge.classList.add("hidden");
+        }
+      } else {
+        pcPreviewVideo.srcObject = null;
+        pcPreviewHint.textContent = "Click Start Mirroring to share a screen, window, or tab";
+        pcPreviewHint.classList.remove("hidden");
+        pcPreviewBadge.textContent = "";
+        pcPreviewBadge.classList.add("hidden");
+      }
+    } else {
+      pcPreviewVideo.srcObject = null;
+      pcPreviewWrap.classList.add("hidden");
+    }
+  }
 
   function setStatus(text, cls) {
     pill.textContent = text;
@@ -1001,6 +1084,7 @@ priv const MIRROR_UI_HTML: str = """
 
     startBtn.disabled = false;
     stopBtn.disabled = true;
+    syncPcPreview("");
     if (!preserveStatus) setStatus("Idle", "");
   }
 
@@ -1062,6 +1146,7 @@ priv const MIRROR_UI_HTML: str = """
       }
       const capW = Math.max(320, Math.min(3840, srcW & ~1));
       const capH = Math.max(240, Math.min(2160, srcH & ~1));
+      syncPcPreview("Connecting · " + capW + "×" + capH + "@" + fps);
 
       const picked = await pickEncoderConfig(codecChoice, capW, capH, fps, bitrateBps);
       if (!picked) {
@@ -1089,6 +1174,7 @@ priv const MIRROR_UI_HTML: str = """
             if (msg.type === "live") {
               running = true;
               setStatus("Live", "live");
+              syncPcPreview("Live on TV · " + msg.capW + "×" + msg.capH + "@" + msg.fps);
               $("statCodec").textContent = msg.wireCodec.toUpperCase();
               setLog("Worker · " + msg.capW + "x" + msg.capH + "@" + msg.fps + " · " + msg.codec + " (" + msg.hw + ")", false);
             } else if (msg.type === "stats") {
@@ -1189,6 +1275,7 @@ priv const MIRROR_UI_HTML: str = """
       await readyPromise;
       running = true;
       setStatus("Live", "live");
+      syncPcPreview("Live on TV · " + capW + "×" + capH + "@" + fps);
       $("statCodec").textContent = wireCodec.toUpperCase();
       setLog("Mirroring " + capW + "x" + capH + "@" + fps + " · " + activeCodec, false);
 
@@ -1871,6 +1958,7 @@ priv const MIRROR_UI_HTML: str = """
   tabRemote.addEventListener("click", () => setMode("remote"));
   startBtn.addEventListener("click", () => start());
   stopBtn.addEventListener("click", () => stop(true));
+  pcPreviewToggle.addEventListener("change", () => syncPcPreview());
   watchBtn.addEventListener("click", () => startTvToPc());
   tvStopBtn.addEventListener("click", () => stopTvToPc(true));
   refreshStateBtn.addEventListener("click", () => refreshTvState());
